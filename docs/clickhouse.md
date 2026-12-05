@@ -108,12 +108,15 @@ and key range, and the `applied` releases the tables held; files without a manif
 an unfinished export and are not read. The export id defaults to today's UTC date (`YYYYMMDD`);
 an id with a manifest is refused, a rerun of an unfinished one rewrites every file.
 
-The server keeps serving DevTool meanwhile, so each part is one query with one thread,
-`priority = 10` (paused while any DevTool query runs), disk reads capped at
-`OKP_DUPLICATES_READ_BYTES_PER_SECOND` (60 MB/s), 4 GB of memory, readonly, and at most
-`OKP_DUPLICATES_PART_SECONDS` (3600); a query whose client goes away is cancelled.
+The server keeps serving DevTool meanwhile, so each part is one query with one thread, disk
+reads capped at `OKP_DUPLICATES_READ_BYTES_PER_SECOND` (60 MB/s), 4 GB of memory, readonly, and
+at most `OKP_DUPLICATES_PART_SECONDS` (3600); a query whose client goes away is cancelled, and
+the client gives up 600 s after that limit. It also sets `priority = 10`, which does not pause it
+yet: the server makes a query wait only for running queries of a lower nonzero priority, and
+the `devtool` and `reader` profiles leave theirs at 0.
 `OKP_DUPLICATES_DIRECT_IO=true` reads past the page cache, untested on the server. The run
-holds the `clickhouse` limit and refuses while a load or read-table build holds it; start it
+holds the `clickhouse` limit, refuses while a load or read-table build holds it, and is
+cancelled if it fails to renew the limit's lease; start it
 once `s2-sync` and the search index after it have finished. Each part stays on the control
 VM's disk until uploaded, about 0.5 GB for `papers`.
 

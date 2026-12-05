@@ -36,11 +36,24 @@ existing GCS store, then deleted. Why not ClickHouse's `s3()` table function wit
   the control VM (fine for an e2-medium; parts are ~0.5 GB on its 30 GB disk).
 
 **Prod-load safeguards** (per part query): `max_threads = 1`, `max_final_threads = 1`,
-`priority = 10` (paused while a DevTool query runs), `max_local_read_bandwidth` 60 MB/s,
+`priority = 10` (inert for now, see below), `max_local_read_bandwidth` 60 MB/s,
 `max_memory_usage` 4 GB, `readonly = 2`, `max_execution_time` 3600 s, cancel on client close,
 streamed answer (`wait_end_of_query = 0`, nothing buffered on the server). Key-range parts read
 only their granules, so the whole export is one scan per table. Optional
-`OKP_DUPLICATES_DIRECT_IO` bypasses the page cache (untested on prod).
+`OKP_DUPLICATES_DIRECT_IO` bypasses the page cache (untested on prod). The client gives up
+600 s after the server's part limit; the bounds queries stop after 300 s. Losing the
+`clickhouse` lease cancels the run (and so the part's query), so no loader changes a table
+between parts.
+
+`priority` does not make the export yield yet. ClickHouse makes a query wait only while a query
+of a lower *nonzero* priority runs, and priority 0 means none; the `devtool` and `reader`
+profiles in `OpenKnowledgeInfra/deploy/clickhouse/users.d/users.xml` set no `priority`, so
+DevTool runs at 0 and never pauses the export. Until that changes, the bandwidth cap, one thread
+and (optionally) direct I/O are the safeguards. The fix is an infra change for Felix: add
+`<priority>1</priority>` to both profiles, with a `<priority><readonly/></priority>` constraint
+so a client cannot reset it. Queries of equal priority never pause each other, so DevTool is
+unaffected; the export (10) then pauses between blocks while any DevTool query runs. Applying a
+`users.d` change needs the documented `docker compose stop`, copy, `up -d` on the database VM.
 
 **Needs from infra (Felix approves):**
 
@@ -54,9 +67,8 @@ only their granules, so the whole export is one scan per table. Optional
 
 **First run** (by hand, a weekend night after `s2-sync` and its index pass): watch DevTool p95
 latency and `system.processes` during the first `papers` parts; stop the run if latency moves.
-Before it, read the compressed size of `paper_abstract_best.abstract` from `system.columns`: the
-non-empty check reads that column, and its size is not measured (it is not in the 48 GiB estimate).
-If it is large, Felix decides: keep it, or take the flag from `abstracts` lengths in a later step.
+The abstract flag stays: `notEmpty(abstract)` reads only the column's size stream, measured on
+prod at about 4 MB per 1.15M rows, so about 0.6 GB for the whole table, not the abstracts.
 
 ## B. Detection on Batch with DuckDB
 
@@ -109,6 +121,6 @@ subscriptions, as in v1; it is not part of this step's code.
 
 1. Approve the IAM grant and env var above (no new secret).
 2. Night for the first export run, and whether to try direct I/O on it.
-3. Keep the abstract flag if `paper_abstract_best.abstract` turns out large?
+3. Add `priority = 1` to the `devtool` and `reader` profiles, so the export yields to DevTool.
 4. Machine for detection (128 GB highmem Spot is the default guess; price before the first run).
 5. Retention of `duplicates/input/` exports.
