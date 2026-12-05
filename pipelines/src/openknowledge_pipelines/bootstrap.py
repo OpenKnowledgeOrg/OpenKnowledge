@@ -15,6 +15,7 @@ from openknowledge_adapters.clickhouse.embedding_index import write_index
 from openknowledge_contracts.datasets import DatasetName, ReleaseId
 from openknowledge_contracts.manifests import TRANSFORM_VERSION, Producer
 from openknowledge_contracts.sources import SOURCES
+from openknowledge_core.duplicates import DuplicateInputExport
 from openknowledge_core.embeddings import (
     ConvertJobs,
     EmbeddingConversion,
@@ -43,6 +44,7 @@ from openknowledge_pipelines.settings import (
     BatchSettings,
     ClickHouseSettings,
     CommonSettings,
+    DuplicatesExportSettings,
     LoadSettings,
     OpenAlexBatchSettings,
     OpenAlexSettings,
@@ -508,3 +510,27 @@ async def run_search_index(settings: SearchSettings) -> SearchIndexResult:
             )
         finally:
             await workers.close()
+
+
+@asynccontextmanager
+async def open_duplicate_export(
+    settings: DuplicatesExportSettings,
+) -> AsyncGenerator[DuplicateInputExport, None]:
+    limits = clickhouse.ExportLimits(
+        read_bytes_per_second=settings.duplicates_read_bytes_per_second,
+        direct_io=settings.duplicates_direct_io,
+        max_seconds=settings.duplicates_part_seconds,
+    )
+    # The read timeout for the small queries; each part's download sets its own, longer one.
+    timeout = settings.clickhouse_read_timeout_seconds
+    async with (
+        gcs.connect(_gcs(settings)) as store,
+        clickhouse.connect(_clickhouse(settings, timeout), export_limits=limits) as ch,
+    ):
+        yield DuplicateInputExport(
+            store=store,
+            source=ch.duplicate_inputs,
+            applied=ch.applied,
+            producer=producer(settings),
+            clock=lambda: datetime.now(UTC),
+        )

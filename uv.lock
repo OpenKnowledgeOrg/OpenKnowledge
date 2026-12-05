@@ -1870,6 +1870,7 @@ name = "openknowledge-pipelines"
 version = "0.1.0"
 source = { editable = "pipelines" }
 dependencies = [
+    { name = "anyio" },
     { name = "click" },
     { name = "httpx" },
     { name = "openknowledge-adapters", extra = ["batch", "clickhouse", "gcs", "opensearch", "semantic-scholar"] },
@@ -1888,6 +1889,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "anyio", specifier = ">=4,<5" },
     { name = "click", specifier = ">=8,<9" },
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "openknowledge-adapters", extras = ["batch", "clickhouse", "gcs", "opensearch", "semantic-scholar"], editable = "packages/adapters" },

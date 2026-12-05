@@ -95,6 +95,42 @@ it in with `EXCHANGE TABLES`, so the live table always holds one whole release. 
 live tables plus one staging copy, dropped right after its swap; the database must be Atomic.
 A copy left by a failed load is resumed by the next load of the same release, otherwise replaced.
 
+## Duplicate detection inputs
+
+The unscheduled deployment `duplicates-export/control-vm` writes what duplicate detection reads
+to `gs://$OKP_DUPLICATES_BUCKET/duplicates/input/<export id>/`, so detection runs elsewhere and
+not on the server: live `papers` (title, authors, year, date, venue, journal, external IDs,
+types, counts), the chosen `paper_xwalk` rows, the papers with a non-empty
+`paper_abstract_best` and its source, and the live OpenAlex works' type, language, retraction
+and paratext flags. Each dataset is split into key ranges, one Parquet file (zstd) each, named
+`<dataset>/part-NNNNN.parquet`. `manifest.json` comes last, with each file's rows, size, CRC32C
+and key range, the `applied` release each live table holds, and which of `paper_xwalk` and
+`paper_abstract_best` were built from an older `papers` release (a warning, not a refusal);
+files without a manifest are an unfinished export and are not read. The run takes the export
+id (`YYYYMMDD`): an id with a manifest is refused, and a rerun under an unfinished one rewrites
+every file, while a partial export left under another id stays until it is deleted.
+
+The server keeps serving DevTool meanwhile, so each part is one query with one thread, disk
+reads capped at `OKP_DUPLICATES_READ_BYTES_PER_SECOND` (60 MB/s), 4 GB of memory, readonly, and
+at most `OKP_DUPLICATES_PART_SECONDS` (3600); a query whose client goes away is cancelled, and
+the client gives up 600 s after that limit; the small queries around the parts stop after 60 s.
+A transient failure of a part's query or upload, or of the manifest, is retried twice; a
+ClickHouse error such as a time or memory limit is not. It also sets `priority = 10`, which does not pause it
+yet: the server makes a query wait only for running queries of a lower nonzero priority, and
+the `devtool` and `reader` profiles leave theirs at 0.
+`OKP_DUPLICATES_DIRECT_IO=true` reads past the page cache, untested on the server. The run
+holds the `clickhouse` limit, refuses while a load or read-table build holds it, and is
+cancelled if it fails to renew the limit's lease, which releases its admission slot. The limit
+alone does not prove that no load ran, since a cancelled load's statement keeps running on the
+server, so the export also refuses when a write runs in the database at its start or end, or
+when a table's UUID, highest block number or `applied` release changed between them. Start it
+once `s2-sync` and the search index after it have finished. Each part stays on the control
+VM's disk until uploaded, about 0.5 GB for `papers`.
+
+It needs `OKP_CLICKHOUSE_URL`, `CLICKHOUSE_PASSWORD` and `OKP_DUPLICATES_BUCKET`, and the
+control VM's service account must create, read and overwrite objects under `duplicates/` in
+that bucket. Infra grants none of this yet.
+
 ## Serving, diffs and lineage
 
 `tests/test_load_e2e.py` runs it against ClickHouse and a fake GCS in Docker.
