@@ -218,6 +218,7 @@ def test_serve_offers_the_load_flow_by_module_path(monkeypatch: pytest.MonkeyPat
         deployments.s2_load,
         deployments.s2_load_diff,
         deployments.s2_build_read_tables,
+        deployments.duplicates_export,
         deployments.s2_batch_download,
         deployments.s2_batch_download_diff,
         deployments.s2_batch_download_fulltext,
@@ -229,9 +230,9 @@ def test_serve_offers_the_load_flow_by_module_path(monkeypatch: pytest.MonkeyPat
         deployments.openalex_release_check,
         deployments.watchdog,
     ]
-    assert [found.concurrency_limit for found in served] == [1] * 13 + [None]
+    assert [found.concurrency_limit for found in served] == [1] * 14 + [None]
     _coordinator, *unscheduled, check, watchdog = served
-    assert [found.schedules for found in unscheduled] == [[]] * 11
+    assert [found.schedules for found in unscheduled] == [[]] * 12
     # Off until enabled: each new release downloads about 800 GB and reindexes every paper.
     [weekly] = cast("list[DeploymentScheduleCreate]", check.schedules)
     assert weekly.active is False

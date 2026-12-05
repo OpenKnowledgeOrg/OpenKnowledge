@@ -95,6 +95,32 @@ it in with `EXCHANGE TABLES`, so the live table always holds one whole release. 
 live tables plus one staging copy, dropped right after its swap; the database must be Atomic.
 A copy left by a failed load is resumed by the next load of the same release, otherwise replaced.
 
+## Duplicate detection inputs
+
+The unscheduled deployment `duplicates-export/control-vm` writes what duplicate detection reads
+to `gs://$OKP_DUPLICATES_BUCKET/duplicates/input/<export id>/`, so detection runs elsewhere and
+not on the server: live `papers` (title, authors, year, date, venue, journal, external IDs,
+types, counts), the chosen `paper_xwalk` rows, the papers with a non-empty
+`paper_abstract_best` and its source, and the live OpenAlex works' type, language, retraction
+and paratext flags. Each dataset is split into key ranges, one Parquet file (zstd) each, named
+`<dataset>/part-NNNNN.parquet`. `manifest.json` comes last, with each file's rows, size, CRC32C
+and key range, and the `applied` releases the tables held; files without a manifest are
+an unfinished export and are not read. The export id defaults to today's UTC date (`YYYYMMDD`);
+an id with a manifest is refused, a rerun of an unfinished one rewrites every file.
+
+The server keeps serving DevTool meanwhile, so each part is one query with one thread,
+`priority = 10` (paused while any DevTool query runs), disk reads capped at
+`OKP_DUPLICATES_READ_BYTES_PER_SECOND` (60 MB/s), 4 GB of memory, readonly, and at most
+`OKP_DUPLICATES_PART_SECONDS` (3600); a query whose client goes away is cancelled.
+`OKP_DUPLICATES_DIRECT_IO=true` reads past the page cache, untested on the server. The run
+holds the `clickhouse` limit and refuses while a load or read-table build holds it; start it
+once `s2-sync` and the search index after it have finished. Each part stays on the control
+VM's disk until uploaded, about 0.5 GB for `papers`.
+
+It needs `OKP_CLICKHOUSE_URL`, `CLICKHOUSE_PASSWORD` and `OKP_DUPLICATES_BUCKET`, and the
+control VM's service account must create, read and overwrite objects under `duplicates/` in
+that bucket. Infra grants none of this yet.
+
 ## Serving, diffs and lineage
 
 `tests/test_load_e2e.py` runs it against ClickHouse and a fake GCS in Docker.

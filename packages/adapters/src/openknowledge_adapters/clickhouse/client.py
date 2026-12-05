@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from contextlib import aclosing
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -35,6 +37,9 @@ _EXCEPTION = re.compile(r"Code: (\d{1,5})\. DB::\w*Exception: ")
 # The lines before the exception text in a body that ClickHouse began with a 200: the line that
 # broke off, a line of __exception__ and one with the tag of X-ClickHouse-Exception-Tag.
 _FRAMING = 3
+# How such a body ends, and how much of its end holds the exception text.
+_FRAME = b"__exception__\r\n"
+_TAIL = 64 * 1024
 NOT_CLICKHOUSE = "an answer that is not ClickHouse's"
 
 
@@ -97,6 +102,40 @@ class ClickHouseClient:
             else:
                 return
         raise error  # outside the handler, so the request with its key is not the context
+
+    async def download(
+        self, query: str, file: Path, *, settings: Mapping[str, str], **parameters: str
+    ) -> None:
+        """Write the query's answer, in the format it names, to ``file`` as ClickHouse sends it.
+
+        ClickHouse answers while the query runs, so the result is never held on the server.
+        A failure before the headers gets an error status; one after a 200 ends the body with
+        the framed exception text, which is mapped as ``stream`` maps it. Either way ``file``
+        keeps whatever came, so the caller must not use it.
+        """
+        query_id = str(uuid.uuid4())
+        params = {**self._params(query_id, parameters), **STREAM_SETTINGS, **settings}
+        try:
+            async with self._http.stream("POST", "/", params=params, content=query) as response:
+                if response.is_success:
+                    with file.open("wb") as sink:
+                        async for chunk in response.aiter_bytes():
+                            sink.write(chunk)
+                else:
+                    await response.aread()
+        except httpx.RequestError as exc:
+            error: IngestionError = TableUnavailable(
+                f"ClickHouse query {query_id} failed ({type(exc).__name__}); rerun"
+            )
+        else:
+            if not response.is_success:
+                error = _error(response, query_id)
+            elif (text := _framed_exception(file)) is not None:
+                found = _EXCEPTION.match(text)
+                error = _failure(500, found[1] if found else "", text, query_id)
+            else:
+                return
+        raise error
 
     async def written(
         self,
@@ -170,6 +209,17 @@ async def _exception(line: str, lines: AsyncIterator[bytes]) -> str:
             break
         line = found.decode(errors="replace")
     return line if _EXCEPTION.match(line) else NOT_CLICKHOUSE
+
+
+def _framed_exception(file: Path) -> str | None:
+    """The exception text that ends a body ClickHouse began with a 200, if it ends so."""
+    with file.open("rb") as body:
+        body.seek(max(0, body.seek(0, os.SEEK_END) - _TAIL))
+        tail = body.read()
+    if not tail.endswith(_FRAME):
+        return None
+    found = _EXCEPTION.search(tail.decode(errors="replace"))
+    return found.string[found.start() :].partition("\n")[0] if found else NOT_CLICKHOUSE
 
 
 def _error(response: httpx.Response, query_id: str) -> IngestionError:

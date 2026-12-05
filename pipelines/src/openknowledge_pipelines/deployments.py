@@ -22,6 +22,7 @@ from prefect.types.entrypoint import EntrypointType
 
 from openknowledge_contracts.datasets import ReleaseId
 from openknowledge_contracts.sources import SOURCES
+from openknowledge_core.duplicates import ExportDuplicateInputs, ExportResult
 from openknowledge_core.ingestion import (
     ArchiveRelease,
     ArchiveReleaseResult,
@@ -48,6 +49,7 @@ from openknowledge_pipelines.flows.s2_sync import run_sync
 from openknowledge_pipelines.flows.sync_observability import SyncObservation
 from openknowledge_pipelines.settings import (
     BatchSettings,
+    DuplicatesExportSettings,
     LoadSettings,
     OpenAlexBatchSettings,
     OpenAlexSettings,
@@ -132,6 +134,26 @@ async def s2_build_read_tables(full: bool = False) -> BuildReadTablesResult:
         bootstrap.open_read_tables(settings) as edges,
     ):
         return await edges.build(bootstrap.producer(settings), lambda: datetime.now(UTC), full=full)
+
+
+@flow(name="duplicates-export", persist_result=False, retries=0)
+async def duplicates_export(export_id: str | None = None) -> ExportResult:
+    """Export what duplicate detection reads to GCS, by hand once s2-sync and its index are done.
+
+    It holds the ClickHouse limit, so no load or read-table build runs beside it, and refuses
+    at once while one does. ``export_id`` defaults to today's date (UTC).
+    """
+    settings = DuplicatesExportSettings()  # pyright: ignore[reportCallIssue]
+    command = ExportDuplicateInputs(
+        bucket=settings.duplicates_bucket,
+        export_id=export_id or datetime.now(UTC).strftime("%Y%m%d"),
+    )
+    async with (
+        one_clickhouse_loader(wait=False),
+        admission.execution(),
+        bootstrap.open_duplicate_export(settings) as service,
+    ):
+        return await service.export(command)
 
 
 async def _download(command: DownloadDataset, family: ArchiveFamily) -> BatchDownloadResult:
@@ -442,6 +464,13 @@ def serve() -> None:
         ),
         RunnerDeployment.from_flow(
             s2_build_read_tables,
+            DEPLOYMENT,
+            entrypoint_type=EntrypointType.MODULE_PATH,
+            concurrency_limit=1,
+        ),
+        # Unscheduled: run by hand until it follows the S2 update.
+        RunnerDeployment.from_flow(
+            duplicates_export,
             DEPLOYMENT,
             entrypoint_type=EntrypointType.MODULE_PATH,
             concurrency_limit=1,
