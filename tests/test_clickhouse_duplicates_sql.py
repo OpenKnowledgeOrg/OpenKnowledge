@@ -8,11 +8,15 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from openknowledge_adapters.clickhouse.duplicates import (
+    LIVE_TABLES_SQL,
+    RUNNING_WRITES_SQL,
     SOURCES,
     ExportLimits,
+    bound_sql,
     export_settings,
     export_sql,
 )
+from openknowledge_core.duplicates import DATASETS
 from tests.clickhouse_local import clickhouse_local, needs_clickhouse, up
 
 ROWS = """
@@ -40,9 +44,12 @@ def test_each_dataset_exports_only_live_rows_of_its_range(tmp_path: Path) -> Non
     sets = "".join(f"SET {name} = '{value}';\n" for name, value in settings.items())
     parquet = tmp_path / "papers.parquet"
     queries = "".join(f"{export_sql(name)} FORMAT JSONEachRow;\n" for name in SOURCES)
+    # A range without rows: start and stop are the same.
+    empty = export_sql("papers").replace("{stop:UInt64}", "{start:UInt64}")
     sql = (
         f"{up()}{ROWS}{sets}{queries}"
         f"{export_sql('papers')} INTO OUTFILE '{parquet}' FORMAT Parquet;\n"
+        f"{empty} INTO OUTFILE '{tmp_path / 'empty.parquet'}' FORMAT Parquet;\n"
     )
     rows = clickhouse_local(sql, tmp_path / "db", start="0", stop="20")
 
@@ -65,3 +72,39 @@ def test_each_dataset_exports_only_live_rows_of_its_range(tmp_path: Path) -> Non
         ("DOI", "10.1/x"),
         ("MAG", None),
     ]
+    # ClickHouse writes an empty range as a whole Parquet file without rows, not as nothing.
+    assert pq.read_metadata(tmp_path / "empty.parquet").num_rows == 0  # pyright: ignore[reportUnknownMemberType]
+
+
+@needs_clickhouse
+def test_bounds_and_live_tables_read_what_the_export_checks(tmp_path: Path) -> None:
+    bounds = "".join(
+        f"{bound_sql(name, direction)} FORMAT JSONEachRow;\n"
+        for name in SOURCES
+        for direction in ("ASC", "DESC")
+    )
+    # The merge must not move the block, the lightweight delete must.
+    sql = (
+        f"{up()}{ROWS}{bounds}{LIVE_TABLES_SQL} FORMAT JSONEachRow;\n"
+        "OPTIMIZE TABLE papers FINAL;\n"
+        f"{LIVE_TABLES_SQL} FORMAT JSONEachRow;\n"
+        "DELETE FROM paper_xwalk WHERE corpusid = 1;\n"
+        f"{LIVE_TABLES_SQL} FORMAT JSONEachRow;\n"
+        f"{RUNNING_WRITES_SQL} FORMAT JSONEachRow;\n"
+    )
+    rows = clickhouse_local(sql, tmp_path / "db")
+
+    keys = [row["key"] for row in rows[:8]]
+    assert keys == [1, 20, 1, 1, 1, 3, 10, 12]  # deleted and removed rows widen them
+    first, merged, deleted = (
+        {row["name"]: (row["uuid"], row["block"]) for row in rows[8 + 4 * n : 12 + 4 * n]}
+        for n in range(3)
+    )
+    assert sorted(first) == sorted(table for table, _, _ in SOURCES.values())
+    assert first == merged
+    assert deleted["paper_xwalk"][1] > first["paper_xwalk"][1]
+    assert len(rows) == 20  # and no write is running
+
+
+def test_every_dataset_has_a_query() -> None:
+    assert SOURCES.keys() == {dataset.name for dataset in DATASETS}

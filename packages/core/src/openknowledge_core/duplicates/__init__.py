@@ -7,6 +7,7 @@ from openknowledge_core.duplicates.models import (
     ExportDataset,
     ExportManifest,
     KeyRange,
+    LiveTable,
     key_ranges,
 )
 from openknowledge_core.duplicates.ports import ExportSource, ExportStore
@@ -23,5 +24,6 @@ __all__ = [
     "ExportSource",
     "ExportStore",
     "KeyRange",
+    "LiveTable",
     "key_ranges",
 ]

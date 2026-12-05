@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from openknowledge_adapters.clickhouse.client import ClickHouseClient
-from openknowledge_core.ingestion.errors import TableUnavailable
+from openknowledge_core.ingestion.errors import TableRejected, TableUnavailable
 
 TAG = "gdnpmnofgbbteqgn"
 EXCEPTION = (
@@ -91,16 +91,20 @@ async def test_a_stream_yields_a_row_before_the_body_has_ended() -> None:
     assert rows == [{"number": 1}, {"number": 2}]
 
 
+NETWORK = EXCEPTION.replace("241", "210")
+
+
 @pytest.mark.parametrize(
-    ("status", "body", "message"),
+    ("status", "body", "error"),
     [
-        (200, b"PAR1" + FRAMED.encode(), MEMORY),
-        (500, f"{EXCEPTION}\n".encode(), MEMORY),
+        (200, b"PAR1" + FRAMED.encode(), TableRejected),
+        (500, f"{EXCEPTION}\n".encode(), TableRejected),
+        (200, b"PAR1" + FRAMED.replace(EXCEPTION, NETWORK).encode(), TableUnavailable),
     ],
-    ids=["after the 200", "before the headers"],
+    ids=["after the 200", "before the headers", "a network error"],
 )
-async def test_a_download_that_breaks_off_is_mapped_like_a_stream(
-    tmp_path: Path, status: int, body: bytes, message: str
+async def test_a_download_retries_only_a_failure_that_may_pass(
+    tmp_path: Path, status: int, body: bytes, error: type[Exception]
 ) -> None:
     asked: list[httpx.Request] = []
 
@@ -114,10 +118,14 @@ async def test_a_download_that_breaks_off_is_mapped_like_a_stream(
     transport = httpx.MockTransport(handle)
     async with httpx.AsyncClient(base_url="http://clickhouse:8123", transport=transport) as http:
         client = ClickHouseClient(http, database="openknowledge")
-        with pytest.raises(TableUnavailable) as raised:
+        with pytest.raises(error) as raised:
             await client.download(
-                "SELECT 1 FORMAT Parquet", tmp_path / "part", settings={"max_threads": "1"}
+                "SELECT 1 FORMAT Parquet",
+                tmp_path / "part",
+                settings={"max_threads": "1"},
+                read_seconds=4200,
             )
     params = asked[0].url.params
     assert (params["wait_end_of_query"], params["max_threads"]) == ("0", "1")
-    assert str(raised.value) == f"ClickHouse query {params['query_id']} {message}; rerun"
+    assert asked[0].extensions["timeout"]["read"] == 4200
+    assert f"ClickHouse query {params['query_id']} failed with code" in str(raised.value)

@@ -13,7 +13,9 @@ not a monthly job; budget about $5–20 for step 2.
 ## A. Export (this branch, `feat/dup-export`)
 
 `duplicates-export/control-vm`, an unscheduled Prefect deployment, writes four datasets to
-`gs://<curated>/duplicates/input/<YYYYMMDD>/` as Parquet, with `manifest.json` written last.
+`gs://<curated>/duplicates/input/<export id>/` as Parquet, with `manifest.json` written last.
+The export id (`YYYYMMDD`) is a required run parameter, so a rerun of an unfinished export
+uses the same id and rewrites its files; one left under another id stays until deleted.
 
 | Dataset | Source | Rows | Parts |
 |---|---|---|---|
@@ -41,9 +43,14 @@ existing GCS store, then deleted. Why not ClickHouse's `s3()` table function wit
 streamed answer (`wait_end_of_query = 0`, nothing buffered on the server). Key-range parts read
 only their granules, so the whole export is one scan per table. Optional
 `OKP_DUPLICATES_DIRECT_IO` bypasses the page cache (untested on prod). The client gives up
-600 s after the server's part limit; the bounds queries stop after 300 s. Losing the
-`clickhouse` lease cancels the run (and so the part's query), so no loader changes a table
-between parts.
+600 s after the server's part limit; the small queries (bounds, tables, `applied`,
+processes) have a 60 s client timeout and `max_execution_time`. Losing the `clickhouse` lease
+cancels the run (and so the part's query) and releases its admission slot, but the cancel can
+come after a loader took the slot, and a cancelled load's statement keeps running on the
+server. So the run also refuses at its start and end while `system.processes` shows a write in
+the database, and before the manifest when a table's UUID, highest block number (raised by an
+insert or mutation, not by a merge) or `applied` release changed. A transient failure of a
+part's query or upload, or of the manifest, is retried twice with backoff.
 
 `priority` does not make the export yield yet. ClickHouse makes a query wait only while a query
 of a lower *nonzero* priority runs, and priority 0 means none; the `devtool` and `reader`
@@ -116,6 +123,11 @@ Stratified sample per tier that would be persisted (§10 phase 3: 300 per hide c
 versions, 200 notices, 100 `likely`, 100 series), seeded, written as JSONL with the judge fields of
 v1 (metadata only, opaque ids) to `duplicates/output/<id>/judge/`. Judging itself runs locally on
 subscriptions, as in v1; it is not part of this step's code.
+
+**Follow-up:** run the export as a read-only ClickHouse user instead of the loaders'
+`openknowledge` user, so a bug cannot write. It needs a `users.d` change, and a check that
+the new user still sees the loaders' statements in `system.processes` (the shared user sees its
+own without any grant).
 
 ## Open decisions for Felix
 

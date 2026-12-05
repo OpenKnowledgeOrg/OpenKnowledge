@@ -103,8 +103,9 @@ def one_clickhouse_loader(*, wait: bool = True) -> AbstractAsyncContextManager[N
 
 
 def one_clickhouse_reader() -> AbstractAsyncContextManager[None]:
-    # Unlike a load, a read stops safely at any point: a failed renewal cancels it, which
-    # closes its stream and so its query, before a loader can take the slot and change a table.
+    # Unlike a load, a read stops safely at any point: a failed renewal cancels it, which closes
+    # its stream and so its query. The cancel may come after a loader took the slot, so a read
+    # that must not overlap a load checks the tables itself as well.
     return concurrency(LOAD_LIMIT, strict=True, max_retries=0, raise_on_lease_renewal_failure=True)
 
 
@@ -143,23 +144,20 @@ async def s2_build_read_tables(full: bool = False) -> BuildReadTablesResult:
 
 
 @flow(name="duplicates-export", persist_result=False, retries=0)
-async def duplicates_export(export_id: str | None = None) -> ExportResult:
+async def duplicates_export(export_id: str) -> ExportResult:
     """Export what duplicate detection reads to GCS, by hand once s2-sync and its index are done.
 
     It holds the ClickHouse limit, so no load or read-table build runs beside it, refuses at
-    once while one does, and stops if it loses the limit. ``export_id`` defaults to today's
-    date (UTC).
+    once while one does, and stops if it loses the limit. ``export_id`` (``YYYYMMDD``) names
+    the export; rerun an unfinished one under the same id, which rewrites its files.
     """
     settings = DuplicatesExportSettings()  # pyright: ignore[reportCallIssue]
-    command = ExportDuplicateInputs(
-        bucket=settings.duplicates_bucket,
-        export_id=export_id or datetime.now(UTC).strftime("%Y%m%d"),
-    )
-    # A failure may release admission: each part is awaited, its query ends with its stream,
-    # and a rerun rewrites the parts. A lost lease cancels the run, which keeps the slot.
+    command = ExportDuplicateInputs(bucket=settings.duplicates_bucket, export_id=export_id)
+    # The export only reads, awaits each part and ends its query with its stream, and a rerun
+    # rewrites the parts, so a failure or a lost lease's cancellation releases admission.
     async with (
         one_clickhouse_reader(),
-        admission.execution(release_on_exception=True),
+        admission.execution(release_on_exception=True, release_on_cancel=True),
         bootstrap.open_duplicate_export(settings) as service,
     ):
         return await service.export(command)

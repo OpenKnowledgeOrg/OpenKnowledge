@@ -4,17 +4,20 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Protocol
-from uuid import UUID
 
 from openknowledge_contracts.manifests import ObjectPath
-from openknowledge_core.duplicates.models import ExportDataset, KeyRange
+from openknowledge_core.duplicates.models import ExportDataset, KeyRange, LiveTable
 from openknowledge_core.ingestion.models import StoredObject
 from openknowledge_core.ingestion.ports import ArtifactStore
 
 
 class ExportSource(Protocol):
-    async def table_uuids(self) -> dict[str, UUID]:
-        """The live UUID of each table the export reads, which a receipt must name to count."""
+    async def live_tables(self) -> dict[str, LiveTable]:
+        """Each table the export reads, by name; a swap changes its UUID, a write its block."""
+        ...
+
+    async def running_writes(self) -> list[str]:
+        """The IDs of statements running in the database that are not reads."""
         ...
 
     async def key_bounds(self, dataset: ExportDataset) -> tuple[int, int] | None:

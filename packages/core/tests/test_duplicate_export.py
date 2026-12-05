@@ -15,32 +15,65 @@ from openknowledge_core.duplicates import (
     ExportDuplicateInputs,
     ExportRefused,
     KeyRange,
+    LiveTable,
 )
-from openknowledge_core.ingestion.errors import ArchiveConflict, IngestionError, ParquetInvalid
+from openknowledge_core.ingestion.errors import (
+    ArchiveConflict,
+    IngestionError,
+    ParquetInvalid,
+    TableUnavailable,
+)
 from tests.fakes.ports import PRODUCER, FakeApplied, FakeStore, applied_release, clock
 
 BUCKET = "curated"
 COMMAND = ExportDuplicateInputs(bucket=BUCKET, export_id="20261206")
 # Gaps and both ends, so a part that drops its last key or overlaps the next one shows.
 KEYS = [0, 1, 2, 63, 64, 1_000, 4_095, 4_096]
+TABLES = ("papers", "paper_xwalk", "paper_abstract_best", "openalex_works")
+# What happens to the tables while the parts are written, by a load that kept on running.
+CHANGES = {
+    "swapped": ("paper_xwalk", LiveTable(UUID(int=9), 5)),
+    "written": ("papers", LiveTable(UUID(int=1), 6)),
+}
 
 
 class Source:
     def __init__(
-        self, keys: dict[str, list[int]], *, broken: str | None = None, chosen: bool = True
+        self,
+        keys: dict[str, list[int]],
+        *,
+        broken: str | None = None,
+        chosen: bool = True,
+        change: str | None = None,
+        flaky: int = 0,
     ) -> None:
         self.keys = keys
         self.broken = broken
         self.chosen = chosen  # False: xwalk has rows, but none its query selects
+        self.change = change
+        self.flaky = flaky  # transient failures before the first part goes through
+        self.live = {name: LiveTable(UUID(int=n), 5) for n, name in enumerate(TABLES, 1)}
+        self.writes: list[str] = []
 
-    async def table_uuids(self) -> dict[str, UUID]:
-        return {"papers": UUID(int=1), "paper_xwalk": UUID(int=2)}
+    async def live_tables(self) -> dict[str, LiveTable]:
+        return dict(self.live)
+
+    async def running_writes(self) -> list[str]:
+        return self.writes
 
     async def key_bounds(self, dataset: ExportDataset) -> tuple[int, int] | None:
         keys = self.keys[dataset.name]
         return (min(keys), max(keys)) if keys else None
 
     async def export(self, dataset: ExportDataset, keys: KeyRange, file: Path) -> None:
+        if self.flaky:
+            self.flaky -= 1
+            raise TableUnavailable("ClickHouse query failed (ReadError); rerun")
+        if self.change == "still writing":
+            self.writes = ["load"]
+        elif self.change is not None:
+            name, table = CHANGES[self.change]
+            self.live[name] = table
         found = [key for key in self.keys[dataset.name] if keys.start <= key < keys.stop]
         if dataset.name == "xwalk" and not self.chosen:
             found = []
@@ -55,22 +88,42 @@ def write(file: Path, keys: list[int] | None) -> None:
     pq.write_table(table, file)  # pyright: ignore[reportUnknownMemberType]
 
 
+RELEASES = {
+    "papers": "2026-11-24",
+    "paper_xwalk": "2026-11-17",  # a build behind papers
+    "paper_xwalk@openalex_works": "2026-11-01",
+    "paper_abstract_best": "2026-11-24",
+    "paper_abstract_best@openalex_works": "2026-11-01",
+    "openalex_works": "2026-11-01",
+}
+
+
 def export(store: FakeStore, source: Source) -> DuplicateInputExport:
     applied = FakeApplied()
-    applied.records.append(applied_release("papers", "2026-11-24", timedelta(days=1)))
+    for target, release in RELEASES.items():
+        live = source.live[target.partition("@")[0]].uuid
+        record = applied_release(target, release, timedelta(days=1))
+        applied.records.append(record.model_copy(update={"target_uuid": live}))
     # A staged load that recorded its release, then failed before its copy replaced the table.
-    applied.records.append(applied_release("paper_xwalk", "2026-12-01", timedelta(hours=1)))
+    staged = applied_release("paper_xwalk", "2026-12-01", timedelta(hours=1))
+    applied.records.append(staged.model_copy(update={"target_uuid": UUID(int=9)}))
     return DuplicateInputExport(
-        store=store, source=source, applied=applied, producer=PRODUCER, clock=clock
+        store=store,
+        source=source,
+        applied=applied,
+        producer=PRODUCER,
+        clock=clock,
+        retry_delays=(0, 0),
     )
 
 
 async def test_every_key_lands_in_one_part_and_the_manifest_comes_last() -> None:
     store = FakeStore()
-    result = await export(store, Source({d.name: KEYS for d in DATASETS})).export(COMMAND)
+    source = Source({d.name: KEYS for d in DATASETS}, flaky=2)
+    result = await export(store, source).export(COMMAND)
 
     manifest = json.loads(store.data(result.manifest))
-    assert manifest["releases"] == {"papers": "2026-11-24"}
+    assert (manifest["releases"], manifest["behind_papers"]) == (RELEASES, ["paper_xwalk"])
     for dataset in DATASETS:
         files = manifest["files"][dataset.name]
         read: list[int | None] = []
@@ -89,8 +142,21 @@ async def test_every_key_lands_in_one_part_and_the_manifest_comes_last() -> None
         (Source({d.name: KEYS for d in DATASETS}, broken="xwalk"), ParquetInvalid),
         (Source({d.name: [] if d.name == "abstracts" else KEYS for d in DATASETS}), ExportRefused),
         (Source({d.name: KEYS for d in DATASETS}, chosen=False), ExportRefused),
+        (Source({d.name: KEYS for d in DATASETS}, flaky=3), TableUnavailable),
+        *(
+            (Source({d.name: KEYS for d in DATASETS}, change=change), ExportRefused)
+            for change in (*CHANGES, "still writing")
+        ),
     ],
-    ids=["a part broke off", "a dataset is empty", "a dataset exports no rows"],
+    ids=[
+        "a part broke off",
+        "a dataset is empty",
+        "a dataset exports no rows",
+        "a part failed past its retries",
+        "a table was swapped",
+        "a table was written",
+        "a write still runs",
+    ],
 )
 async def test_an_export_that_cannot_finish_writes_no_manifest(
     source: Source, error: type[IngestionError]

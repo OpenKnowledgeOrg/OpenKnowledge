@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Annotated, NamedTuple
+from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, NonNegativeInt, StringConstraints
 
@@ -35,8 +36,17 @@ RELEASE_TARGETS = (
     "paper_xwalk",
     "paper_xwalk@openalex_works",
     "paper_abstract_best",
+    "paper_abstract_best@openalex_works",
     "openalex_works",
 )
+# Read tables built from papers, which may lag it by a build.
+BUILT_FROM_PAPERS = ("paper_xwalk", "paper_abstract_best")
+
+
+class LiveTable(NamedTuple):
+    uuid: UUID
+    block: int
+    """The highest block number of its parts: an insert or a mutation raises it, a merge not."""
 
 
 class KeyRange(NamedTuple):
@@ -74,5 +84,7 @@ class ExportManifest(BaseModel):
     finished_at: AwareDatetime
     producer: Producer
     releases: dict[str, ReleaseId]
+    behind_papers: tuple[str, ...]
+    """Read tables built from an older papers release than the one ``papers`` holds."""
     rows: dict[str, NonNegativeInt]
     files: dict[str, tuple[ExportFile, ...]]

@@ -521,9 +521,8 @@ async def open_duplicate_export(
         direct_io=settings.duplicates_direct_io,
         max_seconds=settings.duplicates_part_seconds,
     )
-    # A part may send nothing for minutes; the server stops it after its limit, so the client
-    # waits longer than that and gives up only on a server that stopped answering.
-    timeout = settings.duplicates_part_seconds + 600
+    # The read timeout for the small queries; each part's download sets its own, longer one.
+    timeout = settings.clickhouse_read_timeout_seconds
     async with (
         gcs.connect(_gcs(settings)) as store,
         clickhouse.connect(_clickhouse(settings, timeout), export_limits=limits) as ch,

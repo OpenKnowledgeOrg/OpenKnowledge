@@ -15,7 +15,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, PositiveInt
 
 from openknowledge_adapters.clickhouse.client import ClickHouseClient
-from openknowledge_core.duplicates.models import ExportDataset, KeyRange
+from openknowledge_core.duplicates.models import ExportDataset, KeyRange, LiveTable
 
 RANGE = "{key} >= {{start:UInt64}} AND {key} < {{stop:UInt64}}"
 # Per dataset: the table, its first sort key and the query, whose rows are each paper or work
@@ -51,10 +51,42 @@ SOURCES: dict[str, tuple[str, str, str]] = {
 }
 
 
+# The small queries around the parts; the client's short timeout backs this limit.
+SMALL = "SETTINGS max_threads = 1, priority = 10, max_execution_time = 60"
+
+
 def export_sql(dataset: str) -> str:
     """The dataset's query, without a format, taking the range as ``start`` and ``stop``."""
     _, key, query = SOURCES[dataset]
     return query.format(range=RANGE.format(key=key))
+
+
+def bound_sql(dataset: str, direction: str) -> str:
+    """The dataset's first key in ``direction``, read in key order from one granule.
+
+    Deleted rows widen the bounds harmlessly.
+    """
+    table, key, _ = SOURCES[dataset]
+    return f"SELECT {key} AS key FROM {table} ORDER BY {key} {direction} LIMIT 1 {SMALL}"
+
+
+# A merge keeps the highest block number and data version of the parts it joins; an insert
+# takes a new block number, and a mutation, a lightweight delete too, a new data version.
+LIVE_TABLES_SQL = (
+    "SELECT t.name AS name, toString(t.uuid) AS uuid, p.block AS block FROM system.tables AS t "
+    "LEFT JOIN (SELECT table, max(greatest(max_block_number, toInt64(data_version))) AS block "
+    "FROM system.parts WHERE database = currentDatabase() AND active GROUP BY table) AS p "
+    "ON p.table = t.name WHERE t.database = currentDatabase() "
+    f"AND t.name IN ({', '.join(sorted({f"'{table}'" for table, _, _ in SOURCES.values()}))}) "
+    f"{SMALL}"
+)
+# Statements of any user that are not reads: a load's inserts, deletes, swaps and drops. The
+# loaders run as this user, so seeing theirs needs no grant.
+RUNNING_WRITES_SQL = (
+    "SELECT query_id FROM system.processes WHERE current_database = currentDatabase() "
+    "AND query_kind NOT IN ('Select', 'Show', 'Describe', 'Exists', 'Explain') "
+    f"ORDER BY query_id {SMALL}"
+)
 
 
 class ExportLimits(BaseModel):
@@ -67,6 +99,11 @@ class ExportLimits(BaseModel):
     """Read past the page cache, so the scan does not evict the pages DevTool keeps hot."""
     max_seconds: PositiveInt = 3600
     """Per part, which the server enforces; the client's read timeout is set past it."""
+
+    @property
+    def client_seconds(self) -> int:
+        """A part may send nothing for minutes, so the client gives up only well past the server."""
+        return self.max_seconds + 600
 
 
 def export_settings(limits: ExportLimits) -> dict[str, str]:
@@ -93,33 +130,30 @@ class ClickHouseDuplicateInputs:
     def __init__(self, client: ClickHouseClient, limits: ExportLimits) -> None:
         self._client = client
         self._settings = export_settings(limits)
+        self._read_seconds = limits.client_seconds
 
     async def key_bounds(self, dataset: ExportDataset) -> tuple[int, int] | None:
-        table, key, _ = SOURCES[dataset.name]
-        # In key order, so each reads one granule at either end; deleted rows widen it harmlessly.
         bounds: list[int] = []
         for direction in ("ASC", "DESC"):
-            rows = await self._client.rows(
-                f"SELECT {key} AS key FROM {table} ORDER BY {key} {direction} LIMIT 1 "
-                "SETTINGS max_threads = 1, priority = 10, max_execution_time = 300"
-            )
+            rows = await self._client.rows(bound_sql(dataset.name, direction))
             if not rows:
                 return None
             bounds.append(int(rows[0]["key"]))
         return bounds[0], bounds[1]
 
-    async def table_uuids(self) -> dict[str, UUID]:
-        rows = await self._client.rows(
-            "SELECT name, uuid FROM system.tables WHERE database = currentDatabase() "
-            f"AND name IN ({', '.join(f"'{table}'" for table, _, _ in SOURCES.values())})"
-        )
-        return {row["name"]: UUID(row["uuid"]) for row in rows}
+    async def live_tables(self) -> dict[str, LiveTable]:
+        rows = await self._client.rows(LIVE_TABLES_SQL)
+        return {row["name"]: LiveTable(UUID(row["uuid"]), int(row["block"])) for row in rows}
+
+    async def running_writes(self) -> list[str]:
+        return [row["query_id"] for row in await self._client.rows(RUNNING_WRITES_SQL)]
 
     async def export(self, dataset: ExportDataset, keys: KeyRange, file: Path) -> None:
         await self._client.download(
             f"{export_sql(dataset.name)} FORMAT Parquet",
             file,
             settings=self._settings,
+            read_seconds=self._read_seconds,
             start=str(keys.start),
             stop=str(keys.stop),
         )

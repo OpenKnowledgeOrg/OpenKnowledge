@@ -41,6 +41,9 @@ _FRAMING = 3
 _FRAME = b"__exception__\r\n"
 _TAIL = 64 * 1024
 NOT_CLICKHOUSE = "an answer that is not ClickHouse's"
+# Exception codes a download retries: too many queries or connections, a socket timeout, a
+# network error. Others, such as a time or memory limit, would fail the same way again.
+TRANSIENT_CODES = frozenset({"202", "203", "209", "210"})
 
 
 class ClickHouseClient:
@@ -104,19 +107,33 @@ class ClickHouseClient:
         raise error  # outside the handler, so the request with its key is not the context
 
     async def download(
-        self, query: str, file: Path, *, settings: Mapping[str, str], **parameters: str
+        self,
+        query: str,
+        file: Path,
+        *,
+        settings: Mapping[str, str],
+        read_seconds: float,
+        **parameters: str,
     ) -> None:
         """Write the query's answer, in the format it names, to ``file`` as ClickHouse sends it.
 
         ClickHouse answers while the query runs, so the result is never held on the server.
         A failure before the headers gets an error status; one after a 200 ends the body with
-        the framed exception text, which is mapped as ``stream`` maps it. Either way ``file``
-        keeps whatever came, so the caller must not use it.
+        the framed exception text. Either way ``file`` keeps whatever came, so the caller must
+        not use it. A ClickHouse exception counts as transient only for a code in
+        ``TRANSIENT_CODES``, so a part that ran out of time or memory is not run again.
+        ``read_seconds`` replaces the client's timeout, since a part may send nothing for minutes.
         """
         query_id = str(uuid.uuid4())
         params = {**self._params(query_id, parameters), **STREAM_SETTINGS, **settings}
         try:
-            async with self._http.stream("POST", "/", params=params, content=query) as response:
+            async with self._http.stream(
+                "POST",
+                "/",
+                params=params,
+                content=query,
+                timeout=httpx.Timeout(read_seconds, connect=10),
+            ) as response:
                 if response.is_success:
                     with file.open("wb") as sink:
                         async for chunk in response.aiter_bytes():
@@ -128,13 +145,16 @@ class ClickHouseClient:
                 f"ClickHouse query {query_id} failed ({type(exc).__name__}); rerun"
             )
         else:
-            if not response.is_success:
-                error = _error(response, query_id)
-            elif (text := _framed_exception(file)) is not None:
+            if response.is_success:
+                if (text := _framed_exception(file)) is None:
+                    return
                 found = _EXCEPTION.match(text)
-                error = _failure(500, found[1] if found else "", text, query_id)
+                status, code = 500, found[1] if found else ""
             else:
-                return
+                status, text = response.status_code, response.text
+                code = response.headers.get("X-ClickHouse-Exception-Code", "")
+            transient = code in TRANSIENT_CODES if code else None
+            error = _failure(status, code, text, query_id, transient=transient)
         raise error
 
     async def written(
@@ -227,7 +247,10 @@ def _error(response: httpx.Response, query_id: str) -> IngestionError:
     return _failure(response.status_code, code, response.text, query_id)
 
 
-def _failure(status: int, code: str, text: str, query_id: str) -> IngestionError:
+def _failure(
+    status: int, code: str, text: str, query_id: str, *, transient: bool | None = None
+) -> IngestionError:
+    """The error for a failed query, transient by its status unless ``transient`` says."""
     message = _message(text)
     if code == "395":
         return ContractViolation(f"{message}; the object stays unloaded")
@@ -236,7 +259,7 @@ def _failure(status: int, code: str, text: str, query_id: str) -> IngestionError
     if code == "516":
         return CredentialRejected("ClickHouse refused the user or password")
     failure = f"ClickHouse query {query_id} failed with code {code or status}"
-    if status in TRANSIENT_STATUSES:
+    if status in TRANSIENT_STATUSES if transient is None else transient:
         return TableUnavailable(f"{failure}: {message}; rerun")
     return TableRejected(f"{failure}: {message}")
 
