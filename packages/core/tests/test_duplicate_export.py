@@ -2,6 +2,7 @@ import asyncio
 import json
 from datetime import timedelta
 from pathlib import Path
+from uuid import UUID
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -25,9 +26,15 @@ KEYS = [0, 1, 2, 63, 64, 1_000, 4_095, 4_096]
 
 
 class Source:
-    def __init__(self, keys: dict[str, list[int]], *, broken: str | None = None) -> None:
+    def __init__(
+        self, keys: dict[str, list[int]], *, broken: str | None = None, chosen: bool = True
+    ) -> None:
         self.keys = keys
         self.broken = broken
+        self.chosen = chosen  # False: xwalk has rows, but none its query selects
+
+    async def table_uuids(self) -> dict[str, UUID]:
+        return {"papers": UUID(int=1), "paper_xwalk": UUID(int=2)}
 
     async def key_bounds(self, dataset: ExportDataset) -> tuple[int, int] | None:
         keys = self.keys[dataset.name]
@@ -35,6 +42,8 @@ class Source:
 
     async def export(self, dataset: ExportDataset, keys: KeyRange, file: Path) -> None:
         found = [key for key in self.keys[dataset.name] if keys.start <= key < keys.stop]
+        if dataset.name == "xwalk" and not self.chosen:
+            found = []
         await asyncio.to_thread(write, file, None if dataset.name == self.broken else found)
 
 
@@ -49,6 +58,8 @@ def write(file: Path, keys: list[int] | None) -> None:
 def export(store: FakeStore, source: Source) -> DuplicateInputExport:
     applied = FakeApplied()
     applied.records.append(applied_release("papers", "2026-11-24", timedelta(days=1)))
+    # A staged load that recorded its release, then failed before its copy replaced the table.
+    applied.records.append(applied_release("paper_xwalk", "2026-12-01", timedelta(hours=1)))
     return DuplicateInputExport(
         store=store, source=source, applied=applied, producer=PRODUCER, clock=clock
     )
@@ -77,8 +88,9 @@ async def test_every_key_lands_in_one_part_and_the_manifest_comes_last() -> None
     [
         (Source({d.name: KEYS for d in DATASETS}, broken="xwalk"), ParquetInvalid),
         (Source({d.name: [] if d.name == "abstracts" else KEYS for d in DATASETS}), ExportRefused),
+        (Source({d.name: KEYS for d in DATASETS}, chosen=False), ExportRefused),
     ],
-    ids=["a part broke off", "a dataset is empty"],
+    ids=["a part broke off", "a dataset is empty", "a dataset exports no rows"],
 )
 async def test_an_export_that_cannot_finish_writes_no_manifest(
     source: Source, error: type[IngestionError]

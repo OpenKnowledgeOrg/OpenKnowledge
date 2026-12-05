@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Protocol
+from uuid import UUID
 
 from openknowledge_contracts.manifests import ObjectPath
 from openknowledge_core.duplicates.models import ExportDataset, KeyRange
@@ -12,6 +13,10 @@ from openknowledge_core.ingestion.ports import ArtifactStore
 
 
 class ExportSource(Protocol):
+    async def table_uuids(self) -> dict[str, UUID]:
+        """The live UUID of each table the export reads, which a receipt must name to count."""
+        ...
+
     async def key_bounds(self, dataset: ExportDataset) -> tuple[int, int] | None:
         """The lowest and highest key stored for the dataset, or None if it has no rows."""
         ...

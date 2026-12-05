@@ -102,6 +102,12 @@ def one_clickhouse_loader(*, wait: bool = True) -> AbstractAsyncContextManager[N
     )
 
 
+def one_clickhouse_reader() -> AbstractAsyncContextManager[None]:
+    # Unlike a load, a read stops safely at any point: a failed renewal cancels it, which
+    # closes its stream and so its query, before a loader can take the slot and change a table.
+    return concurrency(LOAD_LIMIT, strict=True, max_retries=0, raise_on_lease_renewal_failure=True)
+
+
 @flow(name="s2-load", persist_result=False)
 async def s2_load(command: LoadDataset) -> LoadDatasetResult:
     settings = LoadSettings()  # pyright: ignore[reportCallIssue]  # fields come from the environment
@@ -140,17 +146,20 @@ async def s2_build_read_tables(full: bool = False) -> BuildReadTablesResult:
 async def duplicates_export(export_id: str | None = None) -> ExportResult:
     """Export what duplicate detection reads to GCS, by hand once s2-sync and its index are done.
 
-    It holds the ClickHouse limit, so no load or read-table build runs beside it, and refuses
-    at once while one does. ``export_id`` defaults to today's date (UTC).
+    It holds the ClickHouse limit, so no load or read-table build runs beside it, refuses at
+    once while one does, and stops if it loses the limit. ``export_id`` defaults to today's
+    date (UTC).
     """
     settings = DuplicatesExportSettings()  # pyright: ignore[reportCallIssue]
     command = ExportDuplicateInputs(
         bucket=settings.duplicates_bucket,
         export_id=export_id or datetime.now(UTC).strftime("%Y%m%d"),
     )
+    # A failure may release admission: each part is awaited, its query ends with its stream,
+    # and a rerun rewrites the parts. A lost lease cancels the run, which keeps the slot.
     async with (
-        one_clickhouse_loader(wait=False),
-        admission.execution(),
+        one_clickhouse_reader(),
+        admission.execution(release_on_exception=True),
         bootstrap.open_duplicate_export(settings) as service,
     ):
         return await service.export(command)

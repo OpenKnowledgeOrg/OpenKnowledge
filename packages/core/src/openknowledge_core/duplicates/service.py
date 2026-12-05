@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 
 import pyarrow.parquet as pq
 
+from openknowledge_contracts.datasets import ReleaseId
 from openknowledge_contracts.manifests import Producer
 from openknowledge_core.duplicates.commands import ExportDuplicateInputs, ExportResult
 from openknowledge_core.duplicates.errors import ExportRefused
@@ -55,11 +56,7 @@ class DuplicateInputExport:
         if await self._store.stat(manifest_path) is not None:
             raise ArchiveConflict(f"{manifest_path} exists; export under another id")
         started = self._clock()
-        releases = {
-            target: found.release
-            for target in RELEASE_TARGETS
-            if (found := await self._applied.latest(target)) is not None
-        }
+        releases = await self._releases()
         files = {dataset.name: await self._dataset(command, dataset) for dataset in DATASETS}
         manifest = ExportManifest(
             export_id=command.export_id,
@@ -74,6 +71,20 @@ class DuplicateInputExport:
         if await self._store.create(manifest_path, data, content_type="application/json") is None:
             raise ArchiveConflict(f"{manifest_path} appeared during the export; check both runs")
         return ExportResult(manifest=manifest_path, rows=manifest.rows)
+
+    async def _releases(self) -> dict[str, ReleaseId]:
+        """The release each table holds, as read-table builds tell it.
+
+        A receipt counts only while it names the live table, so a staged load that recorded
+        its release and then failed before the swap is not taken for the table's contents.
+        """
+        live = await self._source.table_uuids()
+        releases: dict[str, ReleaseId] = {}
+        for target in RELEASE_TARGETS:
+            found = await self._applied.latest(target)
+            if found is not None and found.target_uuid == live.get(target.partition("@")[0]):
+                releases[target] = found.release
+        return releases
 
     async def _dataset(
         self, command: ExportDuplicateInputs, dataset: ExportDataset
@@ -103,6 +114,8 @@ class DuplicateInputExport:
                     )
                 )
                 log.info("exported %s: %d rows", path, rows)
+        if not any(file.rows for file in files):
+            raise ExportRefused(f"{dataset.name} exported no rows; nothing to detect duplicates in")
         return tuple(files)
 
 

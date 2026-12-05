@@ -1,13 +1,16 @@
 """The live rows duplicate detection reads, streamed from ClickHouse as Parquet files.
 
 Each part is one query over a key range, so it reads only the granules of that range and the
-whole export scans each table once. The settings keep it to one throttled thread that yields
-to DevTool's queries, since the server keeps serving them meanwhile.
+whole export scans each table once. The settings keep it to one thread under a read bandwidth
+cap, since the server keeps serving DevTool meanwhile. Its ``priority`` only takes effect once
+the DevTool and reader profiles set a nonzero priority themselves: the server never makes a
+query wait for one of priority 0, which those profiles still have.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, PositiveInt
 
@@ -63,7 +66,7 @@ class ExportLimits(BaseModel):
     direct_io: bool = False
     """Read past the page cache, so the scan does not evict the pages DevTool keeps hot."""
     max_seconds: PositiveInt = 3600
-    """Per part, which the server enforces, since the client waits without a timeout."""
+    """Per part, which the server enforces; the client's read timeout is set past it."""
 
 
 def export_settings(limits: ExportLimits) -> dict[str, str]:
@@ -71,7 +74,7 @@ def export_settings(limits: ExportLimits) -> dict[str, str]:
         "readonly": "2",
         "max_threads": "1",
         "max_final_threads": "1",
-        # Paused while a query of a lower value, every DevTool query, runs.
+        # Waits for running queries of a lower nonzero value; DevTool's are still 0, see above.
         "priority": "10",
         "max_local_read_bandwidth": str(limits.read_bytes_per_second),
         "max_memory_usage": "4000000000",
@@ -98,12 +101,19 @@ class ClickHouseDuplicateInputs:
         for direction in ("ASC", "DESC"):
             rows = await self._client.rows(
                 f"SELECT {key} AS key FROM {table} ORDER BY {key} {direction} LIMIT 1 "
-                "SETTINGS max_threads = 1, priority = 10"
+                "SETTINGS max_threads = 1, priority = 10, max_execution_time = 300"
             )
             if not rows:
                 return None
             bounds.append(int(rows[0]["key"]))
         return bounds[0], bounds[1]
+
+    async def table_uuids(self) -> dict[str, UUID]:
+        rows = await self._client.rows(
+            "SELECT name, uuid FROM system.tables WHERE database = currentDatabase() "
+            f"AND name IN ({', '.join(f"'{table}'" for table, _, _ in SOURCES.values())})"
+        )
+        return {row["name"]: UUID(row["uuid"]) for row in rows}
 
     async def export(self, dataset: ExportDataset, keys: KeyRange, file: Path) -> None:
         await self._client.download(
