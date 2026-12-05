@@ -11,6 +11,7 @@ from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from openknowledge_contracts.datasets import ReleaseId
@@ -56,6 +57,7 @@ class DuplicateInputExport:
         self._producer = producer
         self._clock = clock
         self._retry_delays = retry_delays
+        self._newest_papers: str | None = None
 
     async def export(self, command: ExportDuplicateInputs) -> ExportResult:
         """Write every part, then the manifest; a rerun of an unfinished export rewrites all.
@@ -73,6 +75,12 @@ class DuplicateInputExport:
         files = {dataset.name: await self._dataset(command, dataset) for dataset in DATASETS}
         await self._refuse_writes("end")
         await self._refuse_changes(live, releases)
+        # An in-place diff that failed midway leaves newer rows under the older receipt.
+        if self._newest_papers is not None and self._newest_papers > releases["papers"]:
+            raise ExportRefused(
+                f"papers holds rows of {self._newest_papers} past its applied release "
+                f"{releases['papers']}; finish or roll back that load first"
+            )
         behind = tuple(t for t in BUILT_FROM_PAPERS if releases[t] < releases["papers"])
         if behind:
             log.warning("%s built from a papers release older than %s", behind, releases["papers"])
@@ -129,6 +137,8 @@ class DuplicateInputExport:
         if bounds is None:
             raise ExportRefused(f"{dataset.name} has no rows; nothing to detect duplicates in")
         files: list[ExportFile] = []
+        if dataset.name == "papers":
+            self._newest_papers = None
         with TemporaryDirectory() as scratch:
             file = Path(scratch) / "part.parquet"
             for number, keys in enumerate(key_ranges(*bounds, dataset.parts)):
@@ -138,6 +148,10 @@ class DuplicateInputExport:
                     raise ExportRefused(f"less than {MIN_FREE_BYTES} bytes free for {name}")
                 await self._retried(partial(self._source.export, dataset, keys, file))
                 rows = await asyncio.to_thread(_rows, file, name)
+                if dataset.name == "papers" and rows:
+                    newest = await asyncio.to_thread(_newest_release, file)
+                    if self._newest_papers is None or newest > self._newest_papers:
+                        self._newest_papers = newest
                 upload = partial(self._store.replace_file, path, file, content_type=PARQUET)
                 stored = await self._retried(upload)
                 file.unlink()
@@ -182,3 +196,9 @@ def _rows(file: Path, name: str) -> int:
         return pq.read_metadata(file).num_rows  # pyright: ignore[reportUnknownMemberType]
     except (OSError, ValueError):
         raise ParquetInvalid(f"{name} is not a whole Parquet file; rerun the export") from None
+
+
+def _newest_release(file: Path) -> str:
+    """The newest ``source_release`` among a part's papers, as an ISO date."""
+    column = pq.read_table(file, columns=["source_release"])["source_release"]  # pyright: ignore[reportUnknownMemberType]
+    return pc.max(column).as_py().isoformat()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]

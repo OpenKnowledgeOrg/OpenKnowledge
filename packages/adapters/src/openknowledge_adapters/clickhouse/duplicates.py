@@ -17,7 +17,8 @@ from pydantic import BaseModel, ConfigDict, PositiveInt
 from openknowledge_adapters.clickhouse.client import ClickHouseClient
 from openknowledge_core.duplicates.models import ExportDataset, KeyRange, LiveTable
 
-RANGE = "{key} >= {{start:UInt64}} AND {key} < {{stop:UInt64}}"
+# The stop is exclusive, so it may be one past the largest UInt64 key.
+RANGE = "{key} >= {{start:UInt64}} AND {key} < {{stop:UInt128}}"
 # Per dataset: the table, its first sort key and the query, whose rows are each paper or work
 # as of now. Enums go out as text, since Parquet has no enum and DuckDB reads bytes as a BLOB.
 SOURCES: dict[str, tuple[str, str, str]] = {

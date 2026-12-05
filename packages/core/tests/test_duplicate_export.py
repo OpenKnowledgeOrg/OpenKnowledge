@@ -1,6 +1,6 @@
 import asyncio
 import json
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from uuid import UUID
 
@@ -46,12 +46,14 @@ class Source:
         chosen: bool = True,
         change: str | None = None,
         flaky: int = 0,
+        papers_release: str = "2026-11-24",
     ) -> None:
         self.keys = keys
         self.broken = broken
         self.chosen = chosen  # False: xwalk has rows, but none its query selects
         self.change = change
         self.flaky = flaky  # transient failures before the first part goes through
+        self.papers_release = papers_release  # newer than applied: a diff that failed midway
         self.live = {name: LiveTable(UUID(int=n), 5) for n, name in enumerate(TABLES, 1)}
         self.writes: list[str] = []
 
@@ -77,14 +79,21 @@ class Source:
         found = [key for key in self.keys[dataset.name] if keys.start <= key < keys.stop]
         if dataset.name == "xwalk" and not self.chosen:
             found = []
-        await asyncio.to_thread(write, file, None if dataset.name == self.broken else found)
+        release = self.papers_release if dataset.name == "papers" else None
+        keys_out = None if dataset.name == self.broken else found
+        await asyncio.to_thread(write, file, keys_out, release)
 
 
-def write(file: Path, keys: list[int] | None) -> None:
+def write(file: Path, keys: list[int] | None, release: str | None = None) -> None:
     if keys is None:  # a query that broke off after its first bytes
         file.write_bytes(b"PAR1\x15\x00")
         return
-    table = pa.table({"key": pa.array(keys, pa.uint64())})  # pyright: ignore[reportUnknownMemberType]
+    key = pa.array(keys, pa.uint64())  # pyright: ignore[reportUnknownMemberType]
+    if release is None:
+        table = pa.table({"key": key})  # pyright: ignore[reportUnknownMemberType]
+    else:
+        released = pa.array([date.fromisoformat(release)] * len(keys), pa.date32())  # pyright: ignore[reportUnknownMemberType]
+        table = pa.table({"key": key, "source_release": released})  # pyright: ignore[reportUnknownMemberType]
     pq.write_table(table, file)  # pyright: ignore[reportUnknownMemberType]
 
 
@@ -147,6 +156,7 @@ async def test_every_key_lands_in_one_part_and_the_manifest_comes_last() -> None
             (Source({d.name: KEYS for d in DATASETS}, change=change), ExportRefused)
             for change in (*CHANGES, "still writing")
         ),
+        (Source({d.name: KEYS for d in DATASETS}, papers_release="2026-12-01"), ExportRefused),
     ],
     ids=[
         "a part broke off",
@@ -156,6 +166,7 @@ async def test_every_key_lands_in_one_part_and_the_manifest_comes_last() -> None
         "a table was swapped",
         "a table was written",
         "a write still runs",
+        "papers holds an unfinished diff",
     ],
 )
 async def test_an_export_that_cannot_finish_writes_no_manifest(

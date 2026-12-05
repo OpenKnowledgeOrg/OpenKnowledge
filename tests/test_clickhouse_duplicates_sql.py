@@ -45,7 +45,7 @@ def test_each_dataset_exports_only_live_rows_of_its_range(tmp_path: Path) -> Non
     parquet = tmp_path / "papers.parquet"
     queries = "".join(f"{export_sql(name)} FORMAT JSONEachRow;\n" for name in SOURCES)
     # A range without rows: start and stop are the same.
-    empty = export_sql("papers").replace("{stop:UInt64}", "{start:UInt64}")
+    empty = export_sql("papers").replace("{stop:UInt128}", "{start:UInt64}")
     sql = (
         f"{up()}{ROWS}{sets}{queries}"
         f"{export_sql('papers')} INTO OUTFILE '{parquet}' FORMAT Parquet;\n"
