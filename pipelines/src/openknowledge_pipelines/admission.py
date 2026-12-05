@@ -4,10 +4,11 @@ import asyncio
 import logging
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from typing import Literal
 from uuid import UUID, uuid4
 
+import anyio
 import httpx
 from prefect.client.orchestration import PrefectClient, SyncPrefectClient, get_client
 from prefect.client.schemas.actions import (
@@ -115,12 +116,15 @@ def _retried[T](call: Callable[[], T]) -> T:
 
 
 @asynccontextmanager
-async def execution(*, release_on_exception: bool = False) -> AsyncGenerator[None]:
+async def execution(
+    *, release_on_exception: bool = False, release_on_cancel: bool = False
+) -> AsyncGenerator[None]:
     """Hold one admission slot for the work inside.
 
     A failure retains the slot, since it may leave Batch, native or database work alive.
     Search may release on Exception: it awaits its requests and its writes are idempotent.
-    Cancellation and other BaseExceptions still retain the slot, as does uncertain acquisition.
+    Work that only reads, whose requests end when cancelled, may release on cancellation too.
+    Other BaseExceptions still retain the slot, as does uncertain acquisition.
     """
     _require_server()
     owner = uuid4().hex
@@ -179,6 +183,12 @@ async def execution(*, release_on_exception: bool = False) -> AsyncGenerator[Non
         except BaseException as exc:
             if release_on_exception and isinstance(exc, Exception):
                 await _release(client, current.id, owner)
+            elif release_on_cancel and isinstance(exc, asyncio.CancelledError):
+                # A lost lease cancels through an anyio scope, which cancels every await
+                # inside it until it exits, so the release would never be sent unshielded.
+                # An uncertain release is logged for reconciliation; the cancellation goes on.
+                with anyio.CancelScope(shield=True), suppress(AdmissionError):
+                    await _release(client, current.id, owner)
             else:
                 _LOG.error("Execution failed or interrupted; admission retained owner=%s", owner)
             raise
