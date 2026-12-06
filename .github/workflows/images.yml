@@ -145,6 +145,7 @@ jobs:
           repository: OpenKnowledgeOrg/OpenKnowledgeInfra
           ref: main
           path: infra
+          fetch-depth: 0
           token: ${{ steps.app.outputs.token }}
       - name: Open or update the pin pull request
         env:
@@ -162,11 +163,7 @@ jobs:
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::bad digest '$DIGEST'"; exit 1; }
           new=${GITHUB_SHA::7}
           cd infra
-          # shellcheck disable=SC2016
-          pattern='The checked-in digest is the image of Hub `([0-9a-f]+)`'
-          old=$(sed -nE "s/.*${pattern}.*/\1/p" README.md)
-          [ -n "$old" ] || { echo "::error::README has no checked-in digest line"; exit 1; }
-          sed -Ei "s/${pattern}/The checked-in digest is the image of Hub \`${new}\`/" README.md
+          old_digest=$(sed -nE '/OKP_IMAGE_DIGEST:/ { s/.*(sha256:[0-9a-f]{64}).*/\1/p; q; }' deploy/control/compose.yaml)
           for file in deploy/control/compose.yaml deploy/search/compose.yaml; do
             sed -Ei "/pipelines@sha256:|OKP_IMAGE_DIGEST:/ s/sha256:[0-9a-f]{64}/${DIGEST}/" "$file"
             changed=$(git diff --numstat -- "$file" | cut -f1,2)
@@ -175,16 +172,40 @@ jobs:
               exit 1
             fi
           done
-          if git diff --quiet; then
+          if git diff --quiet -- deploy/control/compose.yaml deploy/search/compose.yaml; then
             echo "Infra already pins $DIGEST"
             exit 0
+          fi
+          old=""
+          if [ -n "$old_digest" ]; then
+            old=$(git log -n 1 -S "$old_digest" --format=%s -- deploy/control/compose.yaml \
+              | sed -nE 's/.*Hub (main at )?([0-9a-f]{7,40})([^0-9a-f].*|$)/\2/p')
+          fi
+          if [ -z "$old" ]; then
+            old=$(git log -n 1 --extended-regexp --grep='Hub (main at )?[0-9a-f]{7,40}' --format=%s -- deploy/control/compose.yaml \
+              | sed -nE 's/.*Hub (main at )?([0-9a-f]{7,40})([^0-9a-f].*|$)/\2/p')
+          fi
+          # shellcheck disable=SC2016
+          doc_pattern='([Tt]he checked-in digest is the image of Hub `)([0-9a-f]+)(`)'
+          if [ -z "$old" ]; then
+            for doc in docs/opensearch.md README.md; do
+              [ -f "$doc" ] || continue
+              old=$(sed -nE "/${doc_pattern}/ { s/.*${doc_pattern}.*/\2/p; q; }" "$doc")
+              [ -n "$old" ] && break
+            done
+          fi
+          : "${old:=unknown}"
+          if [ -f docs/opensearch.md ] && grep -Eq "$doc_pattern" docs/opensearch.md; then
+            sed -Ei "s/${doc_pattern}/\1${new}\3/" docs/opensearch.md
           fi
 
           cd ../hub
           {
             echo "## What changes"
             echo "Control and search run the pipelines image of Hub ${new} (\`${DIGEST}\`), replacing Hub ${old}."
-            echo "Hub changes: https://github.com/${GITHUB_REPOSITORY}/compare/${old}...${GITHUB_SHA}"
+            if [ "$old" != "unknown" ]; then
+              echo "Hub changes: https://github.com/${GITHUB_REPOSITORY}/compare/${old}...${GITHUB_SHA}"
+            fi
             echo
             echo "## Cost"
             echo "None."
@@ -192,7 +213,7 @@ jobs:
             echo "## Before merge"
             echo "Merging deploys this image: the Infra rollout starts on the merge, after its preflight. Check before merging:"
             echo "- no search diff is unfinished (the preflight refuses one too)"
-            echo "- not within a few hours of the Saturday 00:30 UTC S2 sync"
+            echo "- not within a few hours of the daily 01:30 Europe/Zurich S2 sync"
             echo "- the migration and part-count notes below"
             echo "- VM resizes and secrets go in separate changes"
             echo
