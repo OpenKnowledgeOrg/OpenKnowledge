@@ -195,18 +195,24 @@ _WORKS: dict[str, str] = {
     "updated_date": "toDateTime(updated_date, 'UTC')",
 }
 
-# Each word paired with each of its positions, sorted by position, then by word bytes; gaps close.
+# Each non-empty word paired with each of its positions, sorted by position, then by word bytes;
+# gaps close. OpenAlex occasionally emits duplicate keys with split position arrays or empty-string
+# tokens at stripped markup positions; empty keys are dropped so they do not inject extra spaces.
 _ABSTRACT = (
     "arrayStringConcat(arrayMap(t -> tupleElement(t, 2), arraySort(arrayFlatten(arrayMap("
     "kv -> arrayMap(p -> (p, tupleElement(kv, 1)), tupleElement(kv, 2)), "
-    "JSONExtractKeysAndValues(index_json, 'Array(UInt32)'))))), ' ')"
+    "arrayFilter(kv -> tupleElement(kv, 1) != '', "
+    "JSONExtractKeysAndValues(index_json, 'Array(UInt32)')))))), ' ')"
 )
-# An index failing this loads as an empty abstract. Positions are checked to fit UInt32, so the
-# typed extraction above cannot clamp one silently.
+# An index failing this loads as an empty abstract. Duplicate keys and empty-string tokens are
+# accepted when at least one non-empty word is present, preserving the invariant that any non-null,
+# non-empty valid index rebuilds to a non-empty abstract. Positions are checked to fit UInt32, so
+# the typed extraction above cannot clamp one silently.
 _IS_INDEX = (
-    "match(index_json, '^\\\\s*(null)?\\\\s*$') OR (JSONType(index_json) = 'Object' "
-    "AND length(JSONExtractKeys(index_json)) = length(arrayDistinct(JSONExtractKeys(index_json))) "
-    "AND arrayAll(kv -> tupleElement(kv, 1) != '' AND JSONType(tupleElement(kv, 2)) = 'Array' "
+    "match(index_json, '^\\\\s*(null|\\\\{\\\\s*\\\\})?\\\\s*$') "
+    "OR (JSONType(index_json) = 'Object' "
+    "AND arrayExists(kv -> tupleElement(kv, 1) != '', JSONExtractKeysAndValuesRaw(index_json)) "
+    "AND arrayAll(kv -> JSONType(tupleElement(kv, 2)) = 'Array' "
     "AND length(JSONExtractArrayRaw(tupleElement(kv, 2))) > 0 "
     "AND arrayAll(p -> JSONType(p) = 'Int64' AND JSONExtractInt(p) BETWEEN 0 AND 4294967295, "
     "JSONExtractArrayRaw(tupleElement(kv, 2))), JSONExtractKeysAndValuesRaw(index_json)))"
