@@ -178,23 +178,23 @@ jobs:
           fi
           old=""
           if [ -n "$old_digest" ]; then
-            old=$(git log -n 1 -S "$old_digest" --format=%s -- deploy/control/compose.yaml \
-              | sed -nE 's/.*Hub (main at )?([0-9a-f]{7,40})([^0-9a-f].*|$)/\2/p')
-          fi
-          if [ -z "$old" ]; then
-            old=$(git log -n 1 --extended-regexp --grep='Hub (main at )?[0-9a-f]{7,40}' --format=%s -- deploy/control/compose.yaml \
-              | sed -nE 's/.*Hub (main at )?([0-9a-f]{7,40})([^0-9a-f].*|$)/\2/p')
-          fi
-          # shellcheck disable=SC2016
-          doc_pattern='([Tt]he checked-in digest is the image of Hub `)([0-9a-f]+)(`)'
-          if [ -z "$old" ]; then
-            for doc in docs/opensearch.md README.md; do
-              [ -f "$doc" ] || continue
-              old=$(sed -nE "/${doc_pattern}/ { s/.*${doc_pattern}.*/\2/p; q; }" "$doc")
-              [ -n "$old" ] && break
-            done
+            while read -r rev subject; do
+              [ -n "$rev" ] || continue
+              grep -Eiq '^revert\b' <<< "$subject" && continue
+              patch=$(git show --format= -m --first-parent "$rev" -- deploy/control/compose.yaml)
+              if grep -Eq "^\+.*(pipelines@|OKP_IMAGE_DIGEST:).*${old_digest}" <<< "$patch"; then
+                candidate=$(printf '%s\n' "$subject" \
+                  | sed -nE 's/.*Hub (main at )?([0-9a-f]{7,40})([^0-9a-f].*|$)/\2/p')
+                if [ -n "$candidate" ]; then
+                  old=$candidate
+                  break
+                fi
+              fi
+            done < <(git log -S "$old_digest" --format='%H %s' -- deploy/control/compose.yaml)
           fi
           : "${old:=unknown}"
+          # shellcheck disable=SC2016
+          doc_pattern='([Tt]he checked-in digest is the image of Hub `)([0-9a-f]+)(`)'
           if [ -f docs/opensearch.md ] && grep -Eq "$doc_pattern" docs/opensearch.md; then
             sed -Ei "s/${doc_pattern}/\1${new}\3/" docs/opensearch.md
           fi
@@ -217,7 +217,7 @@ jobs:
             echo "- the migration and part-count notes below"
             echo "- VM resizes and secrets go in separate changes"
             echo
-            if base=$(git rev-parse --verify --quiet "${old}^{commit}"); then
+            if [ "$old" != "unknown" ] && base=$(git rev-parse --verify --quiet "${old}^{commit}"); then
               highest=$(git ls-tree --name-only "$base" migrations/clickhouse/ | sed -nE 's|.*/([0-9]+)_.*|\1|p' | sort -n | tail -1)
               echo "### Migrations"
               changes=$(git diff --name-status "$base" "$GITHUB_SHA" -- migrations/clickhouse)
