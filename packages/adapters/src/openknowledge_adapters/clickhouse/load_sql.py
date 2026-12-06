@@ -1,6 +1,7 @@
 """SQL that loads one archived object into its dataset's table.
 
-ClickHouse reads the object as text, one record per line, parses each line once with
+ClickHouse reads the object as text, one record per line, guards non-object lines with
+``JSONType(line)`` where record checks run, performs one shared key/value extraction per line with
 ``JSONExtractKeysAndValuesRaw``, and checks every field against the contract before extracting
 values, because ClickHouse's JSON input formats accept missing fields, quoted numbers and
 overflowing integers. A failing record stops the insert with
@@ -260,9 +261,10 @@ class _Query:
                 return f"if({_is_null(raw)}, NULL, {raw} = 'true')"
             return f"{raw} = 'true'"
         name = _TYPES[scalar]
+        token = _int_raw(scalar, raw)
         if field.nullable:
-            return f"to{name}OrNull({raw})"
-        return f"coalesce(to{name}OrNull({raw}), to{name}(0))"
+            return f"to{name}OrNull({token})"
+        return f"coalesce(to{name}OrNull({token}), to{name}(0))"
 
     def _check(self, field: ArrowField, raw: str, path: str) -> str:
         condition = self._typed(field.type, raw, path)
@@ -304,7 +306,7 @@ class _Query:
             return f"startsWith({raw}, '\"')"
         if scalar == pa.bool_():
             return f"({raw} = 'true' OR {raw} = 'false')"
-        return f"to{_TYPES[scalar]}OrNull({raw}) IS NOT NULL"
+        return f"to{_TYPES[scalar]}OrNull({_int_raw(scalar, raw)}) IS NOT NULL"
 
     def _object(self, raw: str, fields: Sequence[ArrowField], path: str) -> str:
         kv = self._variable()
@@ -433,6 +435,13 @@ def _scalar(type_: pa.DataType) -> pa.DataType:
     if type_ not in _TYPES:
         raise TypeError(f"no load check for {type_}")
     return type_
+
+
+def _int_raw(scalar: pa.DataType, raw: str) -> str:
+    """Normalize ClickHouse's ``'-0'`` token from JSON ``-0.0``/``-0e0`` for unsigned integers."""
+    if pa.types.is_unsigned_integer(scalar):
+        return f"if({raw} = '-0', '0', {raw})"
+    return raw
 
 
 def _is_composite(type_: pa.DataType) -> bool:
