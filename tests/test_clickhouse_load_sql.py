@@ -806,3 +806,108 @@ def test_search_base_reads_latest_papers_after_merges(tmp_path: Path) -> None:
         high="3",
     )
     assert {row["corpusid"]: row["title"] for row in found} == {1: "updated", 3: "unchanged"}
+
+
+@contracts
+def test_load_sql_parses_each_line_once(contract: DatasetContract) -> None:
+    for sql in (
+        upsert_query(contract),
+        delete_query(contract),
+        problems_query(contract),
+        duplicates_query(contract, 1),
+    ):
+        assert sql.count("JSONExtractKeysAndValuesRaw(line)") == 1
+        assert "JSONExtractRaw(line," not in sql
+
+
+@needs_clickhouse
+def test_single_pass_json_edge_cases(tmp_path: Path) -> None:
+    """Whitespace, escapes, nested duplicates, repeated unknown keys, and all-null arrays."""
+    paper = accepted(PAPERS)[0]
+    paper_line = json.dumps(paper)
+    # Valid paper with extra whitespace, empty strings, escapes, and unicode escapes.
+    tricky: dict[str, Json] = {
+        **paper,
+        "corpusid": 42,
+        "title": "",
+        "venue": 'line1\n"quoted"\\slash\t\u00e9',
+        "externalids": {"DOI": "", "MAG": 'a"b\\c', "ACL": None},
+        "authors": [{"authorId": None, "name": ""}, {"authorId": "7", "name": 'A\\B "C"'}],
+        "publicationtypes": ["", 'Type "1"'],
+    }
+    spaced = (
+        '{ "corpusid" : \t 42 , "externalids" : { "DOI" : "" , "MAG" : "a\\"b\\\\c" , '
+        '"ACL" : null } , "url" : '
+        + json.dumps(tricky["url"])
+        + ' , "title" : "" , "authors" : [ { "authorId" : null , "name" : "" } , '
+        '{ "authorId" : "7" , "name" : "A\\\\B \\"C\\"" } ] , '
+        '"venue" : "line1\\n\\"quoted\\"\\\\slash\\t\\u00e9" , '
+        '"publicationvenueid" : '
+        + json.dumps(tricky["publicationvenueid"])
+        + ' , "year" : '
+        + json.dumps(tricky["year"])
+        + ' , "referencecount" : '
+        + json.dumps(tricky["referencecount"])
+        + ' , "citationcount" : '
+        + json.dumps(tricky["citationcount"])
+        + ' , "influentialcitationcount" : '
+        + json.dumps(tricky["influentialcitationcount"])
+        + ' , "isopenaccess" : true , "s2fieldsofstudy" : '
+        + json.dumps(tricky["s2fieldsofstudy"])
+        + ' , "publicationtypes" : [ "" , "Type \\"1\\"" ] , "publicationdate" : '
+        + json.dumps(tricky["publicationdate"])
+        + ' , "journal" : '
+        + json.dumps(tricky["journal"])
+        + " }"
+    )
+    assert load(PAPERS, tmp_path / "spaced", [spaced]) == rows(PAPERS, [tricky])
+
+    # All-null composite array in citations.intents must keep length 2 as [[], []], not [].
+    citation: dict[str, Json] = {**accepted(CITATIONS)[0], "intents": [None, None]}
+    assert load(CITATIONS, tmp_path / "all_null_intents", [json.dumps(citation)]) == rows(
+        CITATIONS, [citation]
+    )
+
+    # Nested duplicate keys and repeated unknown top-level keys must fail with exact messages.
+    dup_cases = [
+        (
+            '{"surprise": 1, "surprise": 2, ' + paper_line[1:],
+            "papers: a record repeats a key",
+        ),
+        (
+            paper_line.replace(
+                json.dumps(paper["externalids"]),
+                '{"DOI": "a", "DOI": "b"}',
+            ),
+            "papers: externalids breaks the contract",
+        ),
+        (
+            paper_line.replace(
+                json.dumps(paper["authors"]),
+                '[{"authorId": "1", "authorId": "2", "name": "A"}]',
+            ),
+            "papers: authors breaks the contract",
+        ),
+        (
+            paper_line.replace(
+                json.dumps(paper["authors"]),
+                '[{"name": "A", "name": "B"}]',
+            ),
+            "papers: authors breaks the contract",
+        ),
+    ]
+    source = gz(tmp_path / "dups.gz", [line for line, _ in dup_cases])
+    found = clickhouse_local(
+        problems_query(PAPERS, "file") + "\nFORMAT JSONEachRow", tmp_path, **params(source)
+    )
+    assert {row["line"]: row["problem"] for row in found} == dict(dup_cases)
+
+    # Spaced empty array in citations.intents must still be refused by null_as_empty.
+    cit_line = json.dumps(accepted(CITATIONS)[0]).replace(
+        json.dumps(accepted(CITATIONS)[0]["intents"]), "[ [   ] ]"
+    )
+    cit_src = gz(tmp_path / "cit_empty.gz", [cit_line])
+    cit_found = clickhouse_local(
+        problems_query(CITATIONS, "file") + "\nFORMAT JSONEachRow", tmp_path, **params(cit_src)
+    )
+    assert cit_found == [{"line": cit_line, "problem": "citations: intents breaks the contract"}]
