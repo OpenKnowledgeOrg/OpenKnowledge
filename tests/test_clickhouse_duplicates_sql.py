@@ -9,8 +9,10 @@ import pyarrow.parquet as pq
 
 from openknowledge_adapters.clickhouse.duplicates import (
     LIVE_TABLES_SQL,
+    NEWEST_PAPERS_SQL,
     RUNNING_WRITES_SQL,
     SOURCES,
+    UNFINISHED_MUTATIONS_SQL,
     ExportLimits,
     bound_sql,
     export_settings,
@@ -91,6 +93,8 @@ def test_bounds_and_live_tables_read_what_the_export_checks(tmp_path: Path) -> N
         "DELETE FROM paper_xwalk WHERE corpusid = 1;\n"
         f"{LIVE_TABLES_SQL} FORMAT JSONEachRow;\n"
         f"{RUNNING_WRITES_SQL} FORMAT JSONEachRow;\n"
+        f"{UNFINISHED_MUTATIONS_SQL} FORMAT JSONEachRow;\n"
+        f"{NEWEST_PAPERS_SQL} FORMAT JSONEachRow;\n"
     )
     rows = clickhouse_local(sql, tmp_path / "db")
 
@@ -103,7 +107,29 @@ def test_bounds_and_live_tables_read_what_the_export_checks(tmp_path: Path) -> N
     assert sorted(first) == sorted(table for table, _, _ in SOURCES.values())
     assert first == merged
     assert deleted["paper_xwalk"][1] > first["paper_xwalk"][1]
-    assert len(rows) == 20  # and no write is running
+    assert rows[20:] == [{"release": "2026-11-24"}]  # no write or mutation running
+
+
+@needs_clickhouse
+def test_newest_papers_includes_deletion_tombstones_and_max_uint64_key(tmp_path: Path) -> None:
+    max_key = (1 << 64) - 1
+    sql = (
+        f"{up()}"
+        f"{NEWEST_PAPERS_SQL} FORMAT JSONEachRow;\n"
+        "INSERT INTO papers (corpusid, title, authors, externalids, source_release, is_deleted) "
+        f"VALUES ({max_key}, 'edge', [], {{}}, '2026-11-24', 0), "
+        "(9, '', [], {}, '2026-12-01', 1);\n"
+        f"{NEWEST_PAPERS_SQL} FORMAT JSONEachRow;\n"
+        f"{export_sql('papers')} FORMAT JSONEachRow;\n"
+    )
+    rows = clickhouse_local(sql, tmp_path / "db", start=str(max_key), stop=str(max_key + 1))
+    assert len(rows) == 2
+    assert rows[0] == {"release": "2026-12-01"}
+    assert (rows[1]["corpusid"], rows[1]["title"], rows[1]["source_release"]) == (
+        max_key,
+        "edge",
+        "2026-11-24",
+    )
 
 
 def test_every_dataset_has_a_query() -> None:

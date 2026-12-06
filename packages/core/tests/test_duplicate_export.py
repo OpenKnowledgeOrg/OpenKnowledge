@@ -34,6 +34,7 @@ TABLES = ("papers", "paper_xwalk", "paper_abstract_best", "openalex_works")
 CHANGES = {
     "swapped": ("paper_xwalk", LiveTable(UUID(int=9), 5)),
     "written": ("papers", LiveTable(UUID(int=1), 6)),
+    "truncated": ("papers", LiveTable(UUID(int=1), 0)),
 }
 
 
@@ -62,6 +63,9 @@ class Source:
 
     async def running_writes(self) -> list[str]:
         return self.writes
+
+    async def newest_papers_release(self) -> str | None:
+        return self.papers_release if self.keys["papers"] else None
 
     async def key_bounds(self, dataset: ExportDataset) -> tuple[int, int] | None:
         keys = self.keys[dataset.name]
@@ -165,6 +169,7 @@ async def test_every_key_lands_in_one_part_and_the_manifest_comes_last() -> None
         "a part failed past its retries",
         "a table was swapped",
         "a table was written",
+        "a table block decreased",
         "a write still runs",
         "papers holds an unfinished diff",
     ],

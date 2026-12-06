@@ -43,13 +43,16 @@ existing GCS store, then deleted. Why not ClickHouse's `s3()` table function wit
 streamed answer (`wait_end_of_query = 0`, nothing buffered on the server). Key-range parts read
 only their granules, so the whole export is one scan per table. Optional
 `OKP_DUPLICATES_DIRECT_IO` bypasses the page cache (untested on prod). The client gives up
-600 s after the server's part limit; the small queries (bounds, tables, `applied`,
-processes) have a 60 s client timeout and `max_execution_time`. Losing the `clickhouse` lease
+600 s after the server's part limit; the small queries (bounds, tables, newest `papers` release,
+processes, mutations, `applied`) have a 60 s client timeout, and all except `applied` also set a
+60 s server-side `max_execution_time`. Losing the `clickhouse` lease
 cancels the run (and so the part's query) and releases its admission slot, but the cancel can
 come after a loader took the slot, and a cancelled load's statement keeps running on the
 server. So the run also refuses at its start and end while `system.processes` shows a write in
-the database, and before the manifest when a table's UUID, highest block number (raised by an
-insert or mutation, not by a merge) or `applied` release changed. A transient failure of a
+the database or `system.mutations` shows an unfinished mutation on an exported table, before
+exporting if `papers` holds rows or deletion tombstones past its `applied` release, and before
+the manifest when a table's UUID, highest block number (changed by an insert, mutation, or
+truncate/drop, not by a merge) or `applied` release changed. A transient failure of a
 part's query or upload, or of the manifest, is retried twice with backoff.
 
 `priority` does not make the export yield yet. ClickHouse makes a query wait only while a query
@@ -125,9 +128,9 @@ v1 (metadata only, opaque ids) to `duplicates/output/<id>/judge/`. Judging itsel
 subscriptions, as in v1; it is not part of this step's code.
 
 **Follow-up:** run the export as a read-only ClickHouse user instead of the loaders'
-`openknowledge` user, so a bug cannot write. It needs a `users.d` change, and a check that
-the new user still sees the loaders' statements in `system.processes` (the shared user sees its
-own without any grant).
+`openknowledge` user, so a bug cannot write. It needs a `users.d` change (including explicit
+`GRANT SELECT ON system.processes` and `GRANT SELECT ON system.mutations`, which ClickHouse 26.8
+requires on the `openknowledge` user as well).
 
 ## Open decisions for Felix
 

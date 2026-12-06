@@ -15,7 +15,9 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, PositiveInt
 
 from openknowledge_adapters.clickhouse.client import ClickHouseClient
+from openknowledge_contracts.datasets import ReleaseId
 from openknowledge_core.duplicates.models import ExportDataset, KeyRange, LiveTable
+from openknowledge_core.ingestion.errors import TableAccessDenied
 
 # The stop is exclusive, so it may be one past the largest UInt64 key.
 RANGE = "{key} >= {{start:UInt64}} AND {key} < {{stop:UInt128}}"
@@ -71,6 +73,8 @@ def bound_sql(dataset: str, direction: str) -> str:
     return f"SELECT {key} AS key FROM {table} ORDER BY {key} {direction} LIMIT 1 {SMALL}"
 
 
+_EXPORTED_TABLES = ", ".join(sorted({f"'{table}'" for table, _, _ in SOURCES.values()}))
+
 # A merge keeps the highest block number and data version of the parts it joins; an insert
 # takes a new block number, and a mutation, a lightweight delete too, a new data version.
 LIVE_TABLES_SQL = (
@@ -78,15 +82,28 @@ LIVE_TABLES_SQL = (
     "LEFT JOIN (SELECT table, max(greatest(max_block_number, toInt64(data_version))) AS block "
     "FROM system.parts WHERE database = currentDatabase() AND active GROUP BY table) AS p "
     "ON p.table = t.name WHERE t.database = currentDatabase() "
-    f"AND t.name IN ({', '.join(sorted({f"'{table}'" for table, _, _ in SOURCES.values()}))}) "
+    f"AND t.name IN ({_EXPORTED_TABLES}) "
     f"{SMALL}"
 )
-# Statements of any user that are not reads: a load's inserts, deletes, swaps and drops. The
-# loaders run as this user, so seeing theirs needs no grant.
+# Statements of any user that are not reads: a load's inserts, deletes, swaps and drops.
+# ClickHouse 26.8 requires an explicit GRANT SELECT ON system.processes even for own queries.
 RUNNING_WRITES_SQL = (
     "SELECT query_id FROM system.processes WHERE current_database = currentDatabase() "
     "AND query_kind NOT IN ('Select', 'Show', 'Describe', 'Exists', 'Explain') "
     f"ORDER BY query_id {SMALL}"
+)
+# Background mutations (including abandoned lightweight deletes) rewrite parts one at a time,
+# so max(data_version) stops changing after the first part finishes.
+# Requires GRANT SELECT ON system.mutations.
+UNFINISHED_MUTATIONS_SQL = (
+    "SELECT concat('mutation:', table, ':', mutation_id) AS query_id FROM system.mutations "
+    f"WHERE database = currentDatabase() AND NOT is_done AND table IN ({_EXPORTED_TABLES}) "
+    f"ORDER BY query_id {SMALL}"
+)
+# Reads only the 2-byte source_release column across all papers rows (including deletion
+# tombstones) while ClickHouse excludes lightweight-deleted rows automatically.
+NEWEST_PAPERS_SQL = (
+    f"SELECT toString(max(source_release)) AS release FROM papers HAVING count() > 0 {SMALL}"
 )
 
 
@@ -147,7 +164,24 @@ class ClickHouseDuplicateInputs:
         return {row["name"]: LiveTable(UUID(row["uuid"]), int(row["block"])) for row in rows}
 
     async def running_writes(self) -> list[str]:
-        return [row["query_id"] for row in await self._client.rows(RUNNING_WRITES_SQL)]
+        try:
+            processes = await self._client.rows(RUNNING_WRITES_SQL)
+        except TableAccessDenied:
+            raise TableAccessDenied(
+                "the duplicates export checks running writes; grant SELECT ON system.processes"
+            ) from None
+        try:
+            mutations = await self._client.rows(UNFINISHED_MUTATIONS_SQL)
+        except TableAccessDenied:
+            raise TableAccessDenied(
+                "the duplicates export checks unfinished mutations; "
+                "grant SELECT ON system.mutations"
+            ) from None
+        return [row["query_id"] for row in (*processes, *mutations)]
+
+    async def newest_papers_release(self) -> ReleaseId | None:
+        rows = await self._client.rows(NEWEST_PAPERS_SQL)
+        return rows[0]["release"] if rows else None
 
     async def export(self, dataset: ExportDataset, keys: KeyRange, file: Path) -> None:
         await self._client.download(

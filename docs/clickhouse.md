@@ -122,8 +122,11 @@ the `devtool` and `reader` profiles leave theirs at 0.
 holds the `clickhouse` limit, refuses while a load or read-table build holds it, and is
 cancelled if it fails to renew the limit's lease, which releases its admission slot. The limit
 alone does not prove that no load ran, since a cancelled load's statement keeps running on the
-server, so the export also refuses when a write runs in the database at its start or end, or
-when a table's UUID, highest block number or `applied` release changed between them. Start it
+server, so the export also refuses when a write runs in `system.processes` or an unfinished
+mutation exists in `system.mutations` at its start or end, when `papers` holds rows or deletion
+tombstones past its `applied` release, or when a table's UUID, highest block number or `applied`
+release changed between them. ClickHouse 26.8 requires `GRANT SELECT ON system.processes` and
+`GRANT SELECT ON system.mutations` on the export user. Start it
 once `s2-sync` and the search index after it have finished. Each part stays on the control
 VM's disk until uploaded, about 0.5 GB for `papers`.
 
