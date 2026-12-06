@@ -304,10 +304,28 @@ def wide_read_settings(contract: DatasetContract) -> str:
     return f"\nSETTINGS {_WIDE_READ_SETTINGS}" if _wide(contract) else ""
 
 
+# OpenAlex's works Parquet carries a top-level ``institutions`` column but leaves it empty on
+# every row; the work's institutions live under ``authorships[].institutions``. Fall back to
+# the distinct non-null IDs from ``authorships`` when the top-level list is empty.
+_AUTHORSHIP_INSTITUTIONS = (
+    "CAST("
+    "if(notEmpty(`institutions`), "
+    "arrayMap(x0 -> tuple(toUInt64OrNull(substring(tupleElement(x0, 'id'), 23))), "
+    "`institutions`), "
+    "arrayMap(x0 -> tuple(x0), arrayDistinct(arrayFilter(x0 -> isNotNull(x0), "
+    "arrayFlatten(arrayMap(x0 -> arrayMap(x1 -> "
+    "toUInt64OrNull(substring(tupleElement(x1, 'id'), 23)), "
+    "tupleElement(x0, 'institutions')), `authorships`)))))"
+    "), 'Array(Tuple(id Nullable(UInt64)))')"
+)
+
+
 def _full_projection(contract: DatasetContract) -> dict[str, str]:
     selects = _record_selects(contract, fields_of(contract.source))
     if contract.key != ("id",):
         selects[contract.key[0]] = _WORK_ID
+    if contract.name == "works-authorships":
+        selects["institutions"] = _AUTHORSHIP_INSTITUTIONS
     return selects
 
 

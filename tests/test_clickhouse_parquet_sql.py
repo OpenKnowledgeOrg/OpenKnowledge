@@ -383,7 +383,7 @@ def test_the_load_sql_receipts_hash_is_unchanged() -> None:
     hashes = "".join(sql_sha256(parquet_upsert_query(c)) for c in CONTRACTS.values())
     # Receipts hold these hashes; a change reloads every OpenAlex table.
     assert hashlib.sha256(hashes.encode()).hexdigest() == (
-        "0f024d86b5f470587ad384f8554d15e64f2c9490ec22f25129bcfd87f2231c9f"
+        "b071d7be9b9eaa138c008e6e900d5c1bc04c7be2f21d1a6c6a737c8f2fc85c85"
     )
 
 
@@ -539,8 +539,10 @@ def test_nested_work_projections_round_trip(tmp_path: Path) -> None:
     assert authorship["author"]["id"] == 4 and authorship["author_position"] == "first"
     assert authorship["affiliations"][0]["institution_ids"] == [5]
     assert authorship["institutions"] == [{"id": 5}]
+    assert author["institutions"] == [{"id": 5}]
     assert author["corresponding_author_ids"] == [4]
     assert no_author["authorships"] == []
+    assert no_author["institutions"] == []
     assert location["locations"][0]["source"] == {"id": 123}
     assert location["has_primary_location"] is True
     assert no_location["has_primary_location"] is False
@@ -574,6 +576,195 @@ def test_nested_work_projections_round_trip(tmp_path: Path) -> None:
         )
         assert rejected.returncode != 0
         assert f"{CONTRACTS[dataset].table}: {column} breaks the contract" in rejected.stderr
+
+
+@needs_clickhouse
+def test_work_authorships_populates_institutions_from_real_shape_parquet(tmp_path: Path) -> None:
+    """Real OpenAlex works Parquet leaves top-level institutions empty; derive from authorships."""
+    nested_institution = pa.struct(
+        [
+            ("country_code", _S),
+            ("display_name", _S),
+            ("id", _S),
+            ("lineage", pa.list_(_S)),
+            ("ror", _S),
+            ("type", _S),
+        ]
+    )
+    top_institution = pa.struct(
+        [
+            ("id", _S),
+            ("display_name", _S),
+            ("ror", _S),
+            ("country_code", _S),
+            ("type", _S),
+            ("lineage", pa.list_(_S)),
+        ]
+    )
+    authorship = pa.struct(
+        [
+            (
+                "author",
+                pa.struct(
+                    [
+                        ("display_name", _S),
+                        ("id", _S),
+                        ("orcid", _S),
+                        ("observed_orcids", pa.list_(_S)),
+                    ]
+                ),
+            ),
+            ("author_position", _S),
+            (
+                "affiliations",
+                pa.list_(
+                    pa.struct(
+                        [
+                            ("institution_ids", pa.list_(_S)),
+                            ("raw_affiliation_string", _S),
+                        ]
+                    )
+                ),
+            ),
+            ("countries", pa.list_(_S)),
+            ("raw_author_name", _S),
+            ("raw_orcid", _S),
+            ("is_corresponding", _B),
+            ("raw_affiliation_strings", pa.list_(_S)),
+            ("institutions", pa.list_(nested_institution)),
+        ]
+    )
+    schema = pa.schema(
+        [
+            ("id", _S),
+            ("authorships", pa.list_(authorship)),
+            ("authors_count", pa.int32()),
+            ("corresponding_author_ids", pa.list_(_S)),
+            ("corresponding_institution_ids", pa.list_(_S)),
+            ("institutions", pa.list_(top_institution)),
+            ("countries_distinct_count", pa.int32()),
+            ("institutions_distinct_count", pa.int32()),
+        ]
+    )
+    inst_5 = {
+        "country_code": "CH",
+        "display_name": "University of Zurich",
+        "id": "https://openalex.org/I5",
+        "lineage": ["https://openalex.org/I5"],
+        "ror": "https://ror.org/02crff812",
+        "type": "education",
+    }
+    inst_9 = {
+        "country_code": "CH",
+        "display_name": "ETH Zurich",
+        "id": "https://openalex.org/I9",
+        "lineage": ["https://openalex.org/I9"],
+        "ror": "https://ror.org/05a28rw58",
+        "type": "education",
+    }
+    rows: list[dict[str, Any]] = [
+        # Real OpenAlex shape: top-level institutions is empty, authors share I5 and include a null.
+        {
+            "id": "https://openalex.org/W1",
+            "authorships": [
+                {
+                    "author": {"id": "https://openalex.org/A1", "display_name": "Alice"},
+                    "author_position": "first",
+                    "affiliations": [{"institution_ids": ["https://openalex.org/I5"]}],
+                    "countries": ["CH"],
+                    "is_corresponding": True,
+                    "institutions": [inst_5, {"id": None, "display_name": "Missing"}],
+                },
+                {
+                    "author": {"id": "https://openalex.org/A2", "display_name": "Bob"},
+                    "author_position": "middle",
+                    "affiliations": [
+                        {"institution_ids": ["https://openalex.org/I5", "https://openalex.org/I9"]}
+                    ],
+                    "countries": ["CH"],
+                    "is_corresponding": False,
+                    "institutions": [inst_5, inst_9],
+                },
+                {
+                    "author": {"id": "https://openalex.org/A3", "display_name": "Carol"},
+                    "author_position": "last",
+                    "affiliations": [],
+                    "countries": [],
+                    "is_corresponding": False,
+                    "institutions": [],
+                },
+            ],
+            "authors_count": 3,
+            "corresponding_author_ids": ["https://openalex.org/A1"],
+            "corresponding_institution_ids": ["https://openalex.org/I5"],
+            "institutions": [],
+            "countries_distinct_count": 1,
+            "institutions_distinct_count": 2,
+        },
+        # Work without authorships keeps an empty institutions list.
+        {
+            "id": "https://openalex.org/W2",
+            "authorships": [],
+            "authors_count": 0,
+            "corresponding_author_ids": [],
+            "corresponding_institution_ids": [],
+            "institutions": [],
+            "countries_distinct_count": 0,
+            "institutions_distinct_count": 0,
+        },
+        # If upstream populates top-level institutions directly, keep it as-is.
+        {
+            "id": "https://openalex.org/W3",
+            "authorships": [
+                {
+                    "author": {"id": "https://openalex.org/A4", "display_name": "Dan"},
+                    "author_position": "first",
+                    "affiliations": [],
+                    "countries": [],
+                    "is_corresponding": True,
+                    "institutions": [inst_5],
+                }
+            ],
+            "authors_count": 1,
+            "corresponding_author_ids": ["https://openalex.org/A4"],
+            "corresponding_institution_ids": [],
+            "institutions": [
+                {
+                    "id": "https://openalex.org/I77",
+                    "display_name": "Upstream Top-Level",
+                    "ror": None,
+                    "country_code": "US",
+                    "type": "education",
+                    "lineage": ["https://openalex.org/I77"],
+                }
+            ],
+            "countries_distinct_count": 1,
+            "institutions_distinct_count": 1,
+        },
+    ]
+    path = tmp_path / "works_real_shape.parquet"
+    pq.write_table(pa.Table.from_pylist(rows, schema=schema), path)  # pyright: ignore[reportUnknownMemberType]
+    contract = CONTRACTS["works-authorships"]
+    loaded = clickhouse_local(
+        f"{up()}\n{parquet_upsert_query(contract, 'file')};\n"
+        "SELECT work_id, institutions, institutions_distinct_count "
+        "FROM openalex_work_authorships ORDER BY work_id FORMAT JSONEachRow;",
+        tmp_path / "db",
+        **params(path),
+    )
+    assert loaded == [
+        {"work_id": 1, "institutions": [{"id": 5}, {"id": 9}], "institutions_distinct_count": 2},
+        {"work_id": 2, "institutions": [], "institutions_distinct_count": 0},
+        {"work_id": 3, "institutions": [{"id": 77}], "institutions_distinct_count": 1},
+    ]
+
+    # Duplicate detection hashes the derived institutions column without error.
+    dup_path = tmp_path / "works_dup.parquet"
+    pq.write_table(pa.Table.from_pylist([rows[0], rows[0]], schema=schema), dup_path)  # pyright: ignore[reportUnknownMemberType]
+    dup_sql = parquet_duplicates_query(contract, "file") + "\nFORMAT JSONEachRow"
+    assert clickhouse_local(dup_sql, tmp_path / "db", source_files=str(dup_path)) == [
+        {"identical_rows": 1, "conflicting_keys": 0, "examples": []}
+    ]
 
 
 @needs_clickhouse
