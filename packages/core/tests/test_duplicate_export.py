@@ -48,6 +48,7 @@ class Source:
         change: str | None = None,
         flaky: int = 0,
         papers_release: str = "2026-11-24",
+        deltas: tuple[str, ...] = (),
     ) -> None:
         self.keys = keys
         self.broken = broken
@@ -55,6 +56,7 @@ class Source:
         self.change = change
         self.flaky = flaky  # transient failures before the first part goes through
         self.papers_release = papers_release  # newer than applied: a diff that failed midway
+        self.deltas = list(deltas)  # kept delta left by a failed openalex read-table update
         self.live = {name: LiveTable(UUID(int=n), 5) for n, name in enumerate(TABLES, 1)}
         self.writes: list[str] = []
 
@@ -67,6 +69,9 @@ class Source:
     async def newest_papers_release(self) -> str | None:
         return self.papers_release if self.keys["papers"] else None
 
+    async def pending_deltas(self) -> list[str]:
+        return list(self.deltas)
+
     async def key_bounds(self, dataset: ExportDataset) -> tuple[int, int] | None:
         keys = self.keys[dataset.name]
         return (min(keys), max(keys)) if keys else None
@@ -77,6 +82,8 @@ class Source:
             raise TableUnavailable("ClickHouse query failed (ReadError); rerun")
         if self.change == "still writing":
             self.writes = ["load"]
+        elif self.change == "delta left":
+            self.deltas = ["read_delta_openalex"]
         elif self.change is not None:
             name, table = CHANGES[self.change]
             self.live[name] = table
@@ -158,9 +165,13 @@ async def test_every_key_lands_in_one_part_and_the_manifest_comes_last() -> None
         (Source({d.name: KEYS for d in DATASETS}, flaky=3), TableUnavailable),
         *(
             (Source({d.name: KEYS for d in DATASETS}, change=change), ExportRefused)
-            for change in (*CHANGES, "still writing")
+            for change in (*CHANGES, "still writing", "delta left")
         ),
         (Source({d.name: KEYS for d in DATASETS}, papers_release="2026-12-01"), ExportRefused),
+        (
+            Source({d.name: KEYS for d in DATASETS}, deltas=("read_delta_openalex",)),
+            ExportRefused,
+        ),
     ],
     ids=[
         "a part broke off",
@@ -171,7 +182,9 @@ async def test_every_key_lands_in_one_part_and_the_manifest_comes_last() -> None
         "a table was written",
         "a table block decreased",
         "a write still runs",
+        "an openalex delta appeared during export",
         "papers holds an unfinished diff",
+        "an openalex delta exists before export",
     ],
 )
 async def test_an_export_that_cannot_finish_writes_no_manifest(

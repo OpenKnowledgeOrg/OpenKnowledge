@@ -78,9 +78,11 @@ class DuplicateInputExport:
                 f"papers holds rows of {newest_papers} past its applied release "
                 f"{releases['papers']}; finish or roll back that load first"
             )
+        await self._refuse_deltas()
         files = {dataset.name: await self._dataset(command, dataset) for dataset in DATASETS}
         await self._refuse_writes("end")
         await self._refuse_changes(live, releases)
+        await self._refuse_deltas()
         behind = tuple(t for t in BUILT_FROM_PAPERS if releases[t] < releases["papers"])
         if behind:
             log.warning("%s built from a papers release older than %s", behind, releases["papers"])
@@ -117,6 +119,13 @@ class DuplicateInputExport:
         running = await self._source.running_writes()
         if running:
             raise ExportRefused(f"writes ran at the export's {when}: {', '.join(running)}; rerun")
+
+    async def _refuse_deltas(self) -> None:
+        deltas = await self._source.pending_deltas()
+        if deltas:
+            raise ExportRefused(
+                f"unfinished read-table update left {', '.join(deltas)}; finish that build first"
+            )
 
     async def _refuse_changes(
         self, live: dict[str, LiveTable], releases: dict[str, ReleaseId]

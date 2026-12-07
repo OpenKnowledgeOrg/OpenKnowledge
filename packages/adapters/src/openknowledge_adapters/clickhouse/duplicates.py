@@ -15,6 +15,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, PositiveInt
 
 from openknowledge_adapters.clickhouse.client import ClickHouseClient
+from openknowledge_adapters.clickhouse.read_tables import DELTA, KEPT_DELTA
 from openknowledge_contracts.datasets import ReleaseId
 from openknowledge_core.duplicates.models import ExportDataset, KeyRange, LiveTable
 from openknowledge_core.ingestion.errors import TableAccessDenied
@@ -105,6 +106,13 @@ UNFINISHED_MUTATIONS_SQL = (
 NEWEST_PAPERS_SQL = (
     f"SELECT toString(max(source_release)) AS release FROM papers HAVING count() > 0 {SMALL}"
 )
+# An in-place update of a kept-delta group (openalex) deletes delta keys from paper_xwalk and
+# paper_abstract_best before recording a new release; a failed run leaves the delta table behind.
+_KEPT_DELTAS = ", ".join(sorted(f"'{DELTA[group]}'" for group in KEPT_DELTA))
+PENDING_DELTAS_SQL = (
+    "SELECT name FROM system.tables WHERE database = currentDatabase() "
+    f"AND name IN ({_KEPT_DELTAS}) ORDER BY name {SMALL}"
+)
 
 
 class ExportLimits(BaseModel):
@@ -182,6 +190,10 @@ class ClickHouseDuplicateInputs:
     async def newest_papers_release(self) -> ReleaseId | None:
         rows = await self._client.rows(NEWEST_PAPERS_SQL)
         return rows[0]["release"] if rows else None
+
+    async def pending_deltas(self) -> list[str]:
+        rows = await self._client.rows(PENDING_DELTAS_SQL)
+        return [row["name"] for row in rows]
 
     async def export(self, dataset: ExportDataset, keys: KeyRange, file: Path) -> None:
         await self._client.download(

@@ -25,6 +25,10 @@ class ExportSource(Protocol):
         """The newest ``source_release`` stored in ``papers``, deletion tombstones included."""
         ...
 
+    async def pending_deltas(self) -> list[str]:
+        """Kept read-table delta tables still present from an unfinished in-place update."""
+        ...
+
     async def key_bounds(self, dataset: ExportDataset) -> tuple[int, int] | None:
         """The lowest and highest key stored for the dataset, or None if it has no rows."""
         ...

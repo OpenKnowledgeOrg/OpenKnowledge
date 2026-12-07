@@ -124,7 +124,8 @@ cancelled if it fails to renew the limit's lease, which releases its admission s
 alone does not prove that no load ran, since a cancelled load's statement keeps running on the
 server, so the export also refuses when a write runs in `system.processes` or an unfinished
 mutation exists in `system.mutations` at its start or end, when `papers` holds rows or deletion
-tombstones past its `applied` release, or when a table's UUID, highest block number or `applied`
+tombstones past its `applied` release, when a kept read-table delta (`read_delta_openalex`)
+exists from a failed in-place update, or when a table's UUID, highest block number or `applied`
 release changed between them. ClickHouse 26.8 requires `GRANT SELECT ON system.processes` and
 `GRANT SELECT ON system.mutations` on the export user. Start it
 once `s2-sync` and the search index after it have finished. Each part stays on the control

@@ -50,7 +50,8 @@ cancels the run (and so the part's query) and releases its admission slot, but t
 come after a loader took the slot, and a cancelled load's statement keeps running on the
 server. So the run also refuses at its start and end while `system.processes` shows a write in
 the database or `system.mutations` shows an unfinished mutation on an exported table, before
-exporting if `papers` holds rows or deletion tombstones past its `applied` release, and before
+exporting if `papers` holds rows or deletion tombstones past its `applied` release, while a
+kept read-table delta (`read_delta_openalex`) exists from a failed in-place update, and before
 the manifest when a table's UUID, highest block number (changed by an insert, mutation, or
 truncate/drop, not by a merge) or `applied` release changed. A transient failure of a
 part's query or upload, or of the manifest, is retried twice with backoff.

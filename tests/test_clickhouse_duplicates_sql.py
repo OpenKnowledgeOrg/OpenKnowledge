@@ -10,6 +10,7 @@ import pyarrow.parquet as pq
 from openknowledge_adapters.clickhouse.duplicates import (
     LIVE_TABLES_SQL,
     NEWEST_PAPERS_SQL,
+    PENDING_DELTAS_SQL,
     RUNNING_WRITES_SQL,
     SOURCES,
     UNFINISHED_MUTATIONS_SQL,
@@ -94,6 +95,9 @@ def test_bounds_and_live_tables_read_what_the_export_checks(tmp_path: Path) -> N
         f"{LIVE_TABLES_SQL} FORMAT JSONEachRow;\n"
         f"{RUNNING_WRITES_SQL} FORMAT JSONEachRow;\n"
         f"{UNFINISHED_MUTATIONS_SQL} FORMAT JSONEachRow;\n"
+        f"{PENDING_DELTAS_SQL} FORMAT JSONEachRow;\n"
+        "CREATE TABLE read_delta_openalex (key UInt64) ENGINE = MergeTree ORDER BY key;\n"
+        f"{PENDING_DELTAS_SQL} FORMAT JSONEachRow;\n"
         f"{NEWEST_PAPERS_SQL} FORMAT JSONEachRow;\n"
     )
     rows = clickhouse_local(sql, tmp_path / "db")
@@ -107,7 +111,10 @@ def test_bounds_and_live_tables_read_what_the_export_checks(tmp_path: Path) -> N
     assert sorted(first) == sorted(table for table, _, _ in SOURCES.values())
     assert first == merged
     assert deleted["paper_xwalk"][1] > first["paper_xwalk"][1]
-    assert rows[20:] == [{"release": "2026-11-24"}]  # no write or mutation running
+    assert rows[20:] == [
+        {"name": "read_delta_openalex"},
+        {"release": "2026-11-24"},
+    ]  # no write or mutation running; kept delta shows once present
 
 
 @needs_clickhouse
