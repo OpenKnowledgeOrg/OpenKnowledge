@@ -16,6 +16,17 @@ from openknowledge_contracts.datasets import DatasetName, ReleaseId
 from openknowledge_contracts.manifests import TRANSFORM_VERSION, Producer
 from openknowledge_contracts.sources import SOURCES
 from openknowledge_core.duplicates import DuplicateInputExport
+from openknowledge_core.embedding_runs import (
+    RUNS,
+    EmbedSubmission,
+    InputCleanup,
+    InputExport,
+    JobLimits,
+    RunPlanner,
+    RunReport,
+    RunValidation,
+    ShardEmbedding,
+)
 from openknowledge_core.embeddings import (
     ConvertJobs,
     EmbeddingConversion,
@@ -45,6 +56,8 @@ from openknowledge_pipelines.settings import (
     ClickHouseSettings,
     CommonSettings,
     DuplicatesExportSettings,
+    EmbedBatchSettings,
+    EmbedExportSettings,
     LoadSettings,
     OpenAlexBatchSettings,
     OpenAlexSettings,
@@ -534,3 +547,121 @@ async def open_duplicate_export(
             producer=producer(settings),
             clock=lambda: datetime.now(UTC),
         )
+
+
+def _embed_limits(settings: EmbedExportSettings) -> clickhouse.ExportLimits:
+    return clickhouse.ExportLimits(
+        read_bytes_per_second=settings.embed_read_bytes_per_second,
+        direct_io=settings.embed_direct_io,
+        max_seconds=settings.embed_part_seconds,
+    )
+
+
+@asynccontextmanager
+async def open_run_planner(settings: EmbedExportSettings) -> AsyncGenerator[RunPlanner, None]:
+    timeout = settings.clickhouse_read_timeout_seconds
+    async with (
+        gcs.connect(_gcs(settings)) as store,
+        clickhouse.connect(
+            _clickhouse(settings, timeout), export_limits=_embed_limits(settings)
+        ) as ch,
+    ):
+        yield RunPlanner(store, ch.embedding_inputs, producer(settings), lambda: datetime.now(UTC))
+
+
+@asynccontextmanager
+async def open_input_export(settings: EmbedExportSettings) -> AsyncGenerator[InputExport, None]:
+    # The read timeout for the small queries; each shard's download sets its own, longer one.
+    timeout = settings.clickhouse_read_timeout_seconds
+    async with (
+        gcs.connect(_gcs(settings)) as store,
+        clickhouse.connect(
+            _clickhouse(settings, timeout), export_limits=_embed_limits(settings)
+        ) as ch,
+    ):
+        yield InputExport(
+            store=store,
+            source=ch.embedding_inputs,
+            applied=ch.applied,
+            producer=producer(settings),
+            clock=lambda: datetime.now(UTC),
+        )
+
+
+def _embed_batch(settings: EmbedBatchSettings, parallelism: int | None) -> batch.EmbedBatchConfig:
+    return batch.EmbedBatchConfig(
+        project=settings.batch_project,
+        region=settings.batch_region,
+        service_account=settings.embed_batch_service_account,
+        network=settings.batch_network,
+        subnetwork=settings.embed_batch_subnetwork,
+        image_repository=settings.embed_batch_image_repository,
+        machine_type=settings.embed_batch_machine_type,
+        provisioning_model=settings.embed_batch_provisioning_model,
+        parallelism=parallelism or settings.embed_batch_parallelism,
+        max_run_seconds=settings.embed_batch_max_run_seconds,
+        max_retries=settings.embed_batch_max_retries,
+        boot_disk_gb=settings.embed_batch_boot_disk_gb,
+        container_options=settings.embed_batch_container_options,
+    )
+
+
+@asynccontextmanager
+async def open_embed_submission(
+    settings: EmbedBatchSettings, parallelism: int | None = None
+) -> AsyncGenerator[EmbedSubmission, None]:
+    limits = JobLimits(
+        max_run_seconds=settings.embed_batch_max_run_seconds,
+        attempts=settings.embed_batch_max_retries + 1,
+    )
+    async with (
+        gcs.connect(_gcs(settings)) as store,
+        batch.connect_embed(_embed_batch(settings, parallelism)) as jobs,
+    ):
+        yield EmbedSubmission(store, jobs, limits, lambda: datetime.now(UTC))
+
+
+@asynccontextmanager
+async def open_shard_embedding(
+    settings: CommonSettings, run: str, attempt: int
+) -> AsyncGenerator[ShardEmbedding, None]:
+    # Imported here: only the GPU image has torch, so the control VM never loads it.
+    from openknowledge_adapters import encoders
+
+    config = RUNS[run]
+    encoder_config = encoders.EncoderConfig(
+        model_id=config.model_id,
+        revision=config.model_revision,
+        weights_file=config.weights_file,
+        weights_sha256=config.weights_sha256,
+        max_tokens=config.max_tokens,
+    )
+    async with gcs.connect(_gcs(settings)) as store, encoders.connect(encoder_config) as encoder:
+        yield ShardEmbedding(
+            store=store,
+            encoder=encoder,
+            producer=producer(settings),
+            clock=lambda: datetime.now(UTC),
+            attempt=attempt,
+        )
+
+
+@asynccontextmanager
+async def open_run_report(settings: EmbedBatchSettings) -> AsyncGenerator[RunReport, None]:
+    async with (
+        gcs.connect(_gcs(settings)) as store,
+        batch.connect_embed(_embed_batch(settings, None)) as jobs,
+    ):
+        yield RunReport(store, jobs, lambda: datetime.now(UTC))
+
+
+@asynccontextmanager
+async def open_run_validation(settings: CommonSettings) -> AsyncGenerator[RunValidation, None]:
+    async with gcs.connect(_gcs(settings)) as store:
+        yield RunValidation(store, lambda: datetime.now(UTC))
+
+
+@asynccontextmanager
+async def open_input_cleanup(settings: CommonSettings) -> AsyncGenerator[InputCleanup, None]:
+    async with gcs.connect(_gcs(settings)) as store:
+        yield InputCleanup(store)

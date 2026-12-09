@@ -56,7 +56,7 @@ Architecture rules are in [AGENTS.md](AGENTS.md).
 Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
 
 ```sh
-uv sync --all-packages --all-extras
+uv sync --all-packages --all-extras --no-extra encoder-gpu
 uv run okp --help
 ```
 
@@ -73,7 +73,7 @@ uv run lint-imports
 
 - [Semantic Scholar archives](docs/semantic-scholar.md)
 - [Loading into ClickHouse](docs/clickhouse.md)
-- [SPECTER2 vector lookup](docs/embeddings.md)
+- [SPECTER2 vector lookup and embedding runs](docs/embeddings.md)
 - [Indexing papers into OpenSearch](docs/search-indexing.md)
 - [Deployment](docs/deployment.md)
 

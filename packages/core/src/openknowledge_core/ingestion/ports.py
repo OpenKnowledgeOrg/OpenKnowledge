@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
+from pathlib import Path
 from typing import Literal, Protocol
 from uuid import UUID
 
@@ -19,6 +20,7 @@ from openknowledge_core.ingestion.models import (
     DiffChain,
     Duplicates,
     JobOutcome,
+    LiveTable,
     LoadObject,
     LoadRecord,
     PreparedLoad,
@@ -201,4 +203,32 @@ class ReadTables(Protocol):
         self, producer: Producer, clock: Callable[[], datetime], *, full: bool = False
     ) -> BuildReadTablesResult:
         """Bring the read tables current, in place from diffs when possible, else rebuilt."""
+        ...
+
+
+class ExportGuardSource(Protocol):
+    """What a ClickHouse export checks before and after it reads, so it never mixes loads."""
+
+    async def live_tables(self) -> dict[str, LiveTable]:
+        """Each table the export reads, by name; a swap changes its UUID, a write its block."""
+        ...
+
+    async def running_writes(self) -> list[str]:
+        """Running write query IDs, and unfinished mutations on the tables the export reads."""
+        ...
+
+    async def newest_papers_release(self) -> ReleaseId | None:
+        """The newest ``source_release`` stored in ``papers``, deletion tombstones included."""
+        ...
+
+    async def pending_deltas(self) -> list[str]:
+        """Kept read-table delta tables still present from an unfinished in-place update."""
+        ...
+
+
+class PartStore(ArtifactStore, Protocol):
+    async def replace_file(
+        self, path: ObjectPath, file: Path, *, content_type: str
+    ) -> StoredObject:
+        """Upload a local file, replacing any object at ``path``."""
         ...

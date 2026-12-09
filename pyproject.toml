@@ -1,6 +1,25 @@
 [tool.uv.workspace]
 members = ["packages/contracts", "packages/core", "packages/adapters", "pipelines"]
 
+[tool.uv]
+# The GPU image installs encoder-gpu, everything else encoder-cpu; never both.
+conflicts = [
+    [
+        { package = "openknowledge-adapters", extra = "encoder-gpu" },
+        { package = "openknowledge-adapters", extra = "encoder-cpu" },
+    ],
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
 [tool.uv.sources]
 openknowledge-contracts = { workspace = true }
 openknowledge-core = { workspace = true }
@@ -188,6 +207,23 @@ forbidden_modules = [
     "openknowledge_adapters.semantic_scholar",
     "openknowledge_adapters.clickhouse",
     "openknowledge_adapters.batch",
+]
+
+[[tool.importlinter.contracts]]
+name = "The encoder adapter imports only its own extra"
+type = "forbidden"
+source_modules = ["openknowledge_adapters.encoders"]
+forbidden_modules = [
+    "httpx",
+    "aiohttp",
+    "google",
+    "gcloud",
+    "openknowledge_adapters.semantic_scholar",
+    "openknowledge_adapters.openalex",
+    "openknowledge_adapters.gcs",
+    "openknowledge_adapters.clickhouse",
+    "openknowledge_adapters.batch",
+    "openknowledge_adapters.opensearch",
 ]
 
 [[tool.importlinter.contracts]]

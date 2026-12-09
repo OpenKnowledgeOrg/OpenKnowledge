@@ -15,6 +15,28 @@ openalex = ["httpx>=0.28,<1"]
 clickhouse = ["httpx>=0.28,<1", "pyarrow>=26,<27"]
 batch = ["gcloud-aio-auth>=5.4.4,<6", "aiohttp>=3.12,<4"]
 opensearch = ["opensearch-py[async]>=3,<4"]
+# The text encoder of embedding runs. Both extras pin the same torch: the GPU image takes CUDA
+# wheels, checks and tests the CPU ones, so they compute with the same version.
+encoder-gpu = [
+    "torch==2.14.1",
+    "transformers>=4.51,<6",
+    "huggingface-hub>=0.30,<3",
+    "nvidia-ml-py>=12,<14",
+    "numpy>=2,<3",
+]
+encoder-cpu = [
+    "torch==2.14.1",
+    "transformers>=4.51,<6",
+    "huggingface-hub>=0.30,<3",
+    "nvidia-ml-py>=12,<14",
+    "numpy>=2,<3",
+]
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu126", extra = "encoder-gpu" },
+    { index = "pytorch-cpu", extra = "encoder-cpu" },
+]
 
 [dependency-groups]
 dev = ["pytest>=9,<10", "pytest-asyncio>=1.4,<2"]

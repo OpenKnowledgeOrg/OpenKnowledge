@@ -118,6 +118,96 @@ jobs:
             echo "Pin deployments to \`${IMAGE}@${DIGEST}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # The GPU image of embedding runs, built and smoke-tested on the CPU like the one above. It is
+  # several GB, so the runner's preinstalled toolchains make room first.
+  build-gpu:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: pipelines/gpu.Dockerfile
+          platforms: linux/amd64
+          build-args: REVISION=${{ github.sha }}
+          tags: pipelines-gpu:smoke
+          load: true
+          provenance: false
+          sbom: false
+      - name: Smoke test
+        run: |
+          docker run --rm pipelines-gpu:smoke embeddings embed-shard --help
+          test "$(docker run --rm --entrypoint id pipelines-gpu:smoke -u)" != 0
+          # The baked weights load offline and give one 768-number vector on the CPU.
+          docker run --rm --network none --entrypoint python pipelines-gpu:smoke -c "$GPU_SMOKE"
+        env:
+          GPU_SMOKE: |
+            import asyncio
+            from openknowledge_adapters.encoders import EncoderConfig, TransformerEncoder
+            from openknowledge_core.embedding_runs import GRANITE_R2_V1 as run
+            encoder = TransformerEncoder(EncoderConfig(
+                model_id=run.model_id, revision=run.model_revision, weights_file=run.weights_file,
+                weights_sha256=run.weights_sha256, max_tokens=run.max_tokens, require_gpu=False))
+            vectors = asyncio.run(encoder.encode(["A title\nAn abstract"]))
+            assert vectors.shape == (1, 768), vectors.shape
+
+  publish-gpu:
+    if: github.event_name == 'push' && github.repository == 'OpenKnowledgeOrg/OpenKnowledge'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GPU_IMAGE: europe-west4-docker.pkg.dev/openknowledge-508216/openknowledge/pipelines-gpu
+    permissions:
+      contents: read
+      id-token: write # workload identity federation, to push to Artifact Registry
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        id: auth
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_PUBLISHER_SERVICE_ACCOUNT }}
+          token_format: access_token
+          create_credentials_file: false
+      - name: Log in to Artifact Registry
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: >-
+          printf '%s' "$ACCESS_TOKEN" |
+          docker login --username oauth2accesstoken --password-stdin europe-west4-docker.pkg.dev
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: push
+        with:
+          context: .
+          file: pipelines/gpu.Dockerfile
+          platforms: linux/amd64
+          build-args: REVISION=${{ github.sha }}
+          tags: ${{ env.GPU_IMAGE }}:${{ github.sha }}
+          push: true
+          provenance: false
+          sbom: false
+      - name: Write the digest to the summary
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          {
+            echo "Pushed \`${GPU_IMAGE}:${GITHUB_SHA}\`"
+            echo
+            echo "An embedding run's first \`okp embeddings embed\` takes \`--image-digest ${DIGEST}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
   # Opens or updates one rolling pull request in Infra that pins the new image.
   # Skipped until the INFRA_PIN_APP_ID variable names the GitHub App.
   pin:

@@ -52,3 +52,116 @@ object create, get and delete (a rerun overwrites), and the control VM service a
 and get. Infra grants none of this yet. Reading it from DevTool needs a further read grant.
 
 Throughput and cost are unmeasured.
+
+# Embedding runs
+
+`okp embeddings plan | export | embed | report | validate | cleanup-inputs` compute one vector per
+paper with our own model, on Cloud Batch GPUs. The first run is `granite-r2-v1`: Granite
+Embedding R2 (`ibm-granite/granite-embedding-english-r2` at `47ea694b`), CLS pooling, fp16, 512
+tokens, 768 dims. A run's config lives in the code (`openknowledge_core.embedding_runs.models`).
+Its sha256 is in every document the run writes, and a changed config needs a new run.
+
+## Shards and the pilot
+
+- **Shards:** shard `s` holds corpus IDs `[s·100,000, (s+1)·100,000)`. `plan` fixes them once
+  for the whole corpus in `embeddings/<run>/plan.json`, with live papers per shard.
+- **Pilot:** every 240th shard from 15, so 13 shards spread over all IDs.
+- **Selection:** every command takes `--shards` as `pilot`, `rest` (all but the pilot), `all`,
+  or shards and ranges such as `15,100-199`.
+- **Skipping:** a step skips each shard whose receipt is valid, so `--shards all` after the
+  pilot redoes nothing.
+
+## Steps
+
+- `export` (control VM) reads each shard's text from ClickHouse into
+  `embeddings/<run>/inputs/shard-NNNNNN.parquet` and writes its receipt last.
+  - It uses the same limits and checks as the duplicates export: one thread, 60 MB/s, the
+    `clickhouse` limit, and a refusal while a load writes.
+  - The text follows the search index: titles of live papers, and abstracts from
+    `paper_abstract_best` without the OpenAlex abstract of a work several papers share.
+- `embed` (control VM) submits one Batch job: one task per shard with inputs and no vectors.
+  - **Image:** the run's first job takes `--image-digest` of `pipelines-gpu` and records it in
+    `run.json`. Later jobs use that digest and refuse another one.
+  - **Caps:** it refuses more tasks than `--max-tasks`, a worst case above `--max-vm-hours`,
+    and a second active job of the run.
+  - **Tasks:** Spot `g2-standard-4` (one L4), `maxRunDuration` 2,700 s, two retries after a
+    preemption only (exit code 50001), no external IP. The job and its VMs are labelled
+    `okp-run` and `okp-phase`.
+  - **Output:** each task writes `vectors/shard-NNNNNN.parquet`, then its receipt. The receipt
+    holds rows per text source, timings, papers and tokens per second, GPU utilisation and the
+    retry attempt.
+- `report` sums the receipts into `reports/<name>.json` and `.md`. It projects the whole plan's
+  task hours from the measured speed; `--job` adds a job's state and run time.
+- `validate` checks every selected shard, then writes `reports/validation-<name>.json`.
+  - Row counts must match both receipts, and corpus IDs must be in order inside the shard.
+  - Every row's provenance must be consistent, with no NaN, infinite or all-zero vectors.
+  - int8 against fp16 must reach a cosine of at least 0.999.
+  - It also records norm percentiles per text source.
+- `cleanup-inputs` deletes the exported text once a validation named `all` has passed for
+  every shard. It keeps the receipts; reports and validation read only those.
+
+## Output: `ok-emb-v1`
+
+| Column | Type |
+|---|---|
+| `corpusid` | uint64, ascending |
+| `text_source` | `s2_abstract`, `openalex_abstract` or `title_only` |
+| `input_kind` | `title_abstract` or `title_only` |
+| `abstract_source` | `s2`, `openalex` or null |
+| `n_tokens` | int32, at most 512 |
+| `truncated` | bool, the text had more than 512 tokens |
+| `vector_fp16` | fixed-size list of 768 float16, the model's output |
+| `vector_int8` | fixed-size list of 768 int8, `vector_int8 * scale` restores it |
+| `scale` | float32, `max(abs(vector)) / 127` |
+
+**Which text produced a vector.** `text_source` says it in one column. `input_kind` and
+`abstract_source` say the same in two:
+
+| `text_source` | `input_kind` | `abstract_source` | Text embedded |
+|---|---|---|---|
+| `s2_abstract` | `title_abstract` | `s2` | the title, a newline, the S2 abstract |
+| `openalex_abstract` | `title_abstract` | `openalex` | the title, a newline, the abstract of the chosen OpenAlex work |
+| `title_only` | `title_only` | null | the title alone, trailing ` .|` and newlines removed |
+
+- **Cleaning:** whitespace runs become one space and the text is stripped, as the laptop
+  benchmark did.
+- **No vector:** a paper whose title is empty after cleaning gets no vector; receipts count it
+  as `empty_titles`.
+- **Filtering:** filter on `text_source` to leave out OpenAlex-derived vectors.
+
+## Running it
+
+The commands run on the control VM in `pipelines`
+(`sudo docker compose -f /opt/openknowledge/control/compose.yaml exec pipelines okp …`).
+`OKP_EMBED_BUCKET` and the `OKP_EMBED_BATCH_*` settings come from its Compose file. Each step that
+costs money waits for its own go.
+
+```sh
+okp embeddings plan --run granite-r2-v1
+okp embeddings export --run granite-r2-v1 --shards pilot
+okp embeddings embed --run granite-r2-v1 --shards 15 --image-digest sha256:<pipelines-gpu> --max-tasks 1 --max-vm-hours 3
+okp embeddings embed --run granite-r2-v1 --shards pilot --max-tasks 12 --max-vm-hours 31
+okp embeddings report --run granite-r2-v1 --shards pilot --name pilot --job <job name>
+okp embeddings validate --run granite-r2-v1 --shards pilot --name pilot
+```
+
+Then the rest, which skips the pilot by its receipts:
+
+```sh
+okp embeddings export --run granite-r2-v1 --shards all
+okp embeddings embed --run granite-r2-v1 --shards all --parallelism <N> --max-tasks <shards left> --max-vm-hours <from the pilot>
+okp embeddings report --run granite-r2-v1 --shards all --name full
+okp embeddings validate --run granite-r2-v1 --shards all --name all
+okp embeddings cleanup-inputs --run granite-r2-v1
+```
+
+- **Single-shard job:** it checks the GPU path first. A task without a GPU stops at once with
+  "no CUDA device" and is not retried.
+- **If the container cannot see the GPU,** set `OKP_EMBED_BATCH_CONTAINER_OPTIONS=--gpus all`
+  and submit again.
+- **Billed cost:** Cloud Billing reports filtered on the label `okp-run`; reports count task
+  time only.
+
+Prerequisites outside the code: Infra's `openknowledge-embed` account with `objectUser` on
+`curated/embeddings/`, the same for the control VM, its manual grants, and the europe-west4 L4
+quota (Infra `docs/operations.md`, "Embeddings").

@@ -179,6 +179,44 @@ class GcsArtifactStore:
             return _stored(path, metadata)
         raise error
 
+    async def replace(self, path: ObjectPath, data: bytes, *, content_type: str) -> None:
+        """Write a small document, replacing any object at ``path``."""
+        try:
+            await self._storage.upload(
+                path.bucket,
+                path.name,
+                data,
+                content_type=content_type,
+                force_resumable_upload=False,
+                timeout=self._timeout(len(data)),
+            )
+        except aiohttp.ClientResponseError as exc:
+            error = _failure("write", path, exc)
+        except Exception as exc:
+            error = _unreachable("write", path, exc)
+        else:
+            return
+        raise error
+
+    async def delete(self, path: ObjectPath, generation: int) -> bool:
+        """Delete that generation of the object; False if it is gone or was replaced."""
+        try:
+            await self._storage.delete(
+                path.bucket,
+                path.name,
+                params={"ifGenerationMatch": str(generation)},
+                timeout=self._timeout(0),
+            )
+        except aiohttp.ClientResponseError as exc:
+            if exc.status in (404, 412) and _from_storage(exc):
+                return False
+            error = _failure("delete", path, exc)
+        except Exception as exc:
+            error = _unreachable("delete", path, exc)
+        else:
+            return True
+        raise error
+
     async def read_range(self, bucket: str, name: str, start: int, length: int) -> bytes:
         """At most ``length`` bytes from ``start``, fewer where the object ends first."""
         path = ObjectPath(bucket=bucket, name=name)
