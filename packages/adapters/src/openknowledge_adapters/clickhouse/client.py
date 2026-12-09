@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from contextlib import aclosing
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -35,7 +37,13 @@ _EXCEPTION = re.compile(r"Code: (\d{1,5})\. DB::\w*Exception: ")
 # The lines before the exception text in a body that ClickHouse began with a 200: the line that
 # broke off, a line of __exception__ and one with the tag of X-ClickHouse-Exception-Tag.
 _FRAMING = 3
+# How such a body ends, and how much of its end holds the exception text.
+_FRAME = b"__exception__\r\n"
+_TAIL = 64 * 1024
 NOT_CLICKHOUSE = "an answer that is not ClickHouse's"
+# Exception codes a download retries: too many queries or connections, a socket timeout, a
+# network error. Others, such as a time or memory limit, would fail the same way again.
+TRANSIENT_CODES = frozenset({"202", "203", "209", "210"})
 
 
 class ClickHouseClient:
@@ -97,6 +105,57 @@ class ClickHouseClient:
             else:
                 return
         raise error  # outside the handler, so the request with its key is not the context
+
+    async def download(
+        self,
+        query: str,
+        file: Path,
+        *,
+        settings: Mapping[str, str],
+        read_seconds: float,
+        **parameters: str,
+    ) -> None:
+        """Write the query's answer, in the format it names, to ``file`` as ClickHouse sends it.
+
+        ClickHouse answers while the query runs, so the result is never held on the server.
+        A failure before the headers gets an error status; one after a 200 ends the body with
+        the framed exception text. Either way ``file`` keeps whatever came, so the caller must
+        not use it. A ClickHouse exception counts as transient only for a code in
+        ``TRANSIENT_CODES``, so a part that ran out of time or memory is not run again.
+        ``read_seconds`` replaces the client's timeout, since a part may send nothing for minutes.
+        """
+        query_id = str(uuid.uuid4())
+        params = {**self._params(query_id, parameters), **STREAM_SETTINGS, **settings}
+        try:
+            async with self._http.stream(
+                "POST",
+                "/",
+                params=params,
+                content=query,
+                timeout=httpx.Timeout(read_seconds, connect=10),
+            ) as response:
+                if response.is_success:
+                    with file.open("wb") as sink:
+                        async for chunk in response.aiter_bytes():
+                            sink.write(chunk)
+                else:
+                    await response.aread()
+        except httpx.RequestError as exc:
+            error: IngestionError = TableUnavailable(
+                f"ClickHouse query {query_id} failed ({type(exc).__name__}); rerun"
+            )
+        else:
+            if response.is_success:
+                if (text := _framed_exception(file)) is None:
+                    return
+                found = _EXCEPTION.match(text)
+                status, code = 500, found[1] if found else ""
+            else:
+                status, text = response.status_code, response.text
+                code = response.headers.get("X-ClickHouse-Exception-Code", "")
+            transient = code in TRANSIENT_CODES if code else None
+            error = _failure(status, code, text, query_id, transient=transient)
+        raise error
 
     async def written(
         self,
@@ -172,12 +231,26 @@ async def _exception(line: str, lines: AsyncIterator[bytes]) -> str:
     return line if _EXCEPTION.match(line) else NOT_CLICKHOUSE
 
 
+def _framed_exception(file: Path) -> str | None:
+    """The exception text that ends a body ClickHouse began with a 200, if it ends so."""
+    with file.open("rb") as body:
+        body.seek(max(0, body.seek(0, os.SEEK_END) - _TAIL))
+        tail = body.read()
+    if not tail.endswith(_FRAME):
+        return None
+    found = _EXCEPTION.search(tail.decode(errors="replace"))
+    return found.string[found.start() :].partition("\n")[0] if found else NOT_CLICKHOUSE
+
+
 def _error(response: httpx.Response, query_id: str) -> IngestionError:
     code = response.headers.get("X-ClickHouse-Exception-Code", "")
     return _failure(response.status_code, code, response.text, query_id)
 
 
-def _failure(status: int, code: str, text: str, query_id: str) -> IngestionError:
+def _failure(
+    status: int, code: str, text: str, query_id: str, *, transient: bool | None = None
+) -> IngestionError:
+    """The error for a failed query, transient by its status unless ``transient`` says."""
     message = _message(text)
     if code == "395":
         return ContractViolation(f"{message}; the object stays unloaded")
@@ -186,7 +259,7 @@ def _failure(status: int, code: str, text: str, query_id: str) -> IngestionError
     if code == "516":
         return CredentialRejected("ClickHouse refused the user or password")
     failure = f"ClickHouse query {query_id} failed with code {code or status}"
-    if status in TRANSIENT_STATUSES:
+    if status in TRANSIENT_STATUSES if transient is None else transient:
         return TableUnavailable(f"{failure}: {message}; rerun")
     return TableRejected(f"{failure}: {message}")
 

@@ -298,8 +298,8 @@ def test_an_id_that_is_not_a_work_stops_the_insert(
 def decode(index: str | None) -> str:
     if index in (None, "", "null"):
         return ""
-    words: dict[str, list[int]] = json.loads(index)
-    return " ".join(w for _, w in sorted((p, w) for w, ps in words.items() for p in ps))
+    pairs: list[tuple[str, list[int]]] = json.loads(index, object_pairs_hook=list)
+    return " ".join(w for _, w in sorted((p, w) for w, ps in pairs if w != "" for p in ps))
 
 
 INDEXES = {
@@ -311,6 +311,10 @@ INDEXES = {
     6: '{"gap":[0],"here":[5],"then":[9]}',
     7: '{"b":[1],"a":[1],"x":[0]}',
     8: "{ }",
+    9: '{"proportional":[36],"proportional":[66],"is":[35]}',
+    10: '{"of":[5],"the":[6],"":[7],"Savannah":[8]}',
+    11: '{"proportional":[36],"":[40],"proportional":[66],"is":[35]}',
+    12: '{"a":[1],"a":[1],"x":[0]}',
 }
 
 
@@ -323,23 +327,30 @@ def test_the_rebuilt_abstract_matches_a_python_decode(tmp_path: Path) -> None:
     rows = load_and_select(tmp_path, WORKS_ABSTRACTS, "a.parquet")
     got = {int(key): row["abstract"] for key, row in rows.items()}
     flags = load_and_select(tmp_path, WORKS, "a.parquet")
+    assert all(not row["index_broken"] for row in rows.values())
     assert {k: flags[str(k)]["has_abstract"] for k in got} == {k: v != "" for k, v in got.items()}
     assert got == {k: decode(v) for k, v in INDEXES.items()}
     assert got[1] == "Results show, that it works." and got[2] == "the cat saw the dog"
     assert got[3] == "Über die Größe von 细胞" and got[6] == "gap here then" and got[7] == "x a b"
     assert got[4] == got[5] == got[8] == ""
+    assert got[9] == "is proportional proportional"
+    assert got[10] == "of the Savannah"
+    assert got[11] == "is proportional proportional"
+    assert got[12] == "x a a"
 
 
 BROKEN = [
     '{"neg":[-1]}',
     '{"big":[4294967296]}',
     '{"half":[1.5]}',
-    '{"a":[0],"a":[1]}',
+    '{"a":["x"]}',
     '{"a":0}',
     "[1, 2]",
     "not json",
     '{"empty":[]}',
     '{"":[0]}',
+    '{"a":[0],"a":[-1]}',
+    '{"a":[0],"":[-1]}',
 ]
 
 
@@ -383,7 +394,7 @@ def test_the_load_sql_receipts_hash_is_unchanged() -> None:
     hashes = "".join(sql_sha256(parquet_upsert_query(c)) for c in CONTRACTS.values())
     # Receipts hold these hashes; a change reloads every OpenAlex table.
     assert hashlib.sha256(hashes.encode()).hexdigest() == (
-        "b071d7be9b9eaa138c008e6e900d5c1bc04c7be2f21d1a6c6a737c8f2fc85c85"
+        "389f78351cfcbb5d819335938c9c3dd2917d2a3f075cf8f4d3d54c29d93275f8"
     )
 
 

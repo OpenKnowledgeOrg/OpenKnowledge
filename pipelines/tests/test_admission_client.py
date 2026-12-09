@@ -5,6 +5,7 @@ import json
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
+import anyio
 import httpx
 import pytest
 from prefect.client.orchestration import PrefectClient
@@ -21,6 +22,7 @@ from openknowledge_pipelines import admission
         "body",
         "body-release",
         "cancel-release",
+        "cancel-read",
         "inactive",
         "cancel",
         "acquire-maintenance",
@@ -98,17 +100,28 @@ async def test_uncertainty_never_replays_or_compensates_counter_mutations(
             200, json=[{"id": identity, "name": admission.NAME, "limit": admission.OPEN_LIMIT}]
         )
 
+    async def suspending(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0)  # where a cancellation lands, as on a real connection
+        return send(request)
+
     @asynccontextmanager
     async def client(httpx_settings: dict[str, object]) -> AsyncGenerator[PrefectClient]:
         async with PrefectClient(
             "http://127.0.0.1:1/api",
-            httpx_settings={**httpx_settings, "transport": httpx.MockTransport(send)},
+            httpx_settings={**httpx_settings, "transport": httpx.MockTransport(suspending)},
         ) as instance:
             yield instance
 
     monkeypatch.setattr(admission, "get_client", client)
 
     async def work() -> None:
+        if failure == "cancel-read":
+            # As a lost lease cancels: its scope cancels every await inside, the release's too.
+            with anyio.CancelScope() as scope:
+                async with admission.execution(release_on_cancel=True):
+                    scope.cancel()
+                    await asyncio.sleep(1)
+            raise asyncio.CancelledError
         async with admission.execution(release_on_exception=failure.endswith("-release")):
             if failure in ("body", "body-release"):
                 raise RuntimeError("external job may survive")
@@ -123,7 +136,9 @@ async def test_uncertainty_never_replays_or_compensates_counter_mutations(
             expected = asyncio.CancelledError if failure.startswith("cancel") else RuntimeError
             with pytest.raises(expected):
                 await work()
-    released = failure.startswith("release") or success or failure == "body-release"
+    released = (
+        failure.startswith("release") or success or failure in ("body-release", "cancel-read")
+    )
     assert increments == 1
     assert decrements == int(released)
     assert slots == (0 if released else 1)

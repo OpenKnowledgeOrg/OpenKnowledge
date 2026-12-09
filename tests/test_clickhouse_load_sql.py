@@ -30,6 +30,7 @@ from openknowledge_contracts.tables.s2 import (
     AUTHORS,
     CITATIONS,
     CONTRACTS,
+    PAPER_IDS,
     PAPERS,
     PUBLICATION_VENUES,
 )
@@ -806,3 +807,285 @@ def test_search_base_reads_latest_papers_after_merges(tmp_path: Path) -> None:
         high="3",
     )
     assert {row["corpusid"]: row["title"] for row in found} == {1: "updated", 3: "unchanged"}
+
+
+@contracts
+def test_load_sql_shares_one_key_value_extraction_per_line(contract: DatasetContract) -> None:
+    """Every query uses one shared key/value extraction per line while keeping JSONType guard."""
+    for sql in (
+        upsert_query(contract),
+        delete_query(contract),
+        problems_query(contract),
+        duplicates_query(contract, 1),
+    ):
+        assert sql.count("JSONExtractKeysAndValuesRaw(line)") == 1
+        assert "JSONExtractRaw(line," not in sql
+    for sql in (
+        upsert_query(contract),
+        delete_query(contract),
+        problems_query(contract),
+    ):
+        assert sql.count("JSONType(line)") == 1
+    assert "JSONType(line)" not in duplicates_query(contract, 1)
+
+
+@needs_clickhouse
+def test_single_pass_json_edge_cases(tmp_path: Path) -> None:
+    """Whitespace, escapes, nested duplicates, repeated unknown keys, and all-null arrays."""
+    paper = accepted(PAPERS)[0]
+    paper_line = json.dumps(paper)
+    # Valid paper with extra whitespace, empty strings, escapes, and unicode escapes.
+    tricky: dict[str, Json] = {
+        **paper,
+        "corpusid": 42,
+        "title": "",
+        "venue": 'line1\n"quoted"\\slash\t\u00e9',
+        "externalids": {"DOI": "", "MAG": 'a"b\\c', "ACL": None},
+        "authors": [{"authorId": None, "name": ""}, {"authorId": "7", "name": 'A\\B "C"'}],
+        "publicationtypes": ["", 'Type "1"'],
+    }
+    spaced = (
+        '{ "corpusid" : \t 42 , "externalids" : { "DOI" : "" , "MAG" : "a\\"b\\\\c" , '
+        '"ACL" : null } , "url" : '
+        + json.dumps(tricky["url"])
+        + ' , "title" : "" , "authors" : [ { "authorId" : null , "name" : "" } , '
+        '{ "authorId" : "7" , "name" : "A\\\\B \\"C\\"" } ] , '
+        '"venue" : "line1\\n\\"quoted\\"\\\\slash\\t\\u00e9" , '
+        '"publicationvenueid" : '
+        + json.dumps(tricky["publicationvenueid"])
+        + ' , "year" : '
+        + json.dumps(tricky["year"])
+        + ' , "referencecount" : '
+        + json.dumps(tricky["referencecount"])
+        + ' , "citationcount" : '
+        + json.dumps(tricky["citationcount"])
+        + ' , "influentialcitationcount" : '
+        + json.dumps(tricky["influentialcitationcount"])
+        + ' , "isopenaccess" : true , "s2fieldsofstudy" : '
+        + json.dumps(tricky["s2fieldsofstudy"])
+        + ' , "publicationtypes" : [ "" , "Type \\"1\\"" ] , "publicationdate" : '
+        + json.dumps(tricky["publicationdate"])
+        + ' , "journal" : '
+        + json.dumps(tricky["journal"])
+        + " }"
+    )
+    assert load(PAPERS, tmp_path / "spaced", [spaced]) == rows(PAPERS, [tricky])
+
+    # All-null composite array in citations.intents must keep length 2 as [[], []], not [].
+    citation: dict[str, Json] = {**accepted(CITATIONS)[0], "intents": [None, None]}
+    assert load(CITATIONS, tmp_path / "all_null_intents", [json.dumps(citation)]) == rows(
+        CITATIONS, [citation]
+    )
+
+    # Nested duplicate keys and repeated unknown top-level keys must fail with exact messages.
+    dup_cases = [
+        (
+            '{"surprise": 1, "surprise": 2, ' + paper_line[1:],
+            "papers: a record repeats a key",
+        ),
+        (
+            paper_line.replace(
+                json.dumps(paper["externalids"]),
+                '{"DOI": "a", "DOI": "b"}',
+            ),
+            "papers: externalids breaks the contract",
+        ),
+        (
+            paper_line.replace(
+                json.dumps(paper["authors"]),
+                '[{"authorId": "1", "authorId": "2", "name": "A"}]',
+            ),
+            "papers: authors breaks the contract",
+        ),
+        (
+            paper_line.replace(
+                json.dumps(paper["authors"]),
+                '[{"name": "A", "name": "B"}]',
+            ),
+            "papers: authors breaks the contract",
+        ),
+    ]
+    source = gz(tmp_path / "dups.gz", [line for line, _ in dup_cases])
+    found = clickhouse_local(
+        problems_query(PAPERS, "file") + "\nFORMAT JSONEachRow", tmp_path, **params(source)
+    )
+    assert {row["line"]: row["problem"] for row in found} == dict(dup_cases)
+
+    # Spaced empty array in citations.intents must still be refused by null_as_empty.
+    cit_line = json.dumps(accepted(CITATIONS)[0]).replace(
+        json.dumps(accepted(CITATIONS)[0]["intents"]), "[ [   ] ]"
+    )
+    cit_src = gz(tmp_path / "cit_empty.gz", [cit_line])
+    cit_found = clickhouse_local(
+        problems_query(CITATIONS, "file") + "\nFORMAT JSONEachRow", tmp_path, **params(cit_src)
+    )
+    assert cit_found == [{"line": cit_line, "problem": "citations: intents breaks the contract"}]
+
+
+@needs_clickhouse
+def test_unsigned_negative_zero_normalizes_to_zero(tmp_path: Path) -> None:
+    """ClickHouse canonicalizes -0.0 / -0e0 to '-0'; unsigned fields treat it as 0."""
+    # Non-null UInt64: exact Codex repro plus -0e0.
+    paper_id_lines = [
+        '{"sha":"abc","corpusid":-0.0,"primary":true}',
+        '{"sha":"def","corpusid":-0e0,"primary":false}',
+    ]
+    assert load(PAPER_IDS, tmp_path / "paper_ids", paper_id_lines) == rows(
+        PAPER_IDS,
+        [
+            {"sha": "abc", "corpusid": 0, "primary": True},
+            {"sha": "def", "corpusid": 0, "primary": False},
+        ],
+    )
+
+    # Nullable UInt32 (authors.papercount) and non-null UInt32 fields store 0, not NULL.
+    author = {
+        **accepted(AUTHORS)[0],
+        "papercount": 0,
+        "citationcount": 0,
+        "hindex": 0,
+    }
+    author_line = (
+        json.dumps(author)
+        .replace('"papercount": 0', '"papercount": -0.0')
+        .replace('"citationcount": 0', '"citationcount": -0e0')
+        .replace('"hindex": 0', '"hindex": -0.0')
+    )
+    assert load(AUTHORS, tmp_path / "authors", [author_line]) == rows(AUTHORS, [author])
+
+    # Non-null UInt64 key + nullable UInt64 field + delete tombstone with -0.0.
+    citation: dict[str, Json] = {
+        **accepted(CITATIONS)[0],
+        "citationid": 0,
+        "citingcorpusid": 0,
+        "citedcorpusid": 0,
+    }
+    citation_line = (
+        json.dumps(citation)
+        .replace('"citationid": 0', '"citationid": -0.0')
+        .replace('"citingcorpusid": 0', '"citingcorpusid": -0e0')
+        .replace('"citedcorpusid": 0', '"citedcorpusid": -0.0')
+    )
+    assert load(CITATIONS, tmp_path / "citations", [citation_line]) == rows(CITATIONS, [citation])
+    delete_db = tmp_path / "citations_delete"
+    upserts = gz(tmp_path / "cit_upsert.gz", [citation_line])
+    deletes = gz(tmp_path / "cit_delete.gz", ['{"citationid":-0.0}'])
+    clickhouse_local(f"{up()}\n{upsert_query(CITATIONS, 'file')};", delete_db, **params(upserts))
+    live = clickhouse_local(
+        f"{delete_query(CITATIONS, 'file')};\n"
+        "SELECT count() AS n FROM citations FINAL FORMAT JSONEachRow;",
+        delete_db,
+        **params(deletes),
+    )
+    assert live == [{"n": 0}]
+
+    # Duplicate-key hashing: -0.0 and -0e0 match 0 on keys, non-null, and nullable unsigned fields.
+    dup_paper_ids = gz(
+        tmp_path / "dup_paper_ids.gz",
+        [
+            '{"sha":"abc","corpusid":-0.0,"primary":true}',
+            '{"sha":"abc","corpusid":0,"primary":true}',
+            '{"sha":"def","corpusid":-0e0,"primary":false}',
+            '{"sha":"def","corpusid":0,"primary":false}',
+        ],
+    )
+    assert clickhouse_local(
+        duplicates_query(PAPER_IDS, 1, "file") + "\nFORMAT JSONEachRow",
+        tmp_path,
+        **duplicates_parameters([str(dup_paper_ids)]),
+    ) == [{"identical_rows": 2, "conflicting_keys": 0, "examples": []}]
+
+    citation_zero = json.dumps(citation)
+    citation_one_neg0 = json.dumps({**citation, "citationid": 1, "citedcorpusid": 0}).replace(
+        '"citedcorpusid": 0', '"citedcorpusid": -0.0'
+    )
+    citation_one_null = json.dumps({**citation, "citationid": 1, "citedcorpusid": None})
+    dup_citations = gz(
+        tmp_path / "dup_citations.gz",
+        [citation_line, citation_zero, citation_one_neg0, citation_one_null],
+    )
+    assert clickhouse_local(
+        duplicates_query(CITATIONS, 1, "file") + "\nFORMAT JSONEachRow",
+        tmp_path,
+        **duplicates_parameters([str(dup_citations)]),
+    ) == [{"identical_rows": 1, "enriched_rows": 0, "conflicting_keys": 1, "examples": ["(1)"]}]
+
+    # Negative non-zero values (-1, -0.5) and quoted "-0" must still be rejected.
+    bad_paper_ids = [
+        '{"sha":"neg1","corpusid":-1,"primary":true}',
+        '{"sha":"neg05","corpusid":-0.5,"primary":true}',
+        '{"sha":"quoted","corpusid":"-0","primary":true}',
+    ]
+    bad_paper_ids_src = gz(tmp_path / "bad_paper_ids.gz", [*paper_id_lines, *bad_paper_ids])
+    assert clickhouse_local(
+        problems_query(PAPER_IDS, "file") + "\nFORMAT JSONEachRow",
+        tmp_path,
+        **params(bad_paper_ids_src),
+    ) == [
+        {"line": line, "problem": "paper_ids: corpusid breaks the contract"}
+        for line in bad_paper_ids
+    ]
+    for idx, bad_line in enumerate(bad_paper_ids[:2]):
+        bad_src = gz(tmp_path / f"bad_upsert_{idx}.gz", [bad_line])
+        result = run(
+            f"{up()}\n{upsert_query(PAPER_IDS, 'file')};",
+            tmp_path / f"bad_db_{idx}",
+            **params(bad_src),
+        )
+        expected_error = "Code: 395. DB::Exception: paper_ids: corpusid breaks the contract: "
+        assert expected_error in result.stderr
+
+    bad_authors = [
+        json.dumps(author).replace('"papercount": 0', '"papercount": -1'),
+        json.dumps(author).replace('"papercount": 0', '"papercount": -0.5'),
+        json.dumps(author).replace('"papercount": 0', '"papercount": "-0"'),
+    ]
+    bad_authors_src = gz(tmp_path / "bad_authors.gz", [author_line, *bad_authors])
+    assert clickhouse_local(
+        problems_query(AUTHORS, "file") + "\nFORMAT JSONEachRow",
+        tmp_path,
+        **params(bad_authors_src),
+    ) == [
+        {"line": line, "problem": "authors: papercount breaks the contract"} for line in bad_authors
+    ]
+
+    # Nested unsigned types (List[UInt8], Map[String, Nullable[UInt16]], Struct{UInt32, UInt64?}).
+    nested_contract = DatasetContract(
+        name="papers",
+        table="nested_unsigned",
+        key=("id",),
+        source=pa.schema(
+            [
+                pa.field("id", pa.uint64(), nullable=False),
+                pa.field("arr", pa.list_(pa.field("item", pa.uint8(), nullable=False)), False),
+                pa.field("mp", pa.map_(pa.string(), pa.uint16()), nullable=False),
+                pa.field(
+                    "st",
+                    pa.struct(
+                        [
+                            pa.field("u32", pa.uint32(), nullable=False),
+                            pa.field("nu64", pa.uint64(), nullable=True),
+                        ]
+                    ),
+                    nullable=False,
+                ),
+            ]
+        ),
+    )
+    nested_neg0 = (
+        '{"id":-0.0,"arr":[-0.0,-0e0],"mp":{"a":-0.0,"b":null},"st":{"u32":-0e0,"nu64":-0.0}}'
+    )
+    nested_zero = '{"id":0,"arr":[0,0],"mp":{"a":0,"b":null},"st":{"u32":0,"nu64":0}}'
+    nested_bad = '{"id":1,"arr":[-1],"mp":{"a":0},"st":{"u32":0,"nu64":0}}'
+    nested_problems = gz(tmp_path / "nested_problems.gz", [nested_neg0, nested_zero, nested_bad])
+    assert clickhouse_local(
+        problems_query(nested_contract, "file") + "\nFORMAT JSONEachRow",
+        tmp_path,
+        **params(nested_problems),
+    ) == [{"line": nested_bad, "problem": "nested_unsigned: arr breaks the contract"}]
+    nested_dups = gz(tmp_path / "nested_dups.gz", [nested_neg0, nested_zero])
+    assert clickhouse_local(
+        duplicates_query(nested_contract, 1, "file") + "\nFORMAT JSONEachRow",
+        tmp_path,
+        **duplicates_parameters([str(nested_dups)]),
+    ) == [{"identical_rows": 1, "conflicting_keys": 0, "examples": []}]

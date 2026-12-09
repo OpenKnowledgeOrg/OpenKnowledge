@@ -11,6 +11,7 @@ import httpx
 
 from openknowledge_adapters.clickhouse.client import ClickHouseClient
 from openknowledge_adapters.clickhouse.config import ClickHouseConfig
+from openknowledge_adapters.clickhouse.duplicates import ClickHouseDuplicateInputs, ExportLimits
 from openknowledge_adapters.clickhouse.embedding_locations import EmbeddingLocations
 from openknowledge_adapters.clickhouse.indexed import ClickHouseIndexed
 from openknowledge_adapters.clickhouse.read_tables import ClickHouseReadTables
@@ -41,6 +42,7 @@ class ClickHouse(NamedTuple):
     search: ClickHouseSearchSource
     indexed: ClickHouseIndexed
     locations: EmbeddingLocations
+    duplicate_inputs: ClickHouseDuplicateInputs
 
 
 @asynccontextmanager
@@ -52,6 +54,7 @@ async def connect(
     read_tables_max_delta_share: float = 0.1,
     read_tables_max_delta_keys: int = 100_000_000,
     read_tables_memory_share: float | None = None,
+    export_limits: ExportLimits | None = None,
 ) -> AsyncGenerator[ClickHouse, None]:
     http = httpx.AsyncClient(
         base_url=str(config.url),
@@ -83,6 +86,7 @@ async def connect(
             search=ClickHouseSearchSource(client),
             indexed=ClickHouseIndexed(client),
             locations=EmbeddingLocations(client),
+            duplicate_inputs=ClickHouseDuplicateInputs(client, export_limits or ExportLimits()),
         )
 
 
@@ -90,7 +94,9 @@ __all__ = [
     "ClickHouse",
     "ClickHouseAppliedReleases",
     "ClickHouseConfig",
+    "ClickHouseDuplicateInputs",
     "ClickHouseSearchSource",
     "ClickHouseTables",
+    "ExportLimits",
     "connect",
 ]

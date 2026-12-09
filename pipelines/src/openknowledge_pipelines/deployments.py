@@ -22,6 +22,7 @@ from prefect.types.entrypoint import EntrypointType
 
 from openknowledge_contracts.datasets import ReleaseId
 from openknowledge_contracts.sources import SOURCES
+from openknowledge_core.duplicates import ExportDuplicateInputs, ExportResult
 from openknowledge_core.ingestion import (
     ArchiveRelease,
     ArchiveReleaseResult,
@@ -48,6 +49,7 @@ from openknowledge_pipelines.flows.s2_sync import run_sync
 from openknowledge_pipelines.flows.sync_observability import SyncObservation
 from openknowledge_pipelines.settings import (
     BatchSettings,
+    DuplicatesExportSettings,
     LoadSettings,
     OpenAlexBatchSettings,
     OpenAlexSettings,
@@ -100,6 +102,13 @@ def one_clickhouse_loader(*, wait: bool = True) -> AbstractAsyncContextManager[N
     )
 
 
+def one_clickhouse_reader() -> AbstractAsyncContextManager[None]:
+    # Unlike a load, a read stops safely at any point: a failed renewal cancels it, which closes
+    # its stream and so its query. The cancel may come after a loader took the slot, so a read
+    # that must not overlap a load checks the tables itself as well.
+    return concurrency(LOAD_LIMIT, strict=True, max_retries=0, raise_on_lease_renewal_failure=True)
+
+
 @flow(name="s2-load", persist_result=False)
 async def s2_load(command: LoadDataset) -> LoadDatasetResult:
     settings = LoadSettings()  # pyright: ignore[reportCallIssue]  # fields come from the environment
@@ -132,6 +141,26 @@ async def s2_build_read_tables(full: bool = False) -> BuildReadTablesResult:
         bootstrap.open_read_tables(settings) as edges,
     ):
         return await edges.build(bootstrap.producer(settings), lambda: datetime.now(UTC), full=full)
+
+
+@flow(name="duplicates-export", persist_result=False, retries=0)
+async def duplicates_export(export_id: str) -> ExportResult:
+    """Export what duplicate detection reads to GCS, by hand once s2-sync and its index are done.
+
+    It holds the ClickHouse limit, so no load or read-table build runs beside it, refuses at
+    once while one does, and stops if it loses the limit. ``export_id`` (``YYYYMMDD``) names
+    the export; rerun an unfinished one under the same id, which rewrites its files.
+    """
+    settings = DuplicatesExportSettings()  # pyright: ignore[reportCallIssue]
+    command = ExportDuplicateInputs(bucket=settings.duplicates_bucket, export_id=export_id)
+    # The export only reads, awaits each part and ends its query with its stream, and a rerun
+    # rewrites the parts, so a failure or a lost lease's cancellation releases admission.
+    async with (
+        one_clickhouse_reader(),
+        admission.execution(release_on_exception=True, release_on_cancel=True),
+        bootstrap.open_duplicate_export(settings) as service,
+    ):
+        return await service.export(command)
 
 
 async def _download(command: DownloadDataset, family: ArchiveFamily) -> BatchDownloadResult:
@@ -442,6 +471,13 @@ def serve() -> None:
         ),
         RunnerDeployment.from_flow(
             s2_build_read_tables,
+            DEPLOYMENT,
+            entrypoint_type=EntrypointType.MODULE_PATH,
+            concurrency_limit=1,
+        ),
+        # Unscheduled: run by hand until it follows the S2 update.
+        RunnerDeployment.from_flow(
+            duplicates_export,
             DEPLOYMENT,
             entrypoint_type=EntrypointType.MODULE_PATH,
             concurrency_limit=1,
