@@ -59,6 +59,17 @@ class ClickHouseSettings(CommonSettings):
     """Per query of a read such as okp embeddings lookup, in place of the load timeout."""
 
 
+class DuplicatesExportSettings(ClickHouseSettings):
+    duplicates_bucket: BucketName
+    """The bucket the export writes to, under ``duplicates/input/<export id>/``."""
+    duplicates_read_bytes_per_second: PositiveInt = 60_000_000
+    """Disk reads of one export query, the rate the read-only profile runs used."""
+    duplicates_direct_io: bool = False
+    """Read past the page cache, so the scan leaves DevTool's hot pages alone. Untested on prod."""
+    duplicates_part_seconds: PositiveInt = 3600
+    """Per part query, enforced by the server."""
+
+
 class LoadSettings(ClickHouseSettings):
     clickhouse_raw_bucket: BucketName
     """The bucket the server's ``raw`` named collection reads."""
