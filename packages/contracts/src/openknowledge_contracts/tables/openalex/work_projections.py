@@ -112,6 +112,8 @@ WORK_PROJECTIONS = (
             optional("authors_count", _INT),
             openalex_ids("corresponding_author_ids", "A"),
             openalex_ids("corresponding_institution_ids", "I"),
+            # OpenAlex leaves top-level institutions empty in the works Parquet; the ClickHouse
+            # loader falls back to distinct non-null IDs from authorships[].institutions.
             _INSTITUTIONS,
             optional("countries_distinct_count", _INT),
             optional("institutions_distinct_count", _INT),
