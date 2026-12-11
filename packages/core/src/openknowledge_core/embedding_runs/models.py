@@ -330,6 +330,17 @@ class ShardMetrics(BaseModel):
         return sum(source.tokens for source in self.by_text_source.values())
 
 
+class VectorCheck(BaseModel):
+    """What the task checked in its vectors before it wrote the receipt; a failure writes none."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    int8_cosine_min: float | None
+    """Lowest cosine of a dequantised int8 vector against its fp16 one."""
+    norms: dict[TextSource, tuple[float, float, float]]
+    """Per text source: the 0.1th percentile, median and 99.9th percentile of fp16 norms."""
+
+
 class VectorReceipt(Document):
     """Written last for a shard's vectors; a shard without one counts as not done."""
 
@@ -339,6 +350,7 @@ class VectorReceipt(Document):
     image_digest: ImageDigest
     rows: NonNegativeInt
     rows_by_text_source: dict[TextSource, NonNegativeInt]
+    check: VectorCheck
     metrics: ShardMetrics
     producer: Producer
     completed_at: AwareDatetime

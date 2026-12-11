@@ -70,6 +70,15 @@ Its sha256 is in every document the run writes, and a changed config needs a new
   or shards and ranges such as `15,100-199`.
 - **Skipping:** a step skips each shard whose receipt is valid, so `--shards all` after the
   pilot redoes nothing.
+- **Shard states:** each shard is in one of four states.
+  - `done`: its vectors are of its current input.
+  - `empty`: its input has no text to embed, so it gets no GPU task.
+  - `ready`: its input is there but it has no vectors yet.
+  - `missing`: it needs an export.
+
+  `done` and `empty` stay so once the inputs are cleaned up. A later `export` never re-exports
+  them, so it never makes their vectors look stale.
+- **Receipt reads:** they run 32 at a time.
 
 ## Steps
 
@@ -87,16 +96,26 @@ Its sha256 is in every document the run writes, and a changed config needs a new
   - **Tasks:** Spot `g2-standard-4` (one L4), `maxRunDuration` 2,700 s, two retries after a
     preemption only (exit code 50001), no external IP. The job and its VMs are labelled
     `okp-run` and `okp-phase`.
-  - **Output:** each task writes `vectors/shard-NNNNNN.parquet`, then its receipt. The receipt
-    holds rows per text source, timings, papers and tokens per second, GPU utilisation and the
-    retry attempt.
+  - **Output:** each task checks a shard's own vectors before it writes anything:
+    - corpus IDs are in order inside the shard;
+    - every row's provenance is consistent;
+    - there are no NaN, infinite or all-zero vectors;
+    - int8 against fp16 reaches a cosine of at least 0.999;
+    - the counts match the input receipt.
+
+    It then writes `vectors/shard-NNNNNN.parquet` and its receipt. A failed check writes neither.
+  - **Receipt:** it holds the check (lowest int8 cosine, norm percentiles per text source), rows
+    per text source, the timings with the model load, papers and tokens per second, GPU
+    utilisation and the retry attempt.
+  - **Model and retries:** a task loads the model only for a shard that needs it, and retries
+    GCS calls after transient errors (10, 30 and 90 s).
+  - **Lock:** the run's image is locked in `run.json` only when a job is submitted, so a refused
+    or empty first `embed` locks nothing.
 - `report` sums the receipts into `reports/<name>.json` and `.md`. It projects the whole plan's
   task hours from the measured speed; `--job` adds a job's state and run time.
-- `validate` checks every selected shard, then writes `reports/validation-<name>.json`.
-  - Row counts must match both receipts, and corpus IDs must be in order inside the shard.
-  - Every row's provenance must be consistent, with no NaN, infinite or all-zero vectors.
-  - int8 against fp16 must reach a cosine of at least 0.999.
-  - It also records norm percentiles per text source.
+- `validate` checks the selected shards from their receipts alone, without downloading
+  vectors. Every shard must be `done` or `empty`, the two receipts' counts must agree, and the
+  vector object must be the one its receipt names. It writes `reports/validation-<name>.json`.
 - `cleanup-inputs` deletes the exported text once a validation named `all` has passed for
   every shard. It keeps the receipts; reports and validation read only those.
 
@@ -157,8 +176,14 @@ okp embeddings cleanup-inputs --run granite-r2-v1
 
 - **Single-shard job:** it checks the GPU path first. A task without a GPU stops at once with
   "no CUDA device" and is not retried.
-- **If the container cannot see the GPU,** set `OKP_EMBED_BATCH_CONTAINER_OPTIONS=--gpus all`
-  and submit again.
+- **If the container cannot see the GPU,** pass the option on the command; the Compose
+  setting would need a `config` dispatch:
+  `sudo docker compose -f /opt/openknowledge/control/compose.yaml exec -e OKP_EMBED_BATCH_CONTAINER_OPTIONS="--gpus all" pipelines okp embeddings embed …`.
+- **Image:** `images.yml` builds `pipelines-gpu` on a PR only when one of `GPU_INPUTS`
+  changed, and publishes it from main then or on a manual dispatch.
+  - Layers, heaviest first: third-party dependencies, then weights, then the workspace code, so
+    a code change pushes a few MB.
+  - A run keeps the digest it was locked to.
 - **Billed cost:** Cloud Billing reports filtered on the label `okp-run`; reports count task
   time only.
 

@@ -636,10 +636,11 @@ async def open_shard_embedding(
         weights_sha256=config.weights_sha256,
         max_tokens=config.max_tokens,
     )
-    async with gcs.connect(_gcs(settings)) as store, encoders.connect(encoder_config) as encoder:
+    async with gcs.connect(_gcs(settings)) as store:
+        # The task opens the model only for a shard that needs it, and times the load.
         yield ShardEmbedding(
             store=store,
-            encoder=encoder,
+            encoder=lambda: encoders.connect(encoder_config),
             producer=producer(settings),
             clock=lambda: datetime.now(UTC),
             attempt=attempt,

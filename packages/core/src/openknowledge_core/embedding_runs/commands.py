@@ -105,6 +105,8 @@ class EmbedResult(BaseModel):
     submitted: tuple[int, ...]
     done: int
     """Selected shards that already have valid vectors."""
+    empty: int = 0
+    """Selected shards with no text to embed, which get no task."""
     without_inputs: tuple[int, ...]
     worst_vm_hours: float
 

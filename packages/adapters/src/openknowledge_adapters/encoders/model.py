@@ -59,10 +59,14 @@ class _GpuSampler:
             try:
                 rates = self._nvml.nvmlDeviceGetUtilizationRates(self._handle)
                 memory = self._nvml.nvmlDeviceGetMemoryInfo(self._handle)
-                power = self._nvml.nvmlDeviceGetPowerUsage(self._handle)
             except Exception:  # noqa: BLE001 - a reading may fail; the next one counts
                 continue
-            sample = (float(rates.gpu), float(memory.used) / 2**20, float(power) / 1000)
+            # Power has its own try: a GPU without power readings still reports the rest.
+            try:
+                watts = float(self._nvml.nvmlDeviceGetPowerUsage(self._handle)) / 1000
+            except Exception:  # noqa: BLE001
+                watts = float("nan")
+            sample = (float(rates.gpu), float(memory.used) / 2**20, watts)
             with self._lock:
                 self._samples.append(sample)
 
@@ -70,6 +74,7 @@ class _GpuSampler:
         with self._lock:
             samples, self._samples = self._samples, []
         values = np.array(samples or [(0.0, 0.0, 0.0)], dtype=np.float64)
+        power = values[:, 2][~np.isnan(values[:, 2])]
         return GpuStats(
             name=self.name,
             driver=self.driver,
@@ -78,7 +83,7 @@ class _GpuSampler:
             utilisation_p50=round(float(np.percentile(values[:, 0], 50)), 1),
             utilisation_p95=round(float(np.percentile(values[:, 0], 95)), 1),
             memory_max_mib=round(float(values[:, 1].max()), 1),
-            power_mean_watts=round(float(values[:, 2].mean()), 1),
+            power_mean_watts=round(float(np.nanmean(power)), 1) if power.size else 0.0,
         )
 
     def close(self) -> None:

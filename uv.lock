@@ -2236,8 +2236,8 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.11,<3" },
     { name = "torch", marker = "extra == 'encoder-cpu'", specifier = "==2.14.1", index = "https://download.pytorch.org/whl/cpu", conflict = { package = "openknowledge-adapters", extra = "encoder-cpu" } },
     { name = "torch", marker = "extra == 'encoder-gpu'", specifier = "==2.14.1", index = "https://download.pytorch.org/whl/cu126", conflict = { package = "openknowledge-adapters", extra = "encoder-gpu" } },
-    { name = "transformers", marker = "extra == 'encoder-cpu'", specifier = ">=4.51,<6" },
-    { name = "transformers", marker = "extra == 'encoder-gpu'", specifier = ">=4.51,<6" },
+    { name = "transformers", marker = "extra == 'encoder-cpu'", specifier = ">=5,<6" },
+    { name = "transformers", marker = "extra == 'encoder-gpu'", specifier = ">=5,<6" },
 ]
 provides-extras = ["gcs", "semantic-scholar", "openalex", "clickhouse", "batch", "opensearch", "encoder-gpu", "encoder-cpu"]
 

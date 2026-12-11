@@ -1,7 +1,7 @@
 """Plan, export, embed, report, validate and clean up an embedding run.
 
 Every step skips what a valid receipt already covers, so a pilot's shards are never redone
-when the same commands run again with ``--shards all``.
+when the same commands run again with ``--shards all``, also after the inputs are cleaned up.
 """
 
 from __future__ import annotations
@@ -11,16 +11,17 @@ import hashlib
 import json
 import logging
 import time
-from collections.abc import Callable, Sequence
-from contextlib import aclosing
+from collections.abc import Awaitable, Callable, Iterable, Sequence
+from contextlib import AbstractAsyncContextManager, aclosing
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import cast
+from typing import Literal, cast
 
 import numpy as np
+import numpy.typing as npt
 from pydantic import BaseModel, ValidationError
 
 from openknowledge_contracts.manifests import ImageDigest, ObjectPath, ObjectRef, Producer
@@ -65,7 +66,7 @@ from openknowledge_core.embedding_runs.shards import (
     vector_table,
     write_vectors,
 )
-from openknowledge_core.embedding_runs.validation import ShardCheck, check_shard
+from openknowledge_core.embedding_runs.validation import check_vectors
 from openknowledge_core.ingestion.errors import ArchiveConflict
 from openknowledge_core.ingestion.exports import ExportGuard, export_part, retried
 from openknowledge_core.ingestion.models import StoredObject
@@ -78,6 +79,10 @@ JSON = "application/json"
 MARKDOWN = "text/markdown"
 PARQUET = "application/vnd.apache.parquet"
 DOCUMENT_LIMIT = 16_000_000
+# Receipt reads in flight at once: about 3,000 shards take seconds, not minutes.
+CONCURRENCY = 32
+# A GPU task's GCS calls retry after these waits, so one 503 or reset does not lose a shard.
+TASK_RETRY_DELAYS = (10.0, 30.0, 90.0)
 # What the input query reads, as applied-release targets.
 RELEASE_TARGETS = (
     "papers",
@@ -86,6 +91,8 @@ RELEASE_TARGETS = (
     "paper_abstract_best",
     "paper_abstract_best@openalex_works",
 )
+
+type OpenEncoder = Callable[[], AbstractAsyncContextManager[TextEncoder]]
 
 
 @dataclass(frozen=True)
@@ -116,6 +123,19 @@ async def read_document[D: BaseModel](
         raise ShardInvalid(f"{path} is not a valid {kind.__name__}: {exc}") from None
 
 
+async def bounded[T, R](
+    items: Iterable[T], call: Callable[[T], Awaitable[R]], limit: int = CONCURRENCY
+) -> list[R]:
+    """``call`` on every item, at most ``limit`` at once, results in the items' order."""
+    gate = asyncio.Semaphore(limit)
+
+    async def one(item: T) -> R:
+        async with gate:
+            return await call(item)
+
+    return list(await asyncio.gather(*(one(item) for item in items)))
+
+
 def _binding(stored: StoredObject) -> ObjectBinding:
     return ObjectBinding(generation=stored.ref.generation, size=stored.size, crc32c=stored.crc32c)
 
@@ -124,13 +144,43 @@ def _same(stored: StoredObject | None, binding: ObjectBinding) -> bool:
     return stored is not None and _binding(stored) == binding
 
 
+type Status = Literal["done", "empty", "ready", "missing"]
+
+
+@dataclass(frozen=True)
+class ShardState:
+    """Where one shard stands, from its receipts and the objects they name.
+
+    ``done``: vectors of its current input exist. ``empty``: its input has no text to embed.
+    Both stay so once the inputs are cleaned up. ``ready``: its input is there, vectors not.
+    ``missing``: it needs an export first.
+    """
+
+    shard: int
+    input: InputReceipt | None
+    vectors: VectorReceipt | None
+    present: bool
+    """Whether the input object its receipt names is still there."""
+
+    @property
+    def status(self) -> Status:
+        if self.input is not None and self.vectors is not None:
+            return "done"
+        if self.input is not None and not any(self.input.rows_by_text_source.values()):
+            return "empty"
+        if self.input is not None and self.present:
+            return "ready"
+        return "missing"
+
+
 class RunDocuments:
     """Reads a run's plan and receipts and holds them to its config."""
 
-    def __init__(self, store: RunStore, command: RunCommand) -> None:
+    def __init__(self, store: RunStore, command: RunCommand, delays: Sequence[float] = ()) -> None:
         self.store = store
         self.config = command.config
         self.paths = command.paths
+        self.delays = delays
 
     def own[D: InputReceipt | VectorReceipt | ShardPlan | RunLock](self, document: D) -> D:
         if document.run != self.config.run or document.config_sha256 != self.config.sha256:
@@ -140,51 +190,46 @@ class RunDocuments:
             )
         return document
 
-    async def plan(self) -> ShardPlan:
-        found = await read_document(self.store, self.paths.plan, ShardPlan)
-        if found is None:
-            raise RunRefused(f"{self.paths.plan} is missing; run okp embeddings plan first")
-        return self.own(found[0])
-
-    async def lock(self) -> RunLock | None:
-        found = await read_document(self.store, self.paths.lock, RunLock)
+    async def _read[D: InputReceipt | VectorReceipt | ShardPlan | RunLock](
+        self, path: ObjectPath, kind: type[D]
+    ) -> D | None:
+        found = await retried(partial(read_document, self.store, path, kind), self.delays)
         return None if found is None else self.own(found[0])
 
-    async def input(self, shard: int, *, present: bool = True) -> InputReceipt | None:
-        """The shard's input receipt; with ``present``, only while its object is unchanged.
+    async def _stat(self, path: ObjectPath) -> StoredObject | None:
+        return await retried(partial(self.store.stat, path), self.delays)
 
-        Reports and validation read receipts only, so they still work once the inputs are
-        cleaned up.
-        """
-        found = await read_document(self.store, self.paths.input_receipt(shard), InputReceipt)
-        if found is None:
-            return None
-        receipt = self.own(found[0])
-        if present and not _same(await self.store.stat(self.paths.input(shard)), receipt.input):
-            return None
-        return receipt
+    async def plan(self) -> ShardPlan:
+        plan = await self._read(self.paths.plan, ShardPlan)
+        if plan is None:
+            raise RunRefused(f"{self.paths.plan} is missing; run okp embeddings plan first")
+        return plan
 
-    async def vectors(
-        self, shard: int, source: InputReceipt, image: ImageDigest | None
-    ) -> VectorReceipt | None:
-        """The shard's vector receipt if it is of this input, this image and still current."""
-        found = await read_document(self.store, self.paths.vector_receipt(shard), VectorReceipt)
-        if found is None:
-            return None
-        receipt = self.own(found[0])
-        if image is not None and receipt.image_digest != image:
-            raise RunRefused(
-                f"shard {shard} was embedded with {receipt.image_digest}, not the run's {image}"
-            )
-        if receipt.input != source.input:
-            return None
-        if not _same(await self.store.stat(self.paths.vectors(shard)), receipt.vectors):
-            return None
-        return receipt
+    async def lock(self) -> RunLock | None:
+        return await self._read(self.paths.lock, RunLock)
+
+    async def state(self, shard: int, image: ImageDigest | None) -> ShardState:
+        source = await self._read(self.paths.input_receipt(shard), InputReceipt)
+        if source is None:
+            return ShardState(shard, None, None, present=False)
+        present = _same(await self._stat(self.paths.input(shard)), source.input)
+        vectors = await self._read(self.paths.vector_receipt(shard), VectorReceipt)
+        if vectors is not None:
+            if image is not None and vectors.image_digest != image:
+                raise RunRefused(
+                    f"shard {shard} was embedded with {vectors.image_digest}, not the run's {image}"
+                )
+            current = await self._stat(self.paths.vectors(shard))
+            if vectors.input != source.input or not _same(current, vectors.vectors):
+                vectors = None
+        return ShardState(shard, source, vectors, present)
+
+    async def states(self, shards: Sequence[int], image: ImageDigest | None) -> list[ShardState]:
+        return await bounded(shards, partial(self.state, image=image))
 
     async def write(self, path: ObjectPath, document: BaseModel) -> None:
         data = document.model_dump_json(indent=2).encode()
-        await self.store.replace(path, data, content_type=JSON)
+        await retried(partial(self.store.replace, path, data, content_type=JSON), self.delays)
 
 
 class RunPlanner:
@@ -234,7 +279,7 @@ class RunPlanner:
 
 
 class InputExport:
-    """Export each selected shard's text that has no valid input receipt yet."""
+    """Export the text of each selected shard that has neither inputs nor finished vectors."""
 
     def __init__(
         self,
@@ -256,34 +301,37 @@ class InputExport:
     async def export(self, command: ExportInputs) -> ExportResult:
         """One check of the database first, and one after each shard before its receipt.
 
-        A shard whose tables changed while it was read gets no receipt; a rerun exports it again.
+        A shard whose tables changed while it was read gets no receipt; a rerun exports it
+        again. A done or empty shard is never exported again, also once its inputs are gone,
+        so its vectors stay current.
         """
         documents = RunDocuments(self._store, command)
         config = command.config
         plan = await documents.plan()
+        lock = await documents.lock()
         selected = select_shards(command.shards, plan.shards, plan.pilot)
-        todo = [shard for shard in selected if await documents.input(shard) is None]
+        states = await documents.states(selected, None if lock is None else lock.image_digest)
+        todo = [state.shard for state in states if state.status == "missing"]
         query_sha = hashlib.sha256((await self._source.input_query()).encode()).hexdigest()
         exported: list[int] = []
         rows = 0
         if todo:
-            state = await self._guard.start()
+            guard = await self._guard.start()
             with TemporaryDirectory() as scratch:
                 file = Path(scratch) / "shard.parquet"
                 for shard in todo:
                     start = shard * config.shard_width
                     stop = start + config.shard_width
                     counted: list[ShardText] = []
-                    name = f"shard {shard}"
                     part = await export_part(
                         partial(self._fetch, config, start, stop, counted),
                         self._store,
                         command.paths.input(shard),
                         file,
-                        name=name,
+                        name=f"shard {shard}",
                         retry_delays=self._retry_delays,
                     )
-                    await self._guard.finish(state)
+                    await self._guard.finish(guard)
                     text = counted[0]
                     receipt = InputReceipt(
                         run=config.run,
@@ -295,7 +343,7 @@ class InputExport:
                         rows=part.rows,
                         rows_by_text_source=text.counts(),
                         empty_titles=text.empty_titles,
-                        releases=state.releases,
+                        releases=guard.releases,
                         query_sha256=query_sha,
                         producer=self._producer,
                         completed_at=self._clock(),
@@ -335,7 +383,11 @@ class EmbedSubmission:
         self._clock = clock
 
     async def embed(self, command: EmbedShards) -> EmbedResult:
-        """Submit the selected shards that have inputs and lack vectors, within the caps."""
+        """Submit the selected shards that have inputs and lack vectors, within the caps.
+
+        The run's image is locked in ``run.json`` only once every check has passed, right
+        before the first job, so a refused or empty submission locks nothing.
+        """
         documents = RunDocuments(self._store, command)
         config = command.config
         plan = await documents.plan()
@@ -343,18 +395,11 @@ class EmbedSubmission:
         active = await self._jobs.active_embed_jobs(config.run)
         if active:
             raise RunRefused(f"{', '.join(active)} of this run is still active; wait for it")
-        image = await self._image(documents, command)
-        todo: list[int] = []
-        without: list[int] = []
-        done = 0
-        for shard in selected:
-            source = await documents.input(shard)
-            if source is None:
-                without.append(shard)
-            elif await documents.vectors(shard, source, image) is not None:
-                done += 1
-            else:
-                todo.append(shard)
+        lock = await documents.lock()
+        image = self._image(lock, command)
+        states = await documents.states(selected, image)
+        todo = [state.shard for state in states if state.status == "ready"]
+        without = [state.shard for state in states if state.status == "missing"]
         if without:
             listed = ", ".join(map(str, without[:20])) + (" …" if len(without) > 20 else "")
             raise RunRefused(
@@ -371,6 +416,8 @@ class EmbedSubmission:
             )
         name = None
         if todo:
+            if lock is None:
+                await self._lock(command, image)
             pilot = set(plan.pilot)
             job = EmbedJob(
                 run=config.run,
@@ -383,13 +430,14 @@ class EmbedSubmission:
         return EmbedResult(
             job=name,
             submitted=tuple(todo),
-            done=done,
-            without_inputs=tuple(without),
+            done=sum(state.status == "done" for state in states),
+            empty=sum(state.status == "empty" for state in states),
+            without_inputs=(),
             worst_vm_hours=round(worst, 2),
         )
 
-    async def _image(self, documents: RunDocuments, command: EmbedShards) -> ImageDigest:
-        lock = await documents.lock()
+    @staticmethod
+    def _image(lock: RunLock | None, command: EmbedShards) -> ImageDigest:
         if lock is not None:
             if command.image_digest not in (None, lock.image_digest):
                 raise RunRefused(
@@ -398,40 +446,45 @@ class EmbedSubmission:
             return lock.image_digest
         if command.image_digest is None:
             raise RunRefused("the run's first job needs --image-digest of the pipelines-gpu image")
+        return command.image_digest
+
+    async def _lock(self, command: EmbedShards, image: ImageDigest) -> None:
         config = command.config
         lock = RunLock(
-            run=config.run,
-            config_sha256=config.sha256,
-            image_digest=command.image_digest,
-            locked_at=self._clock(),
+            run=config.run, config_sha256=config.sha256, image_digest=image, locked_at=self._clock()
         )
         data = lock.model_dump_json(indent=2).encode()
         if await self._store.create(command.paths.lock, data, content_type=JSON) is None:
             raise ArchiveConflict(f"{command.paths.lock} appeared meanwhile; rerun embed")
-        return lock.image_digest
 
 
 class ShardEmbedding:
-    """One Batch task: embed one shard's text and write its vectors, then its receipt."""
+    """One Batch task: embed one shard's text, check it, then write its vectors and receipt.
+
+    The model is loaded only for a shard that needs it, and its load time counts in the
+    shard's timings. GCS calls retry after transient failures.
+    """
 
     def __init__(
         self,
         *,
         store: RunStore,
-        encoder: TextEncoder,
+        encoder: OpenEncoder,
         producer: Producer,
         clock: Callable[[], datetime],
         attempt: int = 0,
+        retry_delays: Sequence[float] = TASK_RETRY_DELAYS,
     ) -> None:
         self._store = store
         self._encoder = encoder
         self._producer = producer
         self._clock = clock
         self._attempt = attempt
+        self._delays = retry_delays
 
     async def embed_shard(self, command: EmbedShard) -> EmbedShardResult:
         began = time.monotonic()
-        documents = RunDocuments(self._store, command)
+        documents = RunDocuments(self._store, command, self._delays)
         config = command.config
         paths = command.paths
         lock = await documents.lock()
@@ -442,36 +495,44 @@ class ShardEmbedding:
             raise RunRefused(
                 f"this task runs {image}, but the run is locked to {lock.image_digest}"
             )
-        source = await documents.input(command.shard)
-        if source is None:
-            raise RunRefused(f"shard {command.shard} has no valid inputs")
-        done = await documents.vectors(command.shard, source, lock.image_digest)
-        if done is not None:
+        state = await documents.state(command.shard, lock.image_digest)
+        if state.status in ("done", "empty"):
+            rows = 0 if state.vectors is None else state.vectors.rows
             return EmbedShardResult(
-                shard=command.shard,
-                vectors=paths.vectors(command.shard),
-                rows=done.rows,
-                skipped=True,
+                shard=command.shard, vectors=paths.vectors(command.shard), rows=rows, skipped=True
             )
+        source = state.input
+        if state.status != "ready" or source is None:
+            raise RunRefused(f"shard {command.shard} has no valid inputs")
         with TemporaryDirectory() as scratch:
             raw = Path(scratch) / "input.parquet"
             out = Path(scratch) / "vectors.parquet"
-            await self._download(paths.input(command.shard), source, raw)
+            await retried(
+                partial(self._download, paths.input(command.shard), source, raw), self._delays
+            )
             text = await asyncio.to_thread(read_text, raw, config, source.id_start, source.id_stop)
-            if text.counts() != source.rows_by_text_source or text.empty_titles != (
-                source.empty_titles
+            if text.counts() != source.rows_by_text_source or (
+                text.empty_titles != source.empty_titles
             ):
                 raise ShardInvalid(f"shard {command.shard} does not match its input receipt")
             read_seconds = time.monotonic() - began
-            device, versions = await self._encoder.device()
-            loaded = time.monotonic()
-            tokens, vectors, by_source, count = await self._encode(config, text)
-            encoded = time.monotonic()
+            async with self._encoder() as encoder:
+                loaded = time.monotonic()
+                device, versions = await encoder.device()
+                tokens, vectors, by_source, count = await _encode(encoder, config, text)
+                encoded = time.monotonic()
+                gpu = await encoder.gpu_stats()
             table = vector_table(config, text, tokens, vectors, input_sha=source.input.crc32c)
             await asyncio.to_thread(write_vectors, table, out)
-            stored = await self._store.replace_file(
-                paths.vectors(command.shard), out, content_type=PARQUET
+            check, problems = await asyncio.to_thread(
+                check_vectors, out, config, source.id_start, source.id_stop, text.counts()
             )
+            if problems:
+                raise ShardInvalid(f"shard {command.shard}: {'; '.join(problems[:5])}")
+            upload = partial(
+                self._store.replace_file, paths.vectors(command.shard), out, content_type=PARQUET
+            )
+            stored = await retried(upload, self._delays)
         metrics = ShardMetrics(
             attempt=self._attempt,
             device=device,
@@ -483,7 +544,7 @@ class ShardEmbedding:
             wall_seconds=time.monotonic() - began,
             batches=count,
             by_text_source=by_source,
-            gpu=await self._encoder.gpu_stats(),
+            gpu=gpu,
         )
         receipt = VectorReceipt(
             run=config.run,
@@ -494,6 +555,7 @@ class ShardEmbedding:
             image_digest=lock.image_digest,
             rows=table.num_rows,
             rows_by_text_source=text.counts(),
+            check=check,
             metrics=metrics,
             producer=self._producer,
             completed_at=self._clock(),
@@ -507,6 +569,7 @@ class ShardEmbedding:
         )
 
     async def _download(self, path: ObjectPath, source: InputReceipt, file: Path) -> None:
+        """The input at its receipt's generation; a retry starts the file over."""
         stream = await self._store.open_read(
             ObjectRef(path=path, generation=source.input.generation)
         )
@@ -519,39 +582,40 @@ class ShardEmbedding:
         if size != source.input.size:
             raise ShardInvalid(f"{path} has {size} bytes, its receipt {source.input.size}")
 
-    async def _encode(
-        self, config: RunConfig, text: ShardText
-    ) -> tuple[list[int], np.ndarray, dict[TextSource, SourceMetrics], int]:
-        """Each text source on its own, length-bucketed, so its speed is measured apart."""
-        tokens = [0] * len(text.texts)
-        vectors = np.zeros((len(text.texts), config.dim), dtype=np.float32)
-        metrics: dict[TextSource, SourceMetrics] = {}
-        count = 0
-        for kind in TEXT_SOURCES:
-            members = [index for index, source in enumerate(text.sources) if source == kind]
-            started = time.monotonic()
-            lengths = await self._encoder.count_tokens([text.texts[index] for index in members])
-            used = padded = 0
-            for group in batches(lengths, config.max_tokens, config.max_batch_tokens):
-                rows = [members[index] for index in group]
-                encoded = await self._encoder.encode([text.texts[row] for row in rows])
-                if encoded.shape != (len(rows), config.dim):
-                    raise EncoderUnavailable(f"the encoder returned shape {encoded.shape}")
-                vectors[rows] = encoded
-                capped = [min(lengths[index], config.max_tokens) for index in group]
-                used += sum(capped)
-                padded += max(capped) * len(capped)
-                count += 1
-            for index, length in zip(members, lengths, strict=True):
-                tokens[index] = length
-            metrics[kind] = SourceMetrics(
-                papers=len(members),
-                tokens=used,
-                padded_tokens=padded,
-                truncated=sum(length > config.max_tokens for length in lengths),
-                encode_seconds=time.monotonic() - started,
-            )
-        return tokens, vectors, metrics, count
+
+async def _encode(
+    encoder: TextEncoder, config: RunConfig, text: ShardText
+) -> tuple[list[int], npt.NDArray[np.float32], dict[TextSource, SourceMetrics], int]:
+    """Each text source on its own, length-bucketed, so its speed is measured apart."""
+    tokens = [0] * len(text.texts)
+    vectors = np.zeros((len(text.texts), config.dim), dtype=np.float32)
+    metrics: dict[TextSource, SourceMetrics] = {}
+    count = 0
+    for kind in TEXT_SOURCES:
+        members = [index for index, source in enumerate(text.sources) if source == kind]
+        started = time.monotonic()
+        lengths = await encoder.count_tokens([text.texts[index] for index in members])
+        used = padded = 0
+        for group in batches(lengths, config.max_tokens, config.max_batch_tokens):
+            rows = [members[index] for index in group]
+            encoded = await encoder.encode([text.texts[row] for row in rows])
+            if encoded.shape != (len(rows), config.dim):
+                raise EncoderUnavailable(f"the encoder returned shape {encoded.shape}")
+            vectors[rows] = encoded
+            capped = [min(lengths[index], config.max_tokens) for index in group]
+            used += sum(capped)
+            padded += max(capped) * len(capped)
+            count += 1
+        for index, length in zip(members, lengths, strict=True):
+            tokens[index] = length
+        metrics[kind] = SourceMetrics(
+            papers=len(members),
+            tokens=used,
+            padded_tokens=padded,
+            truncated=sum(length > config.max_tokens for length in lengths),
+            encode_seconds=time.monotonic() - started,
+        )
+    return tokens, vectors, metrics, count
 
 
 class RunReport:
@@ -567,18 +631,9 @@ class RunReport:
         lock = await documents.lock()
         image = None if lock is None else lock.image_digest
         selected = select_shards(command.shards, plan.shards, plan.pilot)
-        receipts: list[VectorReceipt] = []
-        inputs: list[InputReceipt] = []
-        for shard in selected:
-            source = await documents.input(shard, present=False)
-            if source is None:
-                continue
-            inputs.append(source)
-            done = await documents.vectors(shard, source, image)
-            if done is not None:
-                receipts.append(done)
+        states = await documents.states(selected, image)
         jobs = [await self._jobs.describe(name) for name in command.jobs]
-        summary = summarise(plan, selected, inputs, receipts)
+        summary = summarise(plan, selected, states)
         summary["jobs"] = [job.model_dump(mode="json") for job in jobs]
         summary["image_digest"] = image
         summary["written_at"] = self._clock().isoformat()
@@ -593,20 +648,19 @@ class RunReport:
         return ReportResult(
             json_path=json_path,
             markdown_path=markdown_path,
-            shards_done=len(receipts),
+            shards_done=sum(state.status == "done" for state in states),
             shards_selected=len(selected),
-            papers=sum(receipt.rows for receipt in receipts),
+            papers=cast(int, summary["papers"]),
             papers_per_second=cast(float | None, summary["papers_per_second"]),
         )
 
 
 def summarise(
-    plan: ShardPlan,
-    selected: Sequence[int],
-    inputs: Sequence[InputReceipt],
-    receipts: Sequence[VectorReceipt],
+    plan: ShardPlan, selected: Sequence[int], states: Sequence[ShardState]
 ) -> dict[str, object]:
     """Counts, speeds and projections of the done shards; every figure is from receipts."""
+    inputs = [state.input for state in states if state.input is not None]
+    receipts = [state.vectors for state in states if state.vectors is not None]
     papers = sum(receipt.rows for receipt in receipts)
     wall = sum(receipt.metrics.wall_seconds for receipt in receipts)
     sources: dict[str, dict[str, float | int | None]] = {}
@@ -634,6 +688,7 @@ def summarise(
         "shards_selected": len(selected),
         "shards_exported": len(inputs),
         "shards_done": len(receipts),
+        "shards_empty": sum(state.status == "empty" for state in states),
         "papers": papers,
         "papers_exported": sum(source.rows for source in inputs),
         "empty_titles": sum(source.empty_titles for source in inputs),
@@ -642,9 +697,14 @@ def summarise(
             for kind in TEXT_SOURCES
         },
         "wall_seconds": round(wall, 1),
+        "load_seconds": round(sum(receipt.metrics.load_seconds for receipt in receipts), 1),
         "papers_per_second": round(papers / wall, 1) if wall else None,
         "by_text_source": sources,
         "attempts_after_preemption": sum(receipt.metrics.attempt for receipt in receipts),
+        "int8_cosine_min": min(
+            (r.check.int8_cosine_min for r in receipts if r.check.int8_cosine_min is not None),
+            default=None,
+        ),
         "gpu_utilisation_mean": (
             round(sum(stats.utilisation_mean * stats.samples for stats in gpu) / total_samples, 1)
             if total_samples
@@ -661,8 +721,8 @@ def summarise(
             round(seconds_per_paper * plan.total / 3600, 1) if seconds_per_paper else None
         ),
         "note": (
-            "Task hours count the time inside tasks only; VM boots and image pulls come on top. "
-            "Billed cost: Cloud Billing reports filtered on the label okp-run."
+            "Task hours count the time inside tasks, model load included; VM boots and image "
+            "pulls come on top. Billed cost: Cloud Billing reports filtered on the label okp-run."
         ),
     }
 
@@ -670,14 +730,18 @@ def summarise(
 def markdown(name: str, summary: dict[str, object]) -> str:
     lines = [f"# Embedding run {summary['run']}: report {name}", ""]
     for key in (
+        "image_digest",
         "shards_selected",
         "shards_exported",
         "shards_done",
+        "shards_empty",
         "papers",
         "empty_titles",
         "wall_seconds",
+        "load_seconds",
         "papers_per_second",
         "attempts_after_preemption",
+        "int8_cosine_min",
         "gpu_utilisation_mean",
         "gpu_memory_max_mib",
         "gpu_power_mean_watts",
@@ -696,6 +760,13 @@ def markdown(name: str, summary: dict[str, object]) -> str:
             f"| {kind} | {figures['papers']} | {figures['papers_per_second']} | "
             f"{figures['tokens_per_second']} | {figures['padding_share']} |"
         )
+    jobs = cast(list[dict[str, object]], summary.get("jobs", []))
+    if jobs:
+        lines += ["", "| job | state | tasks | run seconds |", "|---|---|---|---|"]
+        for job in jobs:
+            lines.append(
+                f"| {job['name']} | {job['state']} | {job['tasks']} | {job['run_seconds']} |"
+            )
     lines += ["", str(summary["note"]), ""]
     return "\n".join(lines)
 
@@ -706,30 +777,43 @@ class RunValidation:
         self._clock = clock
 
     async def validate(self, command: ValidateRun) -> ValidateResult:
-        """Check every selected shard's vectors against its receipts and the run's rules."""
+        """Check the selected shards from their receipts alone, without downloading vectors.
+
+        Each task checked its own vectors before writing its receipt (order, provenance,
+        finite non-zero vectors, int8 fidelity); here every shard must be done or empty, its
+        counts must agree across both receipts, and its vector object must be the one its
+        receipt names.
+        """
         documents = RunDocuments(self._store, command)
         config = command.config
         plan = await documents.plan()
         lock = await documents.lock()
-        image = None if lock is None else lock.image_digest
         selected = select_shards(command.shards, plan.shards, plan.pilot)
-        checks: list[ShardCheck] = []
+        states = await documents.states(selected, None if lock is None else lock.image_digest)
         failures: list[str] = []
-        with TemporaryDirectory() as scratch:
-            file = Path(scratch) / "vectors.parquet"
-            for shard in selected:
-                source = await documents.input(shard, present=False)
-                done = None if source is None else await documents.vectors(shard, source, image)
-                if source is None or done is None:
-                    failures.append(f"shard {shard}: no valid inputs or vectors")
-                    continue
-                ref = ObjectRef(
-                    path=command.paths.vectors(shard), generation=done.vectors.generation
-                )
-                await _save(self._store, ref, file)
-                check = await asyncio.to_thread(check_shard, file, config, source, done)
-                checks.append(check)
-                failures += [f"shard {shard}: {problem}" for problem in check.problems]
+        checks: list[dict[str, object]] = []
+        for state in states:
+            if state.status == "empty":
+                checks.append({"shard": state.shard, "status": "empty"})
+                continue
+            done, source = state.vectors, state.input
+            if state.status != "done" or done is None or source is None:
+                failures.append(f"shard {state.shard}: {state.status}, no current vectors")
+                continue
+            if done.rows_by_text_source != source.rows_by_text_source:
+                failures.append(f"shard {state.shard}: rows by text source disagree")
+            if done.rows != sum(source.rows_by_text_source.values()):
+                failures.append(f"shard {state.shard}: {done.rows} rows, inputs say otherwise")
+            checks.append(
+                {
+                    "shard": state.shard,
+                    "status": "done",
+                    "vectors_generation": done.vectors.generation,
+                    "rows": done.rows,
+                    "int8_cosine_min": done.check.int8_cosine_min,
+                    "norms": done.check.norms,
+                }
+            )
         passed = not failures
         report = {
             "run": config.run,
@@ -737,7 +821,7 @@ class RunValidation:
             "shards": list(selected),
             "passed": passed,
             "failures": failures,
-            "checks": [check.as_json() for check in checks],
+            "checks": checks,
             "written_at": self._clock().isoformat(),
         }
         path = command.paths.report(f"validation-{command.name}.json")
@@ -745,14 +829,6 @@ class RunValidation:
         return ValidateResult(
             report=path, shards=len(selected), passed=passed, failures=tuple(failures[:50])
         )
-
-
-async def _save(store: RunStore, ref: ObjectRef, file: Path) -> None:
-    stream = await store.open_read(ref)
-    with file.open("wb") as sink:
-        async with aclosing(stream.chunks) as chunks:
-            async for chunk in chunks:
-                sink.write(chunk)
 
 
 class InputCleanup:
@@ -780,21 +856,24 @@ class InputCleanup:
         lock = await documents.lock()
         image = None if lock is None else lock.image_digest
         checked = {
-            cast(int, check["shard"]): cast(int, check["vectors_generation"])
+            cast(int, check["shard"]): check.get("vectors_generation")
             for check in cast(list[dict[str, object]], report.get("checks", []))
         }
-        deleted = 0
-        for shard in range(plan.shards):
-            source = await documents.input(shard, present=False)
-            done = None if source is None else await documents.vectors(shard, source, image)
-            if source is None or done is None or checked.get(shard) != done.vectors.generation:
-                raise RunRefused(f"shard {shard} changed since {path}; validate again")
-        for shard in range(plan.shards):
-            source = await documents.input(shard, present=False)
-            if source is not None and await self._store.delete(
-                command.paths.input(shard), source.input.generation
-            ):
-                deleted += 1
+        states = await documents.states(range(plan.shards), image)
+        for state in states:
+            generation = None if state.vectors is None else state.vectors.vectors.generation
+            if state.status not in ("done", "empty") or checked.get(state.shard) != generation:
+                raise RunRefused(f"shard {state.shard} changed since {path}; validate again")
+
+        async def delete(state: ShardState) -> bool:
+            source = state.input
+            if source is None or not state.present:
+                return False
+            return await self._store.delete(
+                command.paths.input(state.shard), source.input.generation
+            )
+
+        deleted = sum(await bounded(states, delete))
         return CleanupResult(deleted=deleted, kept_receipts=plan.shards)
 
 
@@ -808,4 +887,6 @@ __all__ = [
     "RunReport",
     "RunValidation",
     "ShardEmbedding",
+    "ShardState",
+    "bounded",
 ]

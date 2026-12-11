@@ -17,16 +17,17 @@ batch = ["gcloud-aio-auth>=5.4.4,<6", "aiohttp>=3.12,<4"]
 opensearch = ["opensearch-py[async]>=3,<4"]
 # The text encoder of embedding runs. Both extras pin the same torch: the GPU image takes CUDA
 # wheels, checks and tests the CPU ones, so they compute with the same version.
+# from_pretrained(dtype=...) needs transformers 5; older ones would load float32.
 encoder-gpu = [
     "torch==2.14.1",
-    "transformers>=4.51,<6",
+    "transformers>=5,<6",
     "huggingface-hub>=0.30,<3",
     "nvidia-ml-py>=12,<14",
     "numpy>=2,<3",
 ]
 encoder-cpu = [
     "torch==2.14.1",
-    "transformers>=4.51,<6",
+    "transformers>=5,<6",
     "huggingface-hub>=0.30,<3",
     "nvidia-ml-py>=12,<14",
     "numpy>=2,<3",

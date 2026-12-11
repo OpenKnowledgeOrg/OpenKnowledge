@@ -4,12 +4,37 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Publishes the GPU image of embedding runs by hand; the pipelines image only on pushes.
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 env:
   IMAGE: europe-west4-docker.pkg.dev/openknowledge-508216/openknowledge/pipelines
+  GPU_IMAGE: europe-west4-docker.pkg.dev/openknowledge-508216/openknowledge/pipelines-gpu
+  # What the GPU image runs: a change here rebuilds it on a PR and republishes it from main.
+  GPU_INPUTS: >-
+    .github/workflows/images.yml pipelines/gpu.Dockerfile uv.lock pyproject.toml
+    packages/contracts/pyproject.toml packages/core/pyproject.toml
+    packages/adapters/pyproject.toml pipelines/pyproject.toml packages/contracts/src
+    packages/core/src/openknowledge_core/embedding_runs
+    packages/core/src/openknowledge_core/ingestion
+    packages/adapters/src/openknowledge_adapters/encoders
+    packages/adapters/src/openknowledge_adapters/gcs
+    pipelines/src/openknowledge_pipelines/bootstrap.py
+    pipelines/src/openknowledge_pipelines/cli.py
+    pipelines/src/openknowledge_pipelines/settings.py
+  # The baked weights load offline and give one 768-number vector on the CPU.
+  GPU_SMOKE: |
+    import asyncio
+    from openknowledge_adapters.encoders import EncoderConfig, TransformerEncoder
+    from openknowledge_core.embedding_runs import GRANITE_R2_V1 as run
+    encoder = TransformerEncoder(EncoderConfig(
+        model_id=run.model_id, revision=run.model_revision, weights_file=run.weights_file,
+        weights_sha256=run.weights_sha256, max_tokens=run.max_tokens, require_gpu=False))
+    vectors = asyncio.run(encoder.encode(["A title\nAn abstract"]))
+    assert vectors.shape == (1, 768), vectors.shape
 
 concurrency:
   group: images-${{ github.ref }}
@@ -118,10 +143,34 @@ jobs:
             echo "Pin deployments to \`${IMAGE}@${DIGEST}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # The GPU image of embedding runs, built and smoke-tested on the CPU like the one above. It is
-  # several GB, so the runner's preinstalled toolchains make room first.
+  # The GPU image is several GB, so it is built only when one of GPU_INPUTS changed, and
+  # published from main then or by a manual dispatch. A run stays locked to its first digest.
+  gpu-changes:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: diff
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # shellcheck disable=SC2086 # GPU_INPUTS is a list of paths
+          if ! git cat-file -e "${BASE}^{commit}" 2>/dev/null || ! git diff --quiet "$BASE" HEAD -- $GPU_INPUTS; then
+            echo changed=true >> "$GITHUB_OUTPUT"
+          else
+            echo changed=false >> "$GITHUB_OUTPUT"
+          fi
+
+  # Pull requests build and run it without any credentials, like the image above.
   build-gpu:
-    if: github.event_name == 'pull_request'
+    needs: gpu-changes
+    if: github.event_name == 'pull_request' && needs.gpu-changes.outputs.changed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -145,25 +194,18 @@ jobs:
         run: |
           docker run --rm pipelines-gpu:smoke embeddings embed-shard --help
           test "$(docker run --rm --entrypoint id pipelines-gpu:smoke -u)" != 0
-          # The baked weights load offline and give one 768-number vector on the CPU.
           docker run --rm --network none --entrypoint python pipelines-gpu:smoke -c "$GPU_SMOKE"
-        env:
-          GPU_SMOKE: |
-            import asyncio
-            from openknowledge_adapters.encoders import EncoderConfig, TransformerEncoder
-            from openknowledge_core.embedding_runs import GRANITE_R2_V1 as run
-            encoder = TransformerEncoder(EncoderConfig(
-                model_id=run.model_id, revision=run.model_revision, weights_file=run.weights_file,
-                weights_sha256=run.weights_sha256, max_tokens=run.max_tokens, require_gpu=False))
-            vectors = asyncio.run(encoder.encode(["A title\nAn abstract"]))
-            assert vectors.shape == (1, 768), vectors.shape
 
   publish-gpu:
-    if: github.event_name == 'push' && github.repository == 'OpenKnowledgeOrg/OpenKnowledge'
+    needs: gpu-changes
+    # needs is skipped on a dispatch, so always() lets the dispatch through.
+    if: >-
+      always() && github.ref == 'refs/heads/main'
+      && github.repository == 'OpenKnowledgeOrg/OpenKnowledge'
+      && (github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'push' && needs.gpu-changes.outputs.changed == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    env:
-      GPU_IMAGE: europe-west4-docker.pkg.dev/openknowledge-508216/openknowledge/pipelines-gpu
     permissions:
       contents: read
       id-token: write # workload identity federation, to push to Artifact Registry
@@ -174,6 +216,20 @@ jobs:
         with:
           persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: pipelines/gpu.Dockerfile
+          platforms: linux/amd64
+          build-args: REVISION=${{ github.sha }}
+          tags: pipelines-gpu:smoke
+          load: true
+          provenance: false
+          sbom: false
+      - name: Smoke test
+        run: |
+          docker run --rm pipelines-gpu:smoke embeddings embed-shard --help
+          docker run --rm --network none --entrypoint python pipelines-gpu:smoke -c "$GPU_SMOKE"
       - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         id: auth
         with:
@@ -187,6 +243,7 @@ jobs:
         run: >-
           printf '%s' "$ACCESS_TOKEN" |
           docker login --username oauth2accesstoken --password-stdin europe-west4-docker.pkg.dev
+      # Same inputs as the smoke build, so every layer comes from its cache.
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: push
         with:

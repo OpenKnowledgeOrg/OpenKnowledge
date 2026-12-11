@@ -1,6 +1,7 @@
 import asyncio
 import json
-from collections.abc import Sequence
+from collections.abc import AsyncGenerator, Sequence
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
 from uuid import UUID
@@ -11,7 +12,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from openknowledge_contracts.manifests import ObjectPath
+from openknowledge_contracts.manifests import ObjectPath, ObjectRef
 from openknowledge_core.embedding_runs import (
     GRANITE_R2_V1,
     CleanupInputs,
@@ -42,9 +43,11 @@ from openknowledge_core.embedding_runs.models import (
     pilot_shards,
     select_shards,
 )
+from openknowledge_core.embedding_runs.service import bounded
 from openknowledge_core.embedding_runs.shards import batches, quantize_int8, render
-from openknowledge_core.ingestion.errors import ExportRefused
-from openknowledge_core.ingestion.models import LiveTable
+from openknowledge_core.embedding_runs.validation import check_vectors
+from openknowledge_core.ingestion.errors import ExportRefused, StoreUnavailable
+from openknowledge_core.ingestion.models import ByteStream, LiveTable, StoredObject
 from tests.fakes.ports import PRODUCER, FakeApplied, FakeStore, applied_release, clock
 
 BUCKET = "curated"
@@ -104,6 +107,7 @@ class Source:
         self.writes: list[str] = []
         self.exported: list[int] = []
         self.change_after: int | None = None
+        self.empty: set[int] = set()
 
     async def live_tables(self) -> dict[str, LiveTable]:
         return dict(self.live)
@@ -129,7 +133,7 @@ class Source:
         if self.change_after is not None and len(self.exported) > self.change_after:
             self.live["papers"] = LiveTable(UUID(int=1), 6)
         table = pa.Table.from_pylist(  # pyright: ignore[reportUnknownMemberType]
-            papers_of(shard),
+            [] if shard in self.empty else papers_of(shard),
             schema=pa.schema(
                 [
                     ("corpusid", pa.uint64()),
@@ -170,6 +174,8 @@ class Jobs:
 
 
 class Encoder:
+    loads = 0
+
     def __init__(self) -> None:
         self.calls: list[int] = []
 
@@ -186,6 +192,12 @@ class Encoder:
 
     async def gpu_stats(self) -> GpuStats | None:
         return None
+
+
+@asynccontextmanager
+async def open_encoder() -> AsyncGenerator[Encoder, None]:
+    Encoder.loads += 1
+    yield Encoder()
 
 
 def paths() -> RunPaths:
@@ -226,7 +238,7 @@ def embed(shards: str, *, digest: str | None = IMAGE, tasks: int = 13) -> EmbedS
 async def run_tasks(store: RunStore, job: EmbedJob, *, attempt: int = 0) -> None:
     worker = ShardEmbedding(
         store=store,
-        encoder=Encoder(),
+        encoder=open_encoder,
         producer=PRODUCER.model_copy(update={"image_digest": job.image_digest}),
         clock=clock,
         attempt=attempt,
@@ -422,7 +434,7 @@ async def test_a_task_writes_vectors_with_provenance_then_its_receipt() -> None:
     # A retried task finds the receipt and computes nothing.
     again = ShardEmbedding(
         store=store,
-        encoder=Encoder(),
+        encoder=open_encoder,
         producer=PRODUCER.model_copy(update={"image_digest": IMAGE}),
         clock=clock,
     )
@@ -476,32 +488,141 @@ async def test_report_validation_and_cleanup_of_a_whole_run() -> None:
     assert again.passed, again.failures
 
 
-async def test_validation_finds_a_broken_vector_file() -> None:
+async def test_the_task_check_finds_provenance_that_disagrees(tmp_path: Path) -> None:
     store, source, jobs = RunStore(), Source(shards=1), Jobs()
     await planned(store, source)
     await exported(store, source, "all")
     await submission(store, jobs).embed(embed("all"))
     await run_tasks(store, jobs.submitted[0])
     receipt = VectorReceipt.model_validate_json(store.data(paths().vector_receipt(0)))
-    data = store.data(paths().vectors(0))
-    table = pq.read_table(pa.BufferReader(data))  # pyright: ignore[reportUnknownMemberType]
+    assert receipt.check.int8_cosine_min is not None
+    assert receipt.check.int8_cosine_min >= 0.999
+    table = pq.read_table(pa.BufferReader(store.data(paths().vectors(0))))  # pyright: ignore[reportUnknownMemberType]
     labels = pa.array(["s2_abstract"] * table.num_rows, pa.string())
-    broken = table.set_column(1, "text_source", labels)
-    sink = pa.BufferOutputStream()
-    pq.write_table(broken, sink)  # pyright: ignore[reportUnknownMemberType]
-    generation = store.put(paths().vectors(0), sink.getvalue().to_pybytes())
-    stored = await store.stat(paths().vectors(0))
-    assert stored is not None
-    patched = receipt.model_copy(
-        update={
-            "vectors": receipt.vectors.model_copy(
-                update={"generation": generation, "size": stored.size, "crc32c": stored.crc32c}
-            )
-        }
+    broken = tmp_path / "broken.parquet"
+    pq.write_table(table.set_column(1, "text_source", labels), broken)  # pyright: ignore[reportUnknownMemberType]
+    _, problems = check_vectors(broken, GRANITE_R2_V1, 0, WIDTH, dict(receipt.rows_by_text_source))
+    assert any("openalex" in problem or "title_only" in problem for problem in problems)
+
+
+async def test_exporting_again_after_cleanup_keeps_finished_shards_done() -> None:
+    store, source, jobs = RunStore(), Source(shards=3), Jobs()
+    await planned(store, source)
+    await exported(store, source, "all")
+    await submission(store, jobs).embed(embed("all"))
+    await run_tasks(store, jobs.submitted[0])
+    await RunValidation(store, clock).validate(
+        ValidateRun(bucket=BUCKET, run=RUN, shards="all", name="all")
     )
-    store.put(paths().vector_receipt(0), patched.model_dump_json().encode())
+    await InputCleanup(store).cleanup(CleanupInputs(bucket=BUCKET, run=RUN))
+    before = list(source.exported)
+    await exported(store, source, "all")
+    assert source.exported == before
+    again = await submission(store, jobs).embed(embed("all", digest=None))
+    assert (again.job, again.submitted, again.done) == (None, (), 3)
+    report = await RunReport(store, jobs, clock).report(
+        ReportRun(bucket=BUCKET, run=RUN, shards="all", name="after")
+    )
+    assert report.shards_done == 3
+
+
+async def test_a_refused_first_embed_locks_no_image() -> None:
+    store, source, jobs = RunStore(), Source(), Jobs()
+    await planned(store, source)
+    await exported(store, source, "0-1")
+    for refused in (embed("0-2"), embed("0-1", tasks=1)):
+        with pytest.raises(RunRefused):
+            await submission(store, jobs).embed(refused)
+        assert str(paths().lock) not in store.objects
+    await submission(store, jobs).embed(embed("0-1", digest="sha256:" + "b" * 64))
+    assert json.loads(store.data(paths().lock))["image_digest"] == "sha256:" + "b" * 64
+
+
+class FlakyStore(RunStore):
+    """Answers the first ``failures`` reads and writes with a transient error."""
+
+    def __init__(self, failures: int) -> None:
+        super().__init__()
+        self.failures = failures
+
+    def _blip(self) -> None:
+        if self.failures:
+            self.failures -= 1
+            raise StoreUnavailable("GCS answered HTTP 503; rerun later")
+
+    async def open_read(self, ref: ObjectRef) -> ByteStream:
+        self._blip()
+        return await super().open_read(ref)
+
+    async def replace_file(
+        self, path: ObjectPath, file: Path, *, content_type: str
+    ) -> StoredObject:
+        self._blip()
+        return await super().replace_file(path, file, content_type=content_type)
+
+    async def replace(self, path: ObjectPath, data: bytes, *, content_type: str) -> None:
+        self._blip()
+        await super().replace(path, data, content_type=content_type)
+
+
+async def test_a_task_retries_transient_gcs_errors() -> None:
+    store, source, jobs = FlakyStore(0), Source(shards=1), Jobs()
+    await planned(store, source)
+    await exported(store, source, "all")
+    await submission(store, jobs).embed(embed("all"))
+    store.failures = 3
+    worker = ShardEmbedding(
+        store=store,
+        encoder=open_encoder,
+        producer=PRODUCER.model_copy(update={"image_digest": IMAGE}),
+        clock=clock,
+        retry_delays=(0.0, 0.0, 0.0),
+    )
+    result = await worker.embed_shard(EmbedShard(bucket=BUCKET, run=RUN, shard=0))
+    assert not result.skipped
+    assert str(paths().vector_receipt(0)) in store.objects
+
+
+async def test_a_skipped_shard_loads_no_model_and_the_load_is_timed() -> None:
+    store, source, jobs = RunStore(), Source(shards=1), Jobs()
+    await planned(store, source)
+    await exported(store, source, "all")
+    await submission(store, jobs).embed(embed("all"))
+    Encoder.loads = 0
+    await run_tasks(store, jobs.submitted[0])
+    assert Encoder.loads == 1
+    receipt = VectorReceipt.model_validate_json(store.data(paths().vector_receipt(0)))
+    metrics = receipt.metrics
+    assert metrics.wall_seconds >= metrics.load_seconds + metrics.encode_seconds
+    await run_tasks(store, jobs.submitted[0])
+    assert Encoder.loads == 1
+
+
+async def test_shards_without_text_get_no_task_but_count_as_finished() -> None:
+    store, source, jobs = RunStore(), Source(shards=3), Jobs()
+    source.empty = {1}
+    await planned(store, source)
+    await exported(store, source, "all")
+    result = await submission(store, jobs).embed(embed("all"))
+    assert (result.submitted, result.empty) == ((0, 2), 1)
+    await run_tasks(store, jobs.submitted[0])
     checked = await RunValidation(store, clock).validate(
-        ValidateRun(bucket=BUCKET, run=RUN, shards="all", name="broken")
+        ValidateRun(bucket=BUCKET, run=RUN, shards="all", name="all")
     )
-    assert not checked.passed
-    assert any("openalex" in failure or "title_only" in failure for failure in checked.failures)
+    assert checked.passed, checked.failures
+
+
+async def test_receipt_checks_run_concurrently_and_keep_order() -> None:
+    running = 0
+    peak = 0
+
+    async def slow(item: int) -> int:
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await asyncio.sleep(0.01)
+        running -= 1
+        return item * 2
+
+    assert await bounded(range(10), slow, limit=4) == [item * 2 for item in range(10)]
+    assert peak == 4

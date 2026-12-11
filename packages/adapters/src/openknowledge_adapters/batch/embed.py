@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, PositiveFloat, PositiveInt
 from openknowledge_adapters.batch.config import BatchConfig
 from openknowledge_adapters.batch.jobs import ENDED, CloudBatchJobs
 from openknowledge_core.embedding_runs import FAMILY, EmbedJob, JobSummary, compact
+from openknowledge_core.ingestion.errors import BatchRejected
 
 # Batch's exit code for a task whose Spot VM was preempted.
 PREEMPTED = 50001
@@ -150,8 +151,19 @@ class CloudEmbedJobs(CloudBatchJobs):
         )
 
     async def active_embed_jobs(self, run: str) -> list[str]:
+        """This run's jobs that have not ended, asking Batch for its label only.
+
+        Should Batch refuse the filter, every job is listed instead; either way the labels are
+        checked here.
+        """
+        try:
+            return await self._active(run, {"filter": f'labels."okp-run"="{run}"'})
+        except BatchRejected:
+            return await self._active(run, {})
+
+    async def _active(self, run: str, query: dict[str, str]) -> list[str]:
         found: list[str] = []
-        params: dict[str, str] = {}
+        params = dict(query)
         while True:
             body = await self._call("GET", f"{self._parent}/jobs", params=params)
             for job in body.get("jobs", []):
@@ -161,7 +173,7 @@ class CloudEmbedJobs(CloudBatchJobs):
                     found.append(str(job["name"]))
             if not body.get("nextPageToken"):
                 return found
-            params = {"pageToken": body["nextPageToken"]}
+            params = {**query, "pageToken": body["nextPageToken"]}
 
     async def describe(self, name: str) -> JobSummary:
         body = await self._call("GET", name)
