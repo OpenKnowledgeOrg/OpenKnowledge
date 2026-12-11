@@ -1,7 +1,5 @@
 """Failures of the duplicate input export."""
 
-from openknowledge_core.ingestion.errors import IngestionError
+from openknowledge_core.ingestion.errors import ExportRefused
 
-
-class ExportRefused(IngestionError):
-    """A dataset has no live rows, so the export would not describe the corpus."""
+__all__ = ["ExportRefused"]

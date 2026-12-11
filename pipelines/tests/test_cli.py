@@ -1066,3 +1066,28 @@ def test_openalex_archive_refuses_a_dataset_it_does_not_archive() -> None:
     )
     assert code == 2
     assert "Unsupported archive dataset: papers" in output
+
+
+def test_an_embed_task_finds_its_shard_by_its_batch_index(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openknowledge_pipelines import cli
+
+    monkeypatch.setenv("OKP_BATCH_OPERATION_ID", "0" * 31 + "7")
+    monkeypatch.setenv("OKP_SHARDS", "15,255-257")
+    monkeypatch.setenv("BATCH_TASK_INDEX", "2")
+    assert cli._embed_worker() == 256  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setenv("BATCH_TASK_INDEX", "4")
+    assert cli._embed_worker() is None  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.delenv("OKP_SHARDS")
+    assert cli._embed_worker() is None  # pyright: ignore[reportPrivateUsage]
+
+
+def test_embedding_run_commands_are_listed() -> None:
+    from click.testing import CliRunner
+
+    from openknowledge_pipelines.cli import main
+
+    result = CliRunner().invoke(main, ["embeddings", "--help"])
+    for name in ("plan", "export", "embed", "embed-shard", "report", "validate", "cleanup-inputs"):
+        assert f"  {name} " in result.output

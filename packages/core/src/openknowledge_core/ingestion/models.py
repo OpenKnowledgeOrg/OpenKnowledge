@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import AsyncGenerator
 from enum import StrEnum
-from typing import Annotated, Literal, Self
+from typing import Annotated, Literal, NamedTuple, Self
 from uuid import UUID, uuid4
 
 from pydantic import (
@@ -399,3 +399,23 @@ class ShardJob(BaseModel):
 class JobOutcome(StrEnum):
     SUCCEEDED = "succeeded"
     FAILED = "failed"
+
+
+class LiveTable(NamedTuple):
+    """A table as an export reads it: a swap changes its UUID, a write its block."""
+
+    uuid: UUID
+    block: int
+    """The highest block number of its parts: an insert or a mutation raises it, a merge not."""
+
+
+class KeyRange(NamedTuple):
+    start: int
+    stop: int
+    """Exclusive."""
+
+
+def key_ranges(low: int, high: int, parts: int) -> list[KeyRange]:
+    """Split ``[low, high]`` into at most ``parts`` adjacent ranges of equal width."""
+    step = -(-(high - low + 1) // parts)
+    return [KeyRange(start, min(start + step, high + 1)) for start in range(low, high + 1, step)]

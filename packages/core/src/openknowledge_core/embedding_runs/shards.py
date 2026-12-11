@@ -1,0 +1,193 @@
+"""Pure transforms of one shard: its text, its batches, its vectors and their Parquet files."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, cast
+
+import numpy as np
+import numpy.typing as npt
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from openknowledge_core.embedding_runs.errors import ShardInvalid
+from openknowledge_core.embedding_runs.models import (
+    PROVENANCE,
+    SCHEMA,
+    TEXT_SOURCES,
+    RunConfig,
+    TextSource,
+)
+
+INPUT_COLUMNS = ("corpusid", "title", "abstract", "abstract_source")
+_SPACE = re.compile(r"\s+")
+
+
+def clean_text(text: str | None) -> str:
+    """Whitespace runs to one space, then stripped, as the laptop benchmark cleaned text."""
+    return "" if text is None else _SPACE.sub(" ", text).strip()
+
+
+def render(config: RunConfig, title: str, abstract: str) -> str:
+    """The model's input for cleaned text; a title alone loses trailing `` |.`` and newlines."""
+    text = config.template.replace("{title}", title).replace("{abstract}", abstract)
+    return text.rstrip(" |.\n").strip() if not abstract else text.strip()
+
+
+def text_source(abstract: str, abstract_source: str | None) -> TextSource:
+    if not abstract:
+        return "title_only"
+    if abstract_source == "s2":
+        return "s2_abstract"
+    if abstract_source == "openalex":
+        return "openalex_abstract"
+    raise ShardInvalid(f"an abstract with the unknown source {abstract_source!r}")
+
+
+@dataclass(frozen=True)
+class ShardText:
+    """A shard's papers with a title, in corpus ID order, and the count without one."""
+
+    corpusids: tuple[int, ...]
+    sources: tuple[TextSource, ...]
+    texts: tuple[str, ...]
+    empty_titles: int
+
+    def counts(self) -> dict[TextSource, int]:
+        found = dict.fromkeys(TEXT_SOURCES, 0)
+        for source in self.sources:
+            found[source] += 1
+        return found
+
+
+def read_text(file: Path, config: RunConfig, start: int, stop: int) -> ShardText:
+    """Read and check an exported shard: IDs unique, ascending and inside ``[start, stop)``."""
+    try:
+        table = pq.read_table(file, columns=list(INPUT_COLUMNS))  # pyright: ignore[reportUnknownMemberType]
+    except (OSError, ValueError, KeyError) as exc:
+        raise ShardInvalid(f"{file.name} is not an {INPUT_COLUMNS} Parquet file: {exc}") from None
+    rows = cast(list[dict[str, object]], table.to_pylist())
+    corpusids: list[int] = []
+    sources: list[TextSource] = []
+    texts: list[str] = []
+    empty = 0
+    previous = -1
+    for row in rows:
+        corpusid = cast(int, row["corpusid"])
+        if not start <= corpusid < stop or corpusid <= previous:
+            raise ShardInvalid(f"corpus ID {corpusid} is out of order or outside [{start}, {stop})")
+        previous = corpusid
+        title = clean_text(cast(str | None, row["title"]))
+        if not title:
+            empty += 1
+            continue
+        abstract = clean_text(cast(str | None, row["abstract"]))
+        corpusids.append(corpusid)
+        sources.append(text_source(abstract, cast(str | None, row["abstract_source"])))
+        texts.append(render(config, title, abstract))
+    return ShardText(tuple(corpusids), tuple(sources), tuple(texts), empty)
+
+
+def batches(lengths: Sequence[int], max_tokens: int, budget: int) -> list[list[int]]:
+    """Indexes grouped by length so each batch pads to at most ``budget`` tokens."""
+    order = sorted(range(len(lengths)), key=lambda index: lengths[index])
+    grouped: list[list[int]] = []
+    current: list[int] = []
+    for index in order:
+        length = min(lengths[index], max_tokens)
+        # Sorted ascending, so the newest text is the batch's longest.
+        if current and length * (len(current) + 1) > budget:
+            grouped.append(current)
+            current = []
+        current.append(index)
+    if current:
+        grouped.append(current)
+    return grouped
+
+
+def quantize_int8(
+    vectors: npt.NDArray[np.float32],
+) -> tuple[npt.NDArray[np.int8], npt.NDArray[np.float32]]:
+    """Symmetric per vector: ``scale = max|v| / 127``, so ``q * scale`` is within ``scale / 2``."""
+    peak = np.abs(vectors).max(axis=1)
+    scale = np.where(peak > 0, peak / 127.0, 1.0).astype(np.float32)
+    quantized = np.clip(np.rint(vectors / scale[:, None]), -127, 127).astype(np.int8)
+    return quantized, scale
+
+
+def vector_schema(dim: int) -> pa.Schema:
+    return pa.schema(
+        [
+            pa.field("corpusid", pa.uint64(), nullable=False),
+            pa.field("text_source", pa.string(), nullable=False),
+            pa.field("input_kind", pa.string(), nullable=False),
+            pa.field("abstract_source", pa.string()),
+            pa.field("n_tokens", pa.int32(), nullable=False),
+            pa.field("truncated", pa.bool_(), nullable=False),
+            pa.field("vector_fp16", pa.list_(pa.float16(), dim), nullable=False),
+            pa.field("vector_int8", pa.list_(pa.int8(), dim), nullable=False),
+            pa.field("scale", pa.float32(), nullable=False),
+        ]
+    )
+
+
+def vector_table(
+    config: RunConfig,
+    text: ShardText,
+    tokens: Sequence[int],
+    vectors: npt.NDArray[np.float32],
+    *,
+    input_sha: str,
+) -> pa.Table:
+    """The shard's ``ok-emb-v1`` rows, in corpus ID order, with deterministic metadata only."""
+    dim = config.dim
+    if vectors.shape != (len(text.texts), dim):
+        raise ShardInvalid(f"expected {len(text.texts)} vectors of {dim}, got {vectors.shape}")
+    if not np.isfinite(vectors).all():
+        raise ShardInvalid("the encoder returned NaN or infinite values")
+    half = vectors.astype(np.float16)
+    if not np.isfinite(half).all():
+        raise ShardInvalid("a vector does not fit float16")
+    quantized, scale = quantize_int8(vectors)
+    kinds = [PROVENANCE[source][0] for source in text.sources]
+    origins = [PROVENANCE[source][1] for source in text.sources]
+    # Parquet dictionary-encodes the three provenance columns on its own.
+    columns: list[pa.Array[Any]] = [
+        pa.array(text.corpusids, pa.uint64()),
+        pa.array(text.sources, pa.string()),
+        pa.array(kinds, pa.string()),
+        pa.array(origins, pa.string()),
+        pa.array([min(count, config.max_tokens) for count in tokens], pa.int32()),
+        pa.array([count > config.max_tokens for count in tokens], pa.bool_()),
+        _fixed(pa.array(half.reshape(-1), pa.float16()), dim),
+        _fixed(pa.array(quantized.reshape(-1), pa.int8()), dim),
+        pa.array(scale, pa.float32()),
+    ]
+    schema = vector_schema(dim).with_metadata(  # pyright: ignore[reportUnknownMemberType]
+        {
+            "schema": SCHEMA,
+            "run": config.run,
+            "config_sha256": config.sha256,
+            "model_id": config.model_id,
+            "model_revision": config.model_revision,
+            "input_sha": input_sha,
+        }
+    )
+    return pa.Table.from_arrays(columns, schema=schema)
+
+
+def _fixed(values: pa.Array[Any], dim: int) -> pa.Array[Any]:
+    fixed = pa.FixedSizeListArray.from_arrays(values, dim)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    return cast("pa.Array[Any]", fixed)
+
+
+def write_vectors(table: pa.Table, file: Path) -> None:
+    pq.write_table(table, file, compression="zstd", row_group_size=20_000)  # pyright: ignore[reportUnknownMemberType]
+
+
+def vector_batches(file: Path, rows: int = 20_000) -> Iterator[pa.RecordBatch]:
+    parquet = pq.ParquetFile(file)
+    yield from parquet.iter_batches(batch_size=rows)  # pyright: ignore[reportUnknownMemberType]

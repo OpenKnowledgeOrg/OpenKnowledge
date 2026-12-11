@@ -1,0 +1,192 @@
+"""Embedding runs on Cloud Batch: one GPU task per shard, retried only after a preemption."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from typing import Annotated, Any, Literal
+
+import aiohttp
+from gcloud.aio.auth import Token
+from pydantic import BaseModel, ConfigDict, Field, PositiveFloat, PositiveInt
+
+from openknowledge_adapters.batch.config import BatchConfig
+from openknowledge_adapters.batch.jobs import ENDED, CloudBatchJobs
+from openknowledge_core.embedding_runs import FAMILY, EmbedJob, JobSummary, compact
+from openknowledge_core.ingestion.errors import BatchRejected
+
+# Batch's exit code for a task whose Spot VM was preempted.
+PREEMPTED = 50001
+
+
+class EmbedBatchConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    project: str
+    region: str
+    service_account: str
+    network: str
+    subnetwork: str
+    image_repository: str
+    """The GPU image's repository; each job names its digest."""
+    machine_type: str = "g2-standard-4"
+    provisioning_model: Literal["SPOT", "STANDARD"] = "SPOT"
+    parallelism: PositiveInt = 1
+    max_run_seconds: PositiveInt = 2700
+    max_retries: Annotated[int, Field(ge=0, le=10)] = 2
+    """Retries after a preemption only; any other failure ends the task."""
+    boot_disk_gb: PositiveInt = 64
+    container_options: str = ""
+    """Extra ``docker run`` options, should a GPU need one."""
+    poll_seconds: PositiveFloat = 60.0
+
+
+def embed_job_id(job: EmbedJob) -> str:
+    """At most 63 lowercase characters, stable for retries of the same submission."""
+    return f"emb-{job.run}"[:30].rstrip("-") + f"-{job.operation_id.hex}"
+
+
+def embed_spec(config: EmbedBatchConfig, job: EmbedJob) -> dict[str, Any]:
+    labels = {
+        "source": FAMILY,
+        "archive-family": FAMILY,
+        "okp-run": job.run,
+        "okp-phase": job.phase,
+        "operation-id": job.operation_id.hex,
+    }
+    container: dict[str, Any] = {
+        "imageUri": f"{config.image_repository}@{job.image_digest}",
+        "commands": ["embeddings", "embed-shard", "--run", job.run, "--bucket", job.bucket],
+    }
+    if config.container_options:
+        container["options"] = config.container_options
+    return {
+        "taskGroups": [
+            {
+                # Each task reads its shard from OKP_SHARDS by BATCH_TASK_INDEX, since a job takes
+                # at most 200 taskEnvironments and a run has thousands of shards.
+                "taskCount": str(len(job.shards)),
+                "parallelism": str(min(config.parallelism, len(job.shards))),
+                "taskSpec": {
+                    "runnables": [{"container": container}],
+                    "environment": {
+                        "variables": {
+                            "OKP_SHARDS": compact(job.shards),
+                            "OKP_IMAGE_DIGEST": job.image_digest,
+                            "OKP_BATCH_OPERATION_ID": job.operation_id.hex,
+                        }
+                    },
+                    "maxRunDuration": f"{config.max_run_seconds}s",
+                    "maxRetryCount": config.max_retries,
+                    # With a RETRY_TASK policy, exit codes it does not list are not retried.
+                    "lifecyclePolicies": [
+                        {"action": "RETRY_TASK", "actionCondition": {"exitCodes": [PREEMPTED]}}
+                    ],
+                },
+            }
+        ],
+        "allocationPolicy": {
+            "serviceAccount": {"email": config.service_account},
+            "instances": [
+                {
+                    "installGpuDrivers": True,
+                    "policy": {
+                        "machineType": config.machine_type,
+                        "provisioningModel": config.provisioning_model,
+                        "bootDisk": {"type": "pd-balanced", "sizeGb": str(config.boot_disk_gb)},
+                    },
+                }
+            ],
+            "network": {
+                "networkInterfaces": [
+                    {
+                        "network": config.network,
+                        "subnetwork": config.subnetwork,
+                        "noExternalIpAddress": True,
+                    }
+                ]
+            },
+            # Batch puts these on the VMs it creates, so billing can be filtered by run.
+            "labels": {"okp-run": job.run, "okp-phase": job.phase},
+        },
+        "labels": labels,
+        "logsPolicy": {"destination": "CLOUD_LOGGING"},
+    }
+
+
+class CloudEmbedJobs(CloudBatchJobs):
+    """Embedding jobs through the same Batch client as downloads, with their own spec."""
+
+    def __init__(
+        self,
+        session: aiohttp.ClientSession,
+        token: Token,
+        config: EmbedBatchConfig,
+        *,
+        api_root: str,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        # The base class needs a download config only for its own specs, which this never sends.
+        base = BatchConfig(
+            project=config.project,
+            region=config.region,
+            service_account=config.service_account,
+            network=config.network,
+            subnetwork=config.subnetwork,
+            image=config.image_repository,
+            machine_type=config.machine_type,
+            parallelism=config.parallelism,
+            provisioning_model=config.provisioning_model,
+            max_run_seconds=config.max_run_seconds,
+            poll_seconds=config.poll_seconds,
+            environment={},
+            secrets={},
+        )
+        super().__init__(session, token, base, api_root=api_root, sleep=sleep)
+        self.embed_config = config
+
+    async def submit_embed(self, job: EmbedJob) -> str:
+        return await self._submit(
+            embed_job_id(job), job.operation_id, embed_spec(self.embed_config, job)
+        )
+
+    async def active_embed_jobs(self, run: str) -> list[str]:
+        """This run's jobs that have not ended, asking Batch for its label only.
+
+        Should Batch refuse the filter, every job is listed instead; either way the labels are
+        checked here.
+        """
+        try:
+            return await self._active(run, {"filter": f'labels."okp-run"="{run}"'})
+        except BatchRejected:
+            return await self._active(run, {})
+
+    async def _active(self, run: str, query: dict[str, str]) -> list[str]:
+        found: list[str] = []
+        params = dict(query)
+        while True:
+            body = await self._call("GET", f"{self._parent}/jobs", params=params)
+            for job in body.get("jobs", []):
+                labels = job.get("labels", {})
+                state = job.get("status", {}).get("state")
+                if labels.get("okp-run") == run and state not in ENDED:
+                    found.append(str(job["name"]))
+            if not body.get("nextPageToken"):
+                return found
+            params = {**query, "pageToken": body["nextPageToken"]}
+
+    async def describe(self, name: str) -> JobSummary:
+        body = await self._call("GET", name)
+        status = body.get("status", {})
+        tasks: dict[str, int] = {}
+        for group in status.get("taskGroups", {}).values():
+            for state, count in group.get("counts", {}).items():
+                tasks[state] = tasks.get(state, 0) + int(count)
+        duration = status.get("runDuration")
+        return JobSummary(
+            name=name,
+            state=str(status.get("state", "UNKNOWN")),
+            tasks=tasks,
+            run_seconds=float(duration.rstrip("s")) if isinstance(duration, str) else None,
+            labels=body.get("labels", {}),
+        )

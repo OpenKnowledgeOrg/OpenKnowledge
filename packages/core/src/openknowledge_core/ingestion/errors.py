@@ -138,3 +138,7 @@ class ConflictingKeys(IntegrityError):
 
 class SharedCapacityError(BatchRejected):
     """An active foreign job prevents any further source work."""
+
+
+class ExportRefused(IngestionError):
+    """An export would not describe one consistent state of the corpus, so it stops."""

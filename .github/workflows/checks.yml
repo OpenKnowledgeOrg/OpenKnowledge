@@ -28,7 +28,8 @@ jobs:
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
           version: ${{ env.UV_VERSION }}
-      - run: uv sync --locked --all-packages --all-extras
+      # encoder-gpu conflicts with encoder-cpu: checks run torch on the CPU, the GPU image on CUDA.
+      - run: uv sync --locked --all-packages --all-extras --no-extra encoder-gpu
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run pyright
@@ -88,6 +89,10 @@ jobs:
             extra: opensearch
             module: openknowledge_adapters.opensearch
             tests: packages/adapters/tests/opensearch
+          - package: openknowledge-adapters
+            extra: encoder-cpu
+            module: openknowledge_adapters.encoders
+            tests: packages/adapters/tests/encoders
           - package: openknowledge-pipelines
             tests: pipelines/tests
     steps:
