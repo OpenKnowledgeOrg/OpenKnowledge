@@ -230,7 +230,9 @@ jobs:
           printf '%s' "$ACCESS_TOKEN" |
           docker login --username oauth2accesstoken --password-stdin europe-west4-docker.pkg.dev
       # A fresh runner reuses the layers of the last publish from the registry cache, so an
-      # unchanged dependency or weights layer keeps its digest and is not pushed again.
+      # unchanged dependency or weights layer keeps its digest and is not pushed again. The
+      # buildcache tag is a separate cache manifest with its own copy of those layers (several
+      # GB), stored in Artifact Registry beside the images and replaced on each publish.
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
