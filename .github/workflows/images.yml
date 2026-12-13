@@ -216,20 +216,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: pipelines/gpu.Dockerfile
-          platforms: linux/amd64
-          build-args: REVISION=${{ github.sha }}
-          tags: pipelines-gpu:smoke
-          load: true
-          provenance: false
-          sbom: false
-      - name: Smoke test
-        run: |
-          docker run --rm pipelines-gpu:smoke embeddings embed-shard --help
-          docker run --rm --network none --entrypoint python pipelines-gpu:smoke -c "$GPU_SMOKE"
       - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         id: auth
         with:
@@ -243,6 +229,23 @@ jobs:
         run: >-
           printf '%s' "$ACCESS_TOKEN" |
           docker login --username oauth2accesstoken --password-stdin europe-west4-docker.pkg.dev
+      # A fresh runner reuses the layers of the last publish from the registry cache, so an
+      # unchanged dependency or weights layer keeps its digest and is not pushed again.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: pipelines/gpu.Dockerfile
+          platforms: linux/amd64
+          build-args: REVISION=${{ github.sha }}
+          tags: pipelines-gpu:smoke
+          load: true
+          provenance: false
+          sbom: false
+          cache-from: type=registry,ref=${{ env.GPU_IMAGE }}:buildcache
+      - name: Smoke test
+        run: |
+          docker run --rm pipelines-gpu:smoke embeddings embed-shard --help
+          docker run --rm --network none --entrypoint python pipelines-gpu:smoke -c "$GPU_SMOKE"
       # Same inputs as the smoke build, so every layer comes from its cache.
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: push
@@ -255,6 +258,8 @@ jobs:
           push: true
           provenance: false
           sbom: false
+          cache-from: type=registry,ref=${{ env.GPU_IMAGE }}:buildcache
+          cache-to: type=registry,ref=${{ env.GPU_IMAGE }}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true
       - name: Write the digest to the summary
         env:
           DIGEST: ${{ steps.push.outputs.digest }}

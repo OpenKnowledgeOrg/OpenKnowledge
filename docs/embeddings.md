@@ -187,6 +187,11 @@ okp embeddings cleanup-inputs --run granite-r2-v1
 - **Billed cost:** Cloud Billing reports filtered on the label `okp-run`; reports count task
   time only.
 
-Prerequisites outside the code: Infra's `openknowledge-embed` account with `objectUser` on
-`curated/embeddings/`, the same for the control VM, its manual grants, and the europe-west4 L4
-quota (Infra `docs/operations.md`, "Embeddings").
+Prerequisites outside the code (Infra `docs/operations.md`, "Embeddings"):
+
+- **The job account `openknowledge-embed`:** it has `objectViewer` on `curated/embeddings/` and
+  `objectUser` only on `embeddings/<run>/vectors/` for the runs listed in Infra's
+  `environments/dev/services/embed.tf` (`local.embedding_runs`). **A new run needs its entry
+  there first,** or its tasks spend their GPU time and then fail with a 403 on upload.
+- **The control VM:** it has `objectUser` on `curated/embeddings/`.
+- **By hand:** the manual grants and the europe-west4 L4 quota.
