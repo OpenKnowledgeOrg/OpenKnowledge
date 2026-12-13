@@ -16,6 +16,17 @@ import click
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from openknowledge_contracts.manifests import BucketName
+from openknowledge_core.embedding_runs import (
+    RUNS,
+    CleanupInputs,
+    EmbedShard,
+    EmbedShards,
+    ExportInputs,
+    PlanRun,
+    ReportRun,
+    ValidateRun,
+    expand,
+)
 from openknowledge_core.embeddings import (
     VECTOR_DIM,
     ConvertEmbeddings,
@@ -43,6 +54,8 @@ from openknowledge_pipelines.settings import (
     BatchSettings,
     ClickHouseSettings,
     CommonSettings,
+    EmbedBatchSettings,
+    EmbedExportSettings,
     LoadSettings,
     OpenAlexBatchSettings,
     OpenAlexSettings,
@@ -642,7 +655,7 @@ def load_diff(from_release: str, release: str, dataset: str, bucket: str, prefix
 
 @main.group()
 def embeddings() -> None:
-    """SPECTER2 vectors as flat Float32 files with a corpusid index."""
+    """SPECTER2 vectors as flat Float32 files with a corpusid index, and embedding runs."""
 
 
 def _convert_options(function: Callable[..., None]) -> Callable[..., None]:
@@ -769,6 +782,209 @@ def lookup(ids: tuple[int, ...], ids_file: Path | None, curated_bucket: str) -> 
         asyncio.run(run())
     except IngestionError as exc:
         raise click.ClickException(str(exc)) from None
+
+
+RUN_HELP = f"The embedding run, one of {', '.join(sorted(RUNS))}; its config is in the code."
+SHARDS_HELP = "pilot, rest (all but the pilot), all, or shards and ranges such as 15,100-199."
+RUN_RULES = {
+    **OPTION_RULES,
+    "run": f"--run must be one of {', '.join(sorted(RUNS))}",
+    "shards": "--shards must be pilot, rest, all, or shards and ranges such as 15,100-199",
+    "shard": "--shard must be a whole number like 15, a shard of the run's plan",
+    "image_digest": "--image-digest must look like sha256: followed by 64 hex digits",
+    "max_tasks": "--max-tasks must be a whole number above 0",
+    "max_vm_hours": "--max-vm-hours must be a number above 0",
+    "name": "--name must be lowercase letters, digits and hyphens, such as pilot",
+    "validation": "--validation must be lowercase letters, digits and hyphens, such as all",
+}
+
+
+def _run_options(function: Callable[..., None]) -> Callable[..., None]:
+    for option in (
+        click.option("--run", "run_id", required=True, help=RUN_HELP),
+        click.option(
+            "--bucket",
+            required=True,
+            envvar="OKP_EMBED_BUCKET",
+            help="The bucket holding embeddings/<run>/; OKP_EMBED_BUCKET on the control VM.",
+        ),
+    ):
+        function = option(function)
+    return function
+
+
+@embeddings.command("plan", help="Fix the run's shards over the whole corpus, once.")
+@_run_options
+def plan_run(run_id: str, bucket: str) -> None:
+    command = _command(PlanRun, RUN_RULES, run=run_id, bucket=bucket)
+    _run_clickhouse_read(lambda settings: bootstrap.open_run_planner(settings), command)
+
+
+@embeddings.command(
+    "export", help="Export the text of each selected shard that has no valid input receipt."
+)
+@_run_options
+@click.option("--shards", required=True, help=SHARDS_HELP)
+def export_inputs(run_id: str, bucket: str, shards: str) -> None:
+    command = _command(ExportInputs, RUN_RULES, run=run_id, bucket=bucket, shards=shards)
+    _run_clickhouse_read(lambda settings: bootstrap.open_input_export(settings), command)
+
+
+def _run_clickhouse_read(
+    opener: Callable[[EmbedExportSettings], Any], command: PlanRun | ExportInputs
+) -> None:
+    """Hold the ClickHouse limit, so no load runs beside the read, and admission."""
+    from openknowledge_pipelines import admission, deployments
+
+    _require_managed_server((deployments.LOAD_LIMIT,))
+    settings = _settings(EmbedExportSettings)
+
+    async def run() -> BaseModel:
+        # A read stops safely, and a rerun skips what has receipts, so a failure or a lost
+        # lease's cancellation releases admission.
+        async with (
+            deployments.one_clickhouse_reader(),
+            admission.execution(release_on_exception=True, release_on_cancel=True),
+            opener(settings) as service,
+        ):
+            if isinstance(command, PlanRun):
+                return await service.plan(command)
+            return await service.export(command)
+
+    _run_managed(run)
+
+
+@embeddings.command(
+    "embed", help="Submit one Batch job for the selected shards with inputs and no vectors."
+)
+@_run_options
+@click.option("--shards", required=True, help=SHARDS_HELP)
+@click.option(
+    "--image-digest", help="The pipelines-gpu digest; needed once, for the run's first job."
+)
+@click.option("--max-tasks", required=True, help="Refuse a job of more shards than this.")
+@click.option(
+    "--max-vm-hours",
+    required=True,
+    help="Refuse a job whose tasks could use more VM-hours, every attempt to its limit.",
+)
+@click.option(
+    "--parallelism", type=click.IntRange(1, 64), help="Tasks at once; OKP_EMBED_BATCH_PARALLELISM."
+)
+def embed_shards(
+    run_id: str,
+    bucket: str,
+    shards: str,
+    image_digest: str | None,
+    max_tasks: str,
+    max_vm_hours: str,
+    parallelism: int | None,
+) -> None:
+    command = _command(
+        EmbedShards,
+        RUN_RULES,
+        run=run_id,
+        bucket=bucket,
+        shards=shards,
+        image_digest=image_digest,
+        max_tasks=max_tasks,
+        max_vm_hours=max_vm_hours,
+    )
+    settings = _settings(EmbedBatchSettings)
+
+    async def run() -> BaseModel:
+        async with bootstrap.open_embed_submission(settings, parallelism) as service:
+            return await service.embed(command)
+
+    _run(run)
+
+
+@embeddings.command("embed-shard", help="Embed one shard on this machine's GPU, without Prefect.")
+@_run_options
+@click.option(
+    "--shard", help="The shard; Batch tasks take theirs from OKP_SHARDS and BATCH_TASK_INDEX."
+)
+def embed_shard(run_id: str, bucket: str, shard: str | None) -> None:
+    worker = _embed_worker()
+    if shard is None and worker is None:
+        raise click.UsageError("give --shard, or run as a Batch task of okp embeddings embed")
+    chosen = shard if shard is not None else worker
+    command = _command(EmbedShard, RUN_RULES, run=run_id, bucket=bucket, shard=chosen)
+    settings = _settings(CommonSettings)
+    attempt = int(os.environ.get("BATCH_TASK_RETRY_ATTEMPT", "0") or 0)
+
+    async def run() -> BaseModel:
+        async with bootstrap.open_shard_embedding(settings, command.run, attempt) as service:
+            return await service.embed_shard(command)
+
+    _run(run, admission_required=shard is not None)
+
+
+def _embed_worker() -> int | None:
+    """This Batch task's shard, if it runs as one: its index into the job's OKP_SHARDS."""
+    try:
+        operation = os.environ["OKP_BATCH_OPERATION_ID"]
+        index = int(os.environ["BATCH_TASK_INDEX"])
+        shards = expand(os.environ["OKP_SHARDS"])
+    except (KeyError, ValueError):
+        return None
+    try:
+        valid = UUID(operation).hex == operation
+    except ValueError:
+        return None
+    return shards[index] if valid and 0 <= index < len(shards) else None
+
+
+@embeddings.command("report", help="Sum the selected shards' receipts into reports/<name>.")
+@_run_options
+@click.option("--shards", required=True, help=SHARDS_HELP)
+@click.option("--name", required=True, help="The report's name, such as pilot.")
+@click.option("--job", "jobs", multiple=True, help="A Batch job name to include; repeatable.")
+def report_run(run_id: str, bucket: str, shards: str, name: str, jobs: tuple[str, ...]) -> None:
+    command = _command(
+        ReportRun, RUN_RULES, run=run_id, bucket=bucket, shards=shards, name=name, jobs=jobs
+    )
+    settings = _settings(EmbedBatchSettings)
+
+    async def run() -> BaseModel:
+        async with bootstrap.open_run_report(settings) as service:
+            return await service.report(command)
+
+    _run(run)
+
+
+@embeddings.command(
+    "validate", help="Check the selected shards' vectors; writes reports/validation-<name>.json."
+)
+@_run_options
+@click.option("--shards", required=True, help=SHARDS_HELP)
+@click.option("--name", required=True, help="The validation's name, such as pilot or all.")
+def validate_run(run_id: str, bucket: str, shards: str, name: str) -> None:
+    command = _command(ValidateRun, RUN_RULES, run=run_id, bucket=bucket, shards=shards, name=name)
+    settings = _settings(CommonSettings)
+
+    async def run() -> BaseModel:
+        async with bootstrap.open_run_validation(settings) as service:
+            return await service.validate(command)
+
+    _run(run)
+
+
+@embeddings.command(
+    "cleanup-inputs",
+    help="Delete the exported text, keeping receipts, once a validation of every shard passed.",
+)
+@_run_options
+@click.option("--validation", default="all", show_default=True, help="The validation's name.")
+def cleanup_inputs(run_id: str, bucket: str, validation: str) -> None:
+    command = _command(CleanupInputs, RUN_RULES, run=run_id, bucket=bucket, validation=validation)
+    settings = _settings(CommonSettings)
+
+    async def run() -> BaseModel:
+        async with bootstrap.open_input_cleanup(settings) as service:
+            return await service.cleanup(command)
+
+    _run(run)
 
 
 @main.group("admission")

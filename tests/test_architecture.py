@@ -20,9 +20,26 @@ PROJECTS = {
 FEATURE_FILES = {"models.py", "commands.py", "service.py", "ports.py", "errors.py"}
 # No project, core feature, adapter or extra may exist outside these sets.
 ALLOWED_PROJECTS = {"packages/contracts", "packages/core", "packages/adapters", "pipelines"}
-ALLOWED_FEATURES = {"duplicates", "embeddings", "ingestion", "search"}
-ALLOWED_ADAPTERS = {"semantic_scholar", "openalex", "gcs", "clickhouse", "batch", "opensearch"}
-ALLOWED_EXTRAS = {"semantic-scholar", "openalex", "gcs", "clickhouse", "batch", "opensearch"}
+ALLOWED_FEATURES = {"duplicates", "embedding_runs", "embeddings", "ingestion", "search"}
+ALLOWED_ADAPTERS = {
+    "semantic_scholar",
+    "openalex",
+    "gcs",
+    "clickhouse",
+    "batch",
+    "opensearch",
+    "encoders",
+}
+ALLOWED_EXTRAS = {
+    "semantic-scholar",
+    "openalex",
+    "gcs",
+    "clickhouse",
+    "batch",
+    "opensearch",
+    "encoder-gpu",
+    "encoder-cpu",
+}
 
 
 def source(package: str) -> Path:
@@ -141,6 +158,7 @@ def providers(name: str, modules: dict[str, set[str]]) -> set[str]:
         ("openknowledge_adapters", "clickhouse", "clickhouse"),
         ("openknowledge_adapters", "batch", "batch"),
         ("openknowledge_adapters", "opensearch", "opensearch"),
+        ("openknowledge_adapters", "encoders", "encoder-cpu"),
         ("openknowledge_pipelines", None, None),
     ],
 )

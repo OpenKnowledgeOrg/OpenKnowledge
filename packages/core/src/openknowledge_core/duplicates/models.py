@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 from typing import Annotated, NamedTuple
-from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, NonNegativeInt, StringConstraints
 
 from openknowledge_contracts.datasets import ReleaseId
 from openknowledge_contracts.manifests import Crc32cBase64, Producer
+from openknowledge_core.ingestion.exports import PARQUET
+from openknowledge_core.ingestion.models import KeyRange, LiveTable, key_ranges
 
 PREFIX = "duplicates/input"
-PARQUET = "application/vnd.apache.parquet"
 
 ExportId = Annotated[str, StringConstraints(pattern=r"^\d{8}$")]
 """``YYYYMMDD``, the build id the detection run takes over."""
@@ -42,23 +42,7 @@ RELEASE_TARGETS = (
 # Read tables built from papers, which may lag it by a build.
 BUILT_FROM_PAPERS = ("paper_xwalk", "paper_abstract_best")
 
-
-class LiveTable(NamedTuple):
-    uuid: UUID
-    block: int
-    """The highest block number of its parts: an insert or a mutation raises it, a merge not."""
-
-
-class KeyRange(NamedTuple):
-    start: int
-    stop: int
-    """Exclusive."""
-
-
-def key_ranges(low: int, high: int, parts: int) -> list[KeyRange]:
-    """Split ``[low, high]`` into at most ``parts`` adjacent ranges of equal width."""
-    step = -(-(high - low + 1) // parts)
-    return [KeyRange(start, min(start + step, high + 1)) for start in range(low, high + 1, step)]
+__all__ = ["PARQUET", "KeyRange", "LiveTable", "key_ranges"]
 
 
 class ExportFile(BaseModel):

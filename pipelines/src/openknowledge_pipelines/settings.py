@@ -70,6 +70,40 @@ class DuplicatesExportSettings(ClickHouseSettings):
     """Per part query, enforced by the server."""
 
 
+class EmbedExportSettings(ClickHouseSettings):
+    """``okp embeddings plan`` and ``export``: ClickHouse to the run's bucket."""
+
+    embed_read_bytes_per_second: PositiveInt = 60_000_000
+    """Disk reads of one export query, as for the duplicates export."""
+    embed_direct_io: bool = False
+    embed_part_seconds: PositiveInt = 3600
+    """Per shard query, enforced by the server."""
+
+
+class EmbedBatchSettings(CommonSettings):
+    """``okp embeddings embed`` and ``report``: GPU Batch jobs of embedding runs."""
+
+    batch_project: str
+    batch_region: str
+    batch_network: str
+    embed_batch_service_account: str
+    embed_batch_subnetwork: str
+    """A subnet with NAT: tasks run without external IPs and fetch the GPU driver through it."""
+    embed_batch_image_repository: str
+    """The GPU image's repository; ``--image-digest`` names the digest once per run."""
+    embed_batch_machine_type: str = "g2-standard-4"
+    embed_batch_provisioning_model: Literal["SPOT", "STANDARD"] = "SPOT"
+    embed_batch_parallelism: PositiveInt = 1
+    """Tasks at once, bounded by the region's L4 quota."""
+    embed_batch_max_run_seconds: PositiveInt = 2700
+    """Per attempt of one shard: twice a full shard of abstracts at the laptop's speed."""
+    embed_batch_max_retries: int = Field(2, ge=0, le=10)
+    """Retries after a preemption; any other failure ends the task."""
+    embed_batch_boot_disk_gb: PositiveInt = 64
+    embed_batch_container_options: str = ""
+    """Extra ``docker run`` options for the task's container, should the GPU need one."""
+
+
 class LoadSettings(ClickHouseSettings):
     clickhouse_raw_bucket: BucketName
     """The bucket the server's ``raw`` named collection reads."""
