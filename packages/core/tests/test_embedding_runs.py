@@ -1,6 +1,7 @@
 import asyncio
 import json
-from collections.abc import AsyncGenerator, Sequence
+import tracemalloc
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
@@ -37,6 +38,7 @@ from openknowledge_core.embedding_runs import (
     compact,
     expand,
 )
+from openknowledge_core.embedding_runs.errors import ShardInvalid
 from openknowledge_core.embedding_runs.models import (
     RunPaths,
     VectorReceipt,
@@ -44,7 +46,14 @@ from openknowledge_core.embedding_runs.models import (
     select_shards,
 )
 from openknowledge_core.embedding_runs.service import bounded
-from openknowledge_core.embedding_runs.shards import batches, quantize_int8, render
+from openknowledge_core.embedding_runs.shards import (
+    READ_ROWS,
+    batches,
+    count_text,
+    quantize_int8,
+    read_text,
+    render,
+)
 from openknowledge_core.embedding_runs.validation import check_vectors
 from openknowledge_core.ingestion.errors import ExportRefused, StoreUnavailable
 from openknowledge_core.ingestion.models import ByteStream, LiveTable, StoredObject
@@ -626,3 +635,52 @@ async def test_receipt_checks_run_concurrently_and_keep_order() -> None:
 
     assert await bounded(range(10), slow, limit=4) == [item * 2 for item in range(10)]
     assert peak == 4
+
+
+def write_input(file: Path, rows: Sequence[Mapping[str, object]]) -> None:
+    schema = pa.schema(
+        [
+            ("corpusid", pa.uint64()),
+            ("title", pa.string()),
+            ("abstract", pa.string()),
+            ("abstract_source", pa.string()),
+        ]
+    )
+    pq.write_table(pa.Table.from_pylist(rows, schema=schema), file)  # pyright: ignore[reportUnknownMemberType]
+
+
+def test_counting_a_shard_streams_and_agrees_with_reading_it(tmp_path: Path) -> None:
+    file = tmp_path / "shard.parquet"
+    rows = [
+        {
+            "corpusid": 1000 + index,
+            "title": f"Title {index}" if index % 7 else " ",
+            "abstract": "word " * 300 if index % 3 == 0 else None,
+            "abstract_source": "openalex" if index % 3 == 0 else None,
+        }
+        for index in range(60_000)
+    ]
+    write_input(file, rows)
+    tracemalloc.start()
+    counted = count_text(file, GRANITE_R2_V1, 0, WIDTH)
+    _, counting_peak = tracemalloc.get_traced_memory()
+    tracemalloc.reset_peak()
+    text = read_text(file, GRANITE_R2_V1, 0, WIDTH)
+    _, reading_peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert counted.counts() == text.counts()
+    assert counted.empty_titles == text.empty_titles
+    # Counting holds one batch of rows, reading every text.
+    assert counting_peak * 3 < reading_peak
+
+
+def test_counting_finds_disorder_across_batches(tmp_path: Path) -> None:
+    file = tmp_path / "shard.parquet"
+    rows: list[dict[str, object]] = [
+        {"corpusid": index, "title": "t", "abstract": None, "abstract_source": None}
+        for index in range(READ_ROWS + 5)
+    ]
+    rows[READ_ROWS + 2]["corpusid"] = 3
+    write_input(file, rows)
+    with pytest.raises(ShardInvalid, match="out of order"):
+        count_text(file, GRANITE_R2_V1, 0, WIDTH)

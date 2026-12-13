@@ -61,7 +61,9 @@ from openknowledge_core.embedding_runs.models import (
 from openknowledge_core.embedding_runs.ports import EmbedJobs, InputSource, RunStore, TextEncoder
 from openknowledge_core.embedding_runs.shards import (
     ShardText,
+    TextCounts,
     batches,
+    count_text,
     read_text,
     vector_table,
     write_vectors,
@@ -322,7 +324,7 @@ class InputExport:
                 for shard in todo:
                     start = shard * config.shard_width
                     stop = start + config.shard_width
-                    counted: list[ShardText] = []
+                    counted: list[TextCounts] = []
                     part = await export_part(
                         partial(self._fetch, config, start, stop, counted),
                         self._store,
@@ -362,11 +364,11 @@ class InputExport:
         )
 
     async def _fetch(
-        self, config: RunConfig, start: int, stop: int, counted: list[ShardText], file: Path
+        self, config: RunConfig, start: int, stop: int, counted: list[TextCounts], file: Path
     ) -> None:
         """Export the range into ``file`` and keep its text counts for the receipt."""
         await self._source.export_inputs(start, stop, file)
-        counted[:] = [await asyncio.to_thread(read_text, file, config, start, stop)]
+        counted[:] = [await asyncio.to_thread(count_text, file, config, start, stop)]
 
 
 class EmbedSubmission:
