@@ -63,32 +63,80 @@ class ShardText:
         return found
 
 
-def read_text(file: Path, config: RunConfig, start: int, stop: int) -> ShardText:
-    """Read and check an exported shard: IDs unique, ascending and inside ``[start, stop)``."""
+# Rows read at a time: an exported shard is never held as Python objects all at once.
+READ_ROWS = 10_000
+
+
+def _rows(
+    file: Path, config: RunConfig, start: int, stop: int
+) -> Iterator[tuple[int, TextSource, str] | None]:
+    """Each row of an exported shard as its ID, text source and text, or None without a title.
+
+    The shard is checked as it is read: IDs unique, ascending and inside ``[start, stop)``.
+    """
     try:
-        table = pq.read_table(file, columns=list(INPUT_COLUMNS))  # pyright: ignore[reportUnknownMemberType]
+        parquet = pq.ParquetFile(file)
+        pieces = parquet.iter_batches(batch_size=READ_ROWS, columns=list(INPUT_COLUMNS))  # pyright: ignore[reportUnknownMemberType]
+        previous = -1
+        for piece in pieces:
+            for row in cast(list[dict[str, object]], piece.to_pylist()):
+                corpusid = cast(int, row["corpusid"])
+                if not start <= corpusid < stop or corpusid <= previous:
+                    raise ShardInvalid(
+                        f"corpus ID {corpusid} is out of order or outside [{start}, {stop})"
+                    )
+                previous = corpusid
+                title = clean_text(cast(str | None, row["title"]))
+                if not title:
+                    yield None
+                    continue
+                abstract = clean_text(cast(str | None, row["abstract"]))
+                source = text_source(abstract, cast(str | None, row["abstract_source"]))
+                yield corpusid, source, render(config, title, abstract)
     except (OSError, ValueError, KeyError) as exc:
         raise ShardInvalid(f"{file.name} is not an {INPUT_COLUMNS} Parquet file: {exc}") from None
-    rows = cast(list[dict[str, object]], table.to_pylist())
+
+
+def read_text(file: Path, config: RunConfig, start: int, stop: int) -> ShardText:
+    """Read and check an exported shard, keeping every text for the encoder."""
     corpusids: list[int] = []
     sources: list[TextSource] = []
     texts: list[str] = []
     empty = 0
-    previous = -1
-    for row in rows:
-        corpusid = cast(int, row["corpusid"])
-        if not start <= corpusid < stop or corpusid <= previous:
-            raise ShardInvalid(f"corpus ID {corpusid} is out of order or outside [{start}, {stop})")
-        previous = corpusid
-        title = clean_text(cast(str | None, row["title"]))
-        if not title:
+    for row in _rows(file, config, start, stop):
+        if row is None:
             empty += 1
             continue
-        abstract = clean_text(cast(str | None, row["abstract"]))
-        corpusids.append(corpusid)
-        sources.append(text_source(abstract, cast(str | None, row["abstract_source"])))
-        texts.append(render(config, title, abstract))
+        corpusids.append(row[0])
+        sources.append(row[1])
+        texts.append(row[2])
     return ShardText(tuple(corpusids), tuple(sources), tuple(texts), empty)
+
+
+@dataclass(frozen=True)
+class TextCounts:
+    """What an input receipt records of a shard, read without keeping its texts."""
+
+    by_source: dict[TextSource, int]
+    empty_titles: int
+
+    def counts(self) -> dict[TextSource, int]:
+        return dict(self.by_source)
+
+
+def count_text(file: Path, config: RunConfig, start: int, stop: int) -> TextCounts:
+    """Check an exported shard and count its rows per text source, a batch at a time.
+
+    The export runs beside ``okp serve`` in a 1 GB container, so it keeps no texts.
+    """
+    found: dict[TextSource, int] = dict.fromkeys(TEXT_SOURCES, 0)
+    empty = 0
+    for row in _rows(file, config, start, stop):
+        if row is None:
+            empty += 1
+        else:
+            found[row[1]] += 1
+    return TextCounts(found, empty)
 
 
 def batches(lengths: Sequence[int], max_tokens: int, budget: int) -> list[list[int]]:
