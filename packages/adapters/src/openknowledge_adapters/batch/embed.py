@@ -151,15 +151,17 @@ class CloudEmbedJobs(CloudBatchJobs):
         )
 
     async def active_embed_jobs(self, run: str) -> list[str]:
-        """This run's jobs that have not ended, asking Batch for its label only.
+        """This run's jobs that have not ended; the run's label is always checked here.
 
-        Should Batch refuse the filter, every job is listed instead; either way the labels are
-        checked here.
+        Batch is asked for embedding jobs by a label key without a hyphen. A filter it refuses,
+        or one that finds nothing, is confirmed by listing every job, so the guard against a
+        second job never rests on an empty filtered answer.
         """
         try:
-            return await self._active(run, {"filter": f'labels."okp-run"="{run}"'})
+            found = await self._active(run, {"filter": f'labels.source="{FAMILY}"'})
         except BatchRejected:
-            return await self._active(run, {})
+            found = []
+        return found or await self._active(run, {})
 
     async def _active(self, run: str, query: dict[str, str]) -> list[str]:
         found: list[str] = []

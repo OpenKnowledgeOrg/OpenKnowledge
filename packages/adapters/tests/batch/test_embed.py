@@ -1,6 +1,15 @@
+from typing import Any, cast
 from uuid import UUID
 
-from openknowledge_adapters.batch.embed import EmbedBatchConfig, embed_job_id, embed_spec
+import aiohttp
+from gcloud.aio.auth import Token
+
+from openknowledge_adapters.batch.embed import (
+    CloudEmbedJobs,
+    EmbedBatchConfig,
+    embed_job_id,
+    embed_spec,
+)
 from openknowledge_core.embedding_runs import EmbedJob, expand
 
 CONFIG = EmbedBatchConfig(
@@ -53,3 +62,39 @@ def test_job_id_is_short_lowercase_and_stable() -> None:
     assert name == embed_job_id(JOB)
     assert len(name) <= 63 and name == name.lower()
     assert name.startswith("emb-granite-r2-v1-")
+
+
+class ListedJobs(CloudEmbedJobs):
+    """Batch's job list, with a filter that matches ``filtered`` jobs only."""
+
+    def __init__(self, jobs: list[dict[str, Any]], filtered: list[dict[str, Any]]) -> None:
+        super().__init__(
+            cast(aiohttp.ClientSession, None), cast(Token, None), CONFIG, api_root="https://x"
+        )
+        self.jobs = jobs
+        self.filtered = filtered
+        self.queries: list[dict[str, str]] = []
+
+    async def _call(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:  # noqa: ANN401
+        params = cast(dict[str, str], kwargs.get("params", {}))
+        self.queries.append(params)
+        return {"jobs": self.filtered if "filter" in params else self.jobs}
+
+
+def job(name: str, run: str, state: str) -> dict[str, Any]:
+    return {"name": name, "labels": {"okp-run": run}, "status": {"state": state}}
+
+
+async def test_an_empty_filtered_answer_is_confirmed_by_the_full_list() -> None:
+    running = job("jobs/a", "granite-r2-v1", "RUNNING")
+    listed = ListedJobs([running, job("jobs/b", "granite-r2-v1", "SUCCEEDED")], filtered=[])
+    assert await listed.active_embed_jobs("granite-r2-v1") == ["jobs/a"]
+    assert listed.queries == [{"filter": 'labels.source="embedding-run"'}, {}]
+
+
+async def test_a_filtered_answer_still_checks_the_run_label() -> None:
+    other = job("jobs/c", "other-run", "RUNNING")
+    mine = job("jobs/d", "granite-r2-v1", "QUEUED")
+    listed = ListedJobs([other, mine], filtered=[other, mine])
+    assert await listed.active_embed_jobs("granite-r2-v1") == ["jobs/d"]
+    assert len(listed.queries) == 1

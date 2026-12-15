@@ -53,13 +53,15 @@ snapshot_download(sys.argv[1], revision=sys.argv[2], allow_patterns=['*.json', '
         | sha256sum -c -
 
 FROM ${PYTHON_IMAGE}
+RUN useradd --create-home --uid 10001 okp
+COPY --from=deps /app/.venv /app/.venv
+COPY --from=weights --chown=10001 /models /models
+# The commit comes only after the heavy layers: an earlier ARG would change their cache key
+# with every commit, and each publish would push them again under new digests.
 ARG REVISION=unknown
 LABEL org.opencontainers.image.source="https://github.com/OpenKnowledgeOrg/OpenKnowledge" \
       org.opencontainers.image.revision="${REVISION}" \
       org.opencontainers.image.title="openknowledge-pipelines-gpu"
-RUN useradd --create-home --uid 10001 okp
-COPY --from=deps /app/.venv /app/.venv
-COPY --from=weights --chown=10001 /models /models
 COPY --from=app /workspace/ /app/.venv/
 ENV PATH=/app/.venv/bin:$PATH \
     PYTHONUNBUFFERED=1 \
