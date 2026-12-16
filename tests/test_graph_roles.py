@@ -100,6 +100,7 @@ async def test_each_role_runs_its_job_operations(roles: dict[str, AsyncEngine]) 
     attempt = await worker.claim(done.job_id)
     assert isinstance(attempt, Attempt)
     assert await worker.publish(done.job_id, attempt.attempt_id, main_path(attempt.graph))
+    assert isinstance(await worker.claim(cancelled.job_id), Attempt)
     assert await app.cancel(cancelled.job_id, cancelled.owner_id)
     assert await worker.claim(cancelled.job_id) == "terminal"
     assert isinstance(await worker.claim(lost.job_id), Attempt)
@@ -156,6 +157,17 @@ async def test_runtime_updates_cannot_bypass_claims_or_rewrite_results(
     await rejected("graph_worker", "state='succeeded', result_json='{}'")
     attempt = await worker.claim(job.job_id)
     assert isinstance(attempt, Attempt)
+    await rejected("graph_worker", "attempt_id=gen_random_uuid(), attempts=attempts+1")
+    for role, state in (
+        ("graph_worker", "cancelled"),
+        ("graph_dispatch", "cancelled"),
+        ("graph_app", "failed"),
+        ("graph_dispatch", "failed"),
+        ("graph_worker", "expired"),
+        ("graph_dispatch", "expired"),
+    ):
+        await rejected(role, f"state='{state}', attempt_id=NULL, lease_until=NULL")
+    await rejected("graph_dispatch", "lease_until=now()")
     await rejected("graph_worker", "attempts=0")
     await rejected("graph_worker", "lease_until=now()+interval '1 day'")
     assert await worker.publish(job.job_id, attempt.attempt_id, main_path(job.graph))

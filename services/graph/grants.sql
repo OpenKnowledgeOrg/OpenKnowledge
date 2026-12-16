@@ -25,3 +25,27 @@ GRANT SELECT (job_id, expires_at, state, attempts, lease_until, dispatch_generat
       UPDATE (state, attempt_id, lease_until, dispatch_generation, reservation_id,
               dispatch_acked, dispatch_due)
     ON graph.jobs TO graph_dispatch;
+
+-- All three services must clear leases. Column grants alone cannot limit why.
+CREATE TRIGGER guard_runtime_transition BEFORE UPDATE ON graph.jobs
+    FOR EACH ROW WHEN (
+        NOT pg_has_role('graph_owner', 'USAGE') AND
+        (CASE NEW.state
+            WHEN 'cancelled' THEN pg_has_role('graph_app', 'USAGE')
+            WHEN 'succeeded' THEN pg_has_role('graph_worker', 'USAGE')
+            WHEN 'running' THEN pg_has_role('graph_worker', 'USAGE')
+                AND NEW.attempt_id IS DISTINCT FROM OLD.attempt_id
+                AND NEW.lease_until > statement_timestamp()
+            WHEN 'queued' THEN pg_has_role('graph_dispatch', 'USAGE')
+            WHEN 'expired' THEN OLD.expires_at <= statement_timestamp()
+                AND (pg_has_role('graph_worker', 'USAGE') OR pg_has_role('graph_dispatch', 'USAGE'))
+            WHEN 'failed' THEN
+                (OLD.lease_until <= statement_timestamp() AND (
+                    (pg_has_role('graph_worker', 'USAGE') AND OLD.attempts >= 3)
+                    OR (pg_has_role('graph_dispatch', 'USAGE')
+                        AND (OLD.attempts >= 3 OR OLD.dispatch_generation >= 3))))
+                OR (pg_has_role('graph_dispatch', 'USAGE') AND OLD.state = 'queued'
+                    AND OLD.dispatch_generation >= 3 AND OLD.dispatch_acked
+                    AND OLD.reservation_id IS NOT NULL AND OLD.dispatch_due > statement_timestamp())
+        END) IS NOT TRUE
+    ) EXECUTE FUNCTION graph.reject_job_update();
