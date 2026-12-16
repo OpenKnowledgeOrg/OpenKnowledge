@@ -84,3 +84,8 @@ and 20,000 citations. Keep the queue paused. The default factory has no durable
 repository and returns 503 after authentication. Before enabling dispatch, connect a
 verified input manifest and transactional lease/result store, then confirm the signed
 token reaches the container intact. Never accept an unsigned forwarded identity.
+
+For a local rehearsal, apply `services/graph/jobs.sql` once in a fresh `graph` schema
+and inject `PostgresRepository` with an async SQLAlchemy engine. Each bounded task
+gets a 30-second lease and at most three claims. Run the database tests with
+`OK_GRAPH_TEST_SOCKET` pointing to a disposable PostgreSQL socket directory.

@@ -55,6 +55,7 @@ jobs:
                   assert client.get("/api/v1/session").json()["mode"] == "disabled"
                   assert client.get("/api/v1/papers", params={"q": "example"}).status_code == 403
               elif target == "graph":
+                  from services.graph.postgres import PostgresRepository
                   assert client.post("/v1/tasks/graph", json={}).status_code == 403
               else:
                   assert client.post("/v1/papers", json={"q": "example"}).status_code == 403

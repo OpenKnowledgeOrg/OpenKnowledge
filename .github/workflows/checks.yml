@@ -49,8 +49,20 @@ jobs:
           GCS_PORT: "14443"
           PREFECT_PORT: "14200"
           OPENSEARCH_PORT: "19200"
-        run: docker compose -f tests/e2e/compose.yaml pull --policy always
-      - run: uv run pytest -q
+        run: |
+          docker compose -f tests/e2e/compose.yaml pull --policy always
+          echo "PG_TEST_IMAGE=$(docker compose -f tests/e2e/compose.yaml config --images postgres)" >> "$GITHUB_ENV"
+      - name: Run tests with an isolated graph database
+        run: |
+          export OK_GRAPH_TEST_SOCKET="$(mktemp -d)/socket"
+          mkdir "$OK_GRAPH_TEST_SOCKET"
+          id=$(docker run -d --network none --pull never -v "$OK_GRAPH_TEST_SOCKET:/var/run/postgresql" \
+            -e POSTGRES_USER=graph_test -e POSTGRES_DB=ok_graph_test -e POSTGRES_HOST_AUTH_METHOD=trust "$PG_TEST_IMAGE")
+          trap 'docker rm -fv "$id"' EXIT
+          # Wait for the final server, not the temporary bootstrap process.
+          timeout 60 bash -c 'until docker exec "$1" grep -qx postgres /proc/1/comm &&
+            docker exec "$1" pg_isready -q -U graph_test -d ok_graph_test; do sleep 1; done' _ "$id"
+          uv run pytest -q
 
   # uv does not enforce import isolation, so each package also runs alone, with only its own
   # dependencies and, for an adapter, only its own extra.
