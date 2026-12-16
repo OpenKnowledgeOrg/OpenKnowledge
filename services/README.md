@@ -98,5 +98,7 @@ new reservation. Leave the newer state intact. Any generation can wake a job,
 but only the current lease holder can publish.
 Run `sweep_once` even when the queue stops retrying. With a separate read-only
 lookup, each sweep checks one overdue acknowledgement after pending sends.
-Only a confirmed missing task with a live lookup reservation is replaced on
-the next sweep. Without lookup, acknowledged tasks can wait until expiry.
+Only confirmed loss with a live lookup reservation queues a replacement for
+the next sweep. Lost deliveries and expired leases share a limit of three
+distinct task names per job. A further loss fails the job, even if no worker
+claimed it. Without lookup, acknowledged tasks can wait until expiry.

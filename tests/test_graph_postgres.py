@@ -280,7 +280,7 @@ async def test_sweep_bounds_and_cancel_during_send(engine: AsyncEngine) -> None:
 
 async def test_only_confirmed_loss_replaces_an_acknowledged_task(engine: AsyncEngine) -> None:
     jobs = PostgresRepository(engine)
-    batch = sorted((new_job() for _ in range(5)), key=lambda job: job.job_id)
+    batch = sorted((new_job() for _ in range(6)), key=lambda job: job.job_id)
     for job in batch:
         await jobs.insert(job)
     sent: list[str] = []
@@ -292,7 +292,9 @@ async def test_only_confirmed_loss_replaces_an_acknowledged_task(engine: AsyncEn
             return Receipt(name=request.name, outcome="created")
 
     class Lookup:
-        async def presence(self, name: str, *, seconds: float) -> Literal["present", "missing"]:
+        async def presence(
+            self, name: str, *, seconds: float
+        ) -> Literal["present", "missing", "unknown"]:
             assert 0 < seconds <= 2
             checked.append(name)
             if name == sent[0]:
@@ -303,20 +305,38 @@ async def test_only_confirmed_loss_replaces_an_acknowledged_task(engine: AsyncEn
                 raise TimeoutError
             if name == sent[3]:
                 assert await jobs.cancel(batch[3].job_id, batch[3].owner_id)
+            if name == sent[4]:
+                return "unknown"
             return "missing"
 
     client, lookup = Queue(), Lookup()
-    assert await sweep_once(jobs, QUEUE, client) == 5
+    assert await sweep_once(jobs, QUEUE, client) == len(batch)
     async with engine.begin() as conn:
         await conn.execute(text("UPDATE graph.jobs SET dispatch_due = now()"))
     assert await sweep_once(jobs, QUEUE, client) == 0
-    for _ in range(4):
+    for _ in batch:
         assert await sweep_once(jobs, QUEUE, client, lookup=lookup) == 0
-    assert await sweep_once(jobs, QUEUE, client, lookup=lookup) == 0
     assert await sweep_once(jobs, QUEUE, client) == 1
-    assert checked == sent[:5]
-    assert len(sent) == 6 and sent[-1].endswith(f"/graph-{batch[4].job_id.hex}-2")
+    assert checked == sent[: len(batch)]
+    assert len(sent) == len(batch) + 1 and sent[-1].endswith(f"/graph-{batch[-1].job_id.hex}-2")
     assert await jobs.claim(batch[3].job_id) == "terminal"
+
+
+async def test_repeated_missing_tasks_exhaust_delivery_budget(engine: AsyncEngine) -> None:
+    jobs = PostgresRepository(engine)
+    await jobs.insert(new_job())
+    for generation in (1, 2, 3):
+        dispatch = await jobs.reserve_dispatch()
+        assert dispatch and dispatch.generation == generation
+        assert await jobs.acknowledge(dispatch)
+        async with engine.begin() as conn:
+            await conn.execute(text("UPDATE graph.jobs SET dispatch_due = now()"))
+        lookup = await jobs.reserve_dispatch(for_lookup=True)
+        assert lookup and await jobs.reconcile(missing=lookup) == 1
+    assert await jobs.reserve_dispatch() is None
+    async with engine.connect() as conn:
+        row = await conn.execute(text("SELECT state, attempts FROM graph.jobs"))
+        assert row.one() == ("failed", 0)
 
 
 async def test_lookup_failure_cannot_hold_back_sends(engine: AsyncEngine) -> None:

@@ -115,7 +115,7 @@ class PostgresRepository:
                     WITH due AS (
                         SELECT job_id,
                             CASE WHEN expires_at <= statement_timestamp() THEN 'expired'
-                                 WHEN attempts >= 3 THEN 'failed'
+                                 WHEN attempts >= 3 OR dispatch_generation >= 3 THEN 'failed'
                                  ELSE 'queued' END AS next_state
                         FROM graph.jobs
                         WHERE state IN ('queued', 'running')
