@@ -44,7 +44,9 @@ def test_one_spot_l4_task_per_shard_retried_only_after_preemption() -> None:
     ]
     container = task["runnables"][0]["container"]
     assert container["imageUri"] == f"{CONFIG.image_repository}@{JOB.image_digest}"
-    assert container["commands"][:2] == ["embeddings", "embed-shard"]
+    # The commands carry okp themselves, since Batch's GPU wrapper skips the image's entrypoint.
+    assert container["entrypoint"] == "/usr/bin/env"
+    assert container["commands"][:3] == ["okp", "embeddings", "embed-shard"]
     assert "options" not in container
     instance = spec["allocationPolicy"]["instances"][0]
     assert instance["installGpuDrivers"] is True

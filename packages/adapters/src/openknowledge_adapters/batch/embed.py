@@ -56,7 +56,20 @@ def embed_spec(config: EmbedBatchConfig, job: EmbedJob) -> dict[str, Any]:
     }
     container: dict[str, Any] = {
         "imageUri": f"{config.image_repository}@{job.image_digest}",
-        "commands": ["embeddings", "embed-shard", "--run", job.run, "--bucket", job.bucket],
+        # On its GPU boot image Batch starts the container through `sh -c '... "$@"' --` with the
+        # commands as arguments, so the image's ENTRYPOINT okp never runs (the first pilot task
+        # failed with "embeddings: not found"). The commands name okp themselves, and env runs
+        # them the same way whether Batch keeps this entrypoint, the image's, or its wrapper.
+        "entrypoint": "/usr/bin/env",
+        "commands": [
+            "okp",
+            "embeddings",
+            "embed-shard",
+            "--run",
+            job.run,
+            "--bucket",
+            job.bucket,
+        ],
     }
     if config.container_options:
         container["options"] = config.container_options
