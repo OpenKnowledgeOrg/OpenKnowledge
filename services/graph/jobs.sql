@@ -17,3 +17,13 @@ CREATE TABLE graph.jobs (
     CHECK ((state = 'running') = (lease_until IS NOT NULL)),
     CHECK ((state = 'succeeded') = (result_json IS NOT NULL))
 );
+
+CREATE FUNCTION graph.reject_input_update() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'Graph job inputs are immutable' USING ERRCODE = 'check_violation';
+END;
+$$;
+
+CREATE TRIGGER immutable_submission
+    BEFORE UPDATE OF job_id, owner_id, expires_at, input_json, input_sha256 ON graph.jobs
+    FOR EACH ROW EXECUTE FUNCTION graph.reject_input_update();

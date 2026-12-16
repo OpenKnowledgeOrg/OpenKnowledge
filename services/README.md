@@ -89,3 +89,6 @@ For a local rehearsal, apply `services/graph/jobs.sql` once in a fresh `graph` s
 and inject `PostgresRepository` with an async SQLAlchemy engine. Each bounded task
 gets a 30-second lease and at most three claims. Run the database tests with
 `OK_GRAPH_TEST_SOCKET` pointing to a disposable PostgreSQL socket directory.
+Before rollout, separate the schema owner, app and worker roles with column grants.
+Set statement and lock timeouts below the worker deadline. Reconcile expired jobs
+and exhausted leases even if the queue stops retrying.

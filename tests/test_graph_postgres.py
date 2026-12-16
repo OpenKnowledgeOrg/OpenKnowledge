@@ -24,6 +24,8 @@ SCHEMA = (Path(__file__).parents[1] / "services/graph/jobs.sql").read_text()
 async def engine() -> AsyncIterator[AsyncEngine]:
     directory = os.environ.get("OK_GRAPH_TEST_SOCKET")
     if not directory:
+        if os.environ.get("GITHUB_ACTIONS"):
+            pytest.fail("CI requires OK_GRAPH_TEST_SOCKET")
         pytest.skip("requires an isolated PostgreSQL Unix socket")
     assert Path(directory).is_absolute() and (Path(directory) / ".s.PGSQL.5432").is_socket()
     db = create_async_engine(
@@ -36,12 +38,16 @@ async def engine() -> AsyncIterator[AsyncEngine]:
     try:
         async with db.begin() as conn:
             await conn.execute(text("CREATE SCHEMA graph"))
-            await conn.exec_driver_sql(SCHEMA)
+            # asyncpg accepts multi-statement DDL outside prepared statements.
+            raw = await conn.get_raw_connection()
+            assert raw.driver_connection is not None
+            await raw.driver_connection.execute(SCHEMA)
         try:
             yield db
         finally:
             async with db.begin() as conn:
                 await conn.execute(text("DROP TABLE graph.jobs"))
+                await conn.execute(text("DROP FUNCTION graph.reject_input_update()"))
                 await conn.execute(text("DROP SCHEMA graph"))
     finally:
         await db.dispose()
@@ -101,21 +107,28 @@ async def test_reclaim_and_exhaustion(engine: AsyncEngine) -> None:
         assert row.one() == ("failed", 3, None)
 
 
-@pytest.mark.parametrize("terminal", ["cancelled", "expired"])
-async def test_fence_running_job(engine: AsyncEngine, terminal: str) -> None:
+async def test_expired_inputs_cannot_be_extended(engine: AsyncEngine) -> None:
+    job = new_job().model_copy(update={"expires_at": datetime.now(UTC) - timedelta(minutes=1)})
+    jobs = PostgresRepository(engine)
+    await jobs.insert(job)
+    with pytest.raises(IntegrityError, match="immutable"):
+        async with engine.begin() as conn:
+            await conn.execute(text("UPDATE graph.jobs SET expires_at = now() + interval '1h'"))
+    assert await jobs.claim(job.job_id) == "terminal"
+    async with engine.connect() as conn:
+        assert await conn.scalar(text("SELECT state FROM graph.jobs")) == "expired"
+
+
+async def test_fence_cancelled_job(engine: AsyncEngine) -> None:
     job = new_job()
     jobs = PostgresRepository(engine)
     await jobs.insert(job)
     attempt = await jobs.claim(job.job_id)
     assert isinstance(attempt, Attempt)
-    if terminal == "cancelled":
-        assert not await jobs.cancel(job.job_id, uuid4())
-        assert await jobs.cancel(job.job_id, job.owner_id)
-    else:
-        async with engine.begin() as conn:
-            await conn.execute(text("UPDATE graph.jobs SET expires_at = clock_timestamp()"))
+    assert not await jobs.cancel(job.job_id, uuid4())
+    assert await jobs.cancel(job.job_id, job.owner_id)
     assert not await jobs.publish(job.job_id, attempt.attempt_id, main_path(job.graph))
     assert await jobs.claim(job.job_id) == "terminal"
     async with engine.connect() as conn:
         row = await conn.execute(text("SELECT state, result_json FROM graph.jobs"))
-        assert row.one() == (terminal, None)
+        assert row.one() == ("cancelled", None)
