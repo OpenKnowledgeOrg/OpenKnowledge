@@ -11,8 +11,11 @@ import httpx
 import pytest
 from click.testing import CliRunner
 
+from openknowledge_contracts.api import MAX_ABSTRACT, SearchRequest
 from openknowledge_pipelines import cli
 from openknowledge_pipelines.index_deployment import search_index
+from services.search.query import build_query
+from services.search.result import Reply
 from tests import test_load_e2e as load_e2e
 from tests.test_load_e2e import BUCKET, FIXTURE, archive, archive_diff, ran
 
@@ -141,3 +144,29 @@ def test_a_base_pass_then_a_diff_pass_keep_the_index_current(ports: dict[str, st
     assert found is not None
     assert (found["_source"]["title"], found["_version"]) == ("A Retitled Paper", version_of(NEXT))
     assert all(document(ports, key) is not None for key in ("101", "102", "18446744073709551615"))
+
+
+def test_store_bounds_paper_text_before_transport(ports: dict[str, str]) -> None:
+    url = f"http://127.0.0.1:{ports['OPENSEARCH_PORT']}/oversize-papers"
+    mapping = {"dynamic": False, "properties": {"corpusid": {"type": "keyword"}}}
+    httpx.put(url, json={"mappings": mapping}).raise_for_status()
+    abstract = "🧬" * 530_000
+    document = {
+        "corpusid": "42",
+        "abstract": abstract,
+        "abstract_source": "s2",
+        "authors": [{"name": "A" * 300}] * 7,
+        "externalids": {"DOI": "x" * 2000},
+    }
+    httpx.put(f"{url}/_doc/42?refresh=true", json=document).raise_for_status()
+    for detail, limit in ((False, 600), (True, MAX_ABSTRACT)):
+        request = SearchRequest(q="corpusid:42", limit=1 if detail else 20)
+        kind, body = build_query(request, detail=detail)
+        payload = httpx.post(f"{url}/_search", json=body).raise_for_status().content
+        assert len(payload) < 2 * 1024 * 1024
+        reply = Reply.model_validate_json(payload, strict=True)
+        assert reply.hits.hits[0].source.abstract == abstract[: limit + 1]
+        paper = reply.page(request, kind).data[0]
+        assert paper.abstract == abstract[:599] + "…"
+        assert paper.author_count == 7 and paper.authors == ["A" * 255 + "…"] * 5
+        assert paper.ids.doi is None

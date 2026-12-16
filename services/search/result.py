@@ -38,15 +38,12 @@ class Source(BaseModel):
     isopenaccess: bool | None = None
     externalids: ExternalIds | None = None
     source_release: ReleaseId | None = None
-
-
-class Author(BaseModel):
-    name: str | None = None
+    authors: list[str | None] | None = Field(default=None, max_length=5)
+    author_count: NonNegativeInt | None = None
 
 
 class Fields(BaseModel):
-    authors: list[Author | None] = Field(default_factory=lambda: [], max_length=5)
-    author_count: list[NonNegativeInt | None] = Field(default_factory=lambda: [], max_length=1)
+    paper: list[Source] = Field(min_length=1, max_length=1)
 
 
 def excerpt(text: str | None, limit: int) -> str | None:
@@ -55,13 +52,15 @@ def excerpt(text: str | None, limit: int) -> str | None:
 
 class Hit(BaseModel):
     index: str = Field(alias="_index", pattern=r"^[a-z0-9][a-z0-9_.-]{0,254}$")
-    source: Source = Field(alias="_source")
-    fields: Fields = Field(default_factory=Fields)
+    fields: Fields
+
+    @property
+    def source(self) -> Source:
+        return self.fields.paper[0]
 
     def paper(self) -> Paper:
         s = self.source
         ids = s.externalids or ExternalIds()
-        count = self.fields.author_count[0] if self.fields.author_count else None
         # v3 added OpenAlex fallback abstracts. Withhold text of unknown provenance.
         origin = s.abstract_source
         if origin is None and s.contract_version == 2:
@@ -79,8 +78,8 @@ class Hit(BaseModel):
             venue=s.venue,
             year=s.year,
             citation_count=s.citationcount,
-            authors=None if count is None else [a.name if a else None for a in self.fields.authors],
-            author_count=count,
+            authors=s.authors,
+            author_count=s.author_count,
             open_access=s.isopenaccess,
             retracted=None,
             source="s2",
