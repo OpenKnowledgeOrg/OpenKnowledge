@@ -33,3 +33,7 @@ FROM runtime AS app
 COPY services/app services/app
 ENV FORWARDED_ALLOW_IPS=""
 CMD ["--proxy-headers", "services.app.main:create_app"]
+
+FROM runtime AS graph
+COPY services/graph services/graph
+CMD ["--no-proxy-headers", "services.graph.main:create_app"]

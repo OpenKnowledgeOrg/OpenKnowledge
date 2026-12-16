@@ -69,3 +69,16 @@ request the app rechecks account access and the active WorkOS session within the
 browser to hosted logout even if server revocation fails. Shared transactional storage for
 sessions, refresh rotation and pending logins is required before scaling out. Account
 persistence, libraries and history require separate storage.
+
+## Private graph worker
+
+Build with `--target graph`. Only an authenticated dispatcher may post a UUID4
+`job_id` as JSON to `/v1/tasks/graph`. Set `OK_GRAPH_AUDIENCE` to the HTTPS Cloud Run
+origin and `OK_GRAPH_CALLER_IDS` to a JSON array containing the dispatcher's numeric
+service account ID as a string. Missing credentials deny all requests.
+
+The worker checks a pinned raw graph and computes forward SPC for at most 4,096 papers
+and 20,000 citations. Keep the queue paused. The default factory has no durable
+repository and returns 503 after authentication. Before enabling dispatch, connect a
+verified input manifest and transactional lease/result store, then confirm the signed
+token reaches the container intact. Never accept an unsigned forwarded identity.
