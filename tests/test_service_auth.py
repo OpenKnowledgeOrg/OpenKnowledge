@@ -5,6 +5,7 @@ import secrets
 import ssl
 import time
 
+import certifi
 import httpx
 import jwt
 import pytest
@@ -75,7 +76,8 @@ async def test_private_invocation(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OPENSEARCH_CA_PEM", "invalid")
     with pytest.raises(ValueError, match="Invalid OPENSEARCH_CA_PEM"):
         create_app()
-    root = ssl.create_default_context().get_ca_certs(binary_form=True)[0]
+    bundle = ssl.create_default_context(cafile=certifi.where())
+    root = bundle.get_ca_certs(binary_form=True)[0]
     monkeypatch.setenv("OPENSEARCH_CA_PEM", ssl.DER_cert_to_PEM_cert(root))
     config = CallerSettings()
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
