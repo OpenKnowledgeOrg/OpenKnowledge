@@ -1,13 +1,13 @@
-"""Local PostgreSQL adapter for bounded graph tasks. No default connection or dispatch."""
+"""Local PostgreSQL adapter for bounded graph tasks. No default connection or queue."""
 
 from typing import Literal
 from uuid import uuid4
 
-from pydantic import UUID4, AwareDatetime, BaseModel
+from pydantic import UUID4, AwareDatetime, BaseModel, PositiveInt
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from services.graph.main import Attempt
+from services.graph.main import Attempt, Task
 from services.graph.main_path import GraphInput, MainPath
 
 
@@ -16,6 +16,20 @@ class Job(BaseModel, strict=True, frozen=True, extra="forbid"):
     owner_id: UUID4
     expires_at: AwareDatetime
     graph: GraphInput
+
+
+class Dispatch(BaseModel, strict=True, frozen=True, extra="forbid"):
+    job_id: UUID4
+    generation: PositiveInt
+    reservation_id: UUID4
+
+    @property
+    def task_name(self) -> str:
+        return f"graph-{self.job_id.hex}-{self.generation}"
+
+    @property
+    def body(self) -> bytes:
+        return Task(job_id=self.job_id).model_dump_json().encode()
 
 
 async def _lock(connection: AsyncConnection, job_id: UUID4) -> str | None:
@@ -45,6 +59,87 @@ class PostgresRepository:
                     digest=job.graph.fingerprint(),
                 ),
             )
+
+    async def reserve_dispatch(self) -> Dispatch | None:
+        """Reserve one pending enqueue. On uncertain delivery let it retry under the same name."""
+        reservation_id = uuid4()
+        async with self._engine.begin() as connection:
+            pending = await connection.execute(
+                text("""
+                    WITH due AS (
+                        SELECT job_id FROM graph.jobs
+                        WHERE state = 'queued' AND NOT dispatch_acked AND attempts < 3
+                          AND dispatch_due <= statement_timestamp()
+                          AND expires_at > statement_timestamp()
+                        ORDER BY dispatch_due, job_id LIMIT 1 FOR UPDATE SKIP LOCKED
+                    )
+                    UPDATE graph.jobs AS j
+                    SET reservation_id = :reservation,
+                        dispatch_due = statement_timestamp() + interval '30s'
+                    FROM due WHERE j.job_id = due.job_id
+                    RETURNING j.job_id, j.dispatch_generation
+                """),
+                {"reservation": reservation_id},
+            )
+            row = pending.one_or_none()
+            if row is None:
+                return None
+            return Dispatch(
+                job_id=row.job_id, generation=row.dispatch_generation, reservation_id=reservation_id
+            )
+
+    async def acknowledge(self, dispatch: Dispatch) -> bool:
+        """Accept only the live reservation. Allow five minutes for the task to start."""
+        async with self._engine.begin() as connection:
+            if await _lock(connection, dispatch.job_id) != "queued":
+                return False
+            accepted = await connection.execute(
+                text("""
+                    UPDATE graph.jobs SET dispatch_acked = true, reservation_id = NULL,
+                                          dispatch_due = statement_timestamp() + interval '5 min'
+                    WHERE job_id = :job_id AND dispatch_generation = :generation
+                      AND reservation_id = :reservation_id AND dispatch_due > statement_timestamp()
+                      AND expires_at > statement_timestamp()
+                    RETURNING job_id
+                """),
+                dispatch.model_dump(),
+            )
+            return accepted.first() is not None
+
+    async def reconcile(self, *, missing: Dispatch | None = None) -> int:
+        """Recover up to 100 due jobs. Only pass a dispatch confirmed absent from the queue."""
+        async with self._engine.begin() as connection:
+            updated = await connection.execute(
+                text("""
+                    WITH due AS (
+                        SELECT job_id,
+                            CASE WHEN expires_at <= statement_timestamp() THEN 'expired'
+                                 WHEN attempts >= 3 THEN 'failed'
+                                 ELSE 'queued' END AS next_state
+                        FROM graph.jobs
+                        WHERE state IN ('queued', 'running')
+                          AND (expires_at <= statement_timestamp()
+                            OR (state = 'running' AND lease_until <= statement_timestamp())
+                            OR (state = 'queued' AND dispatch_acked AND job_id = :missing_id
+                                AND dispatch_generation = :missing_generation
+                                AND dispatch_due <= statement_timestamp()))
+                        ORDER BY expires_at, job_id LIMIT 100 FOR UPDATE SKIP LOCKED
+                    )
+                    UPDATE graph.jobs AS j
+                    SET state = due.next_state, attempt_id = NULL, lease_until = NULL,
+                        dispatch_generation = dispatch_generation
+                            + CASE WHEN due.next_state = 'queued' THEN 1 ELSE 0 END,
+                        dispatch_due = statement_timestamp(), dispatch_acked = false,
+                        reservation_id = NULL
+                    FROM due WHERE j.job_id = due.job_id
+                    RETURNING j.job_id
+                """),
+                {
+                    "missing_id": missing.job_id if missing else None,
+                    "missing_generation": missing.generation if missing else None,
+                },
+            )
+            return len(updated.all())
 
     async def claim(self, job_id: UUID4) -> Attempt | Literal["unknown", "busy", "terminal"]:
         async with self._engine.begin() as connection:

@@ -90,5 +90,12 @@ and inject `PostgresRepository` with an async SQLAlchemy engine. Each bounded ta
 gets a 30-second lease and at most three claims. Run the database tests with
 `OK_GRAPH_TEST_SOCKET` pointing to a disposable PostgreSQL socket directory.
 Before rollout, separate the schema owner, app and worker roles with column grants.
-Set statement and lock timeouts below the worker deadline. Reconcile expired jobs
-and exhausted leases even if the queue stops retrying.
+Set statement and lock timeouts below the worker deadline. The dispatcher and
+periodic runner still need wiring. Reserve a dispatch, send its stable task name
+and body, then acknowledge creation or `ALREADY_EXISTS`. On uncertain delivery
+retry the same name. An acknowledgement can return false after a claim or a
+new reservation. Leave the newer state intact. Any generation can wake a job,
+but only the current lease holder can publish.
+Run `reconcile()` even when the queue stops retrying. After five minutes, confirm
+the exact task is missing before passing it to reconciliation. A backlog alone
+must never trigger a replacement.

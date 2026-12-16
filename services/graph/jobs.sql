@@ -9,6 +9,11 @@ CREATE TABLE graph.jobs (
     ),
     state text NOT NULL DEFAULT 'queued'
         CHECK (state IN ('queued', 'running', 'succeeded', 'cancelled', 'expired', 'failed')),
+    -- A queued row starts with pending delivery. A reservation never spends a compute attempt.
+    dispatch_generation bigint NOT NULL DEFAULT 1 CHECK (dispatch_generation > 0),
+    reservation_id uuid,
+    dispatch_acked boolean NOT NULL DEFAULT false,
+    dispatch_due timestamptz NOT NULL DEFAULT statement_timestamp(),
     attempts smallint NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 3),
     attempt_id uuid,
     lease_until timestamptz,
@@ -17,6 +22,9 @@ CREATE TABLE graph.jobs (
     CHECK ((state = 'running') = (lease_until IS NOT NULL)),
     CHECK ((state = 'succeeded') = (result_json IS NOT NULL))
 );
+
+CREATE INDEX pending_dispatch ON graph.jobs (dispatch_due, job_id)
+    WHERE state = 'queued' AND NOT dispatch_acked;
 
 CREATE FUNCTION graph.reject_input_update() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN

@@ -12,7 +12,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-from services.graph.main import Attempt, Repository
+from services.graph.main import Attempt, Repository, Task
 from services.graph.main_path import MainPath, main_path
 from services.graph.postgres import Job, PostgresRepository
 from tests.test_graph import graph
@@ -114,6 +114,8 @@ async def test_expired_inputs_cannot_be_extended(engine: AsyncEngine) -> None:
     with pytest.raises(IntegrityError, match="immutable"):
         async with engine.begin() as conn:
             await conn.execute(text("UPDATE graph.jobs SET expires_at = now() + interval '1h'"))
+    assert await jobs.reserve_dispatch() is None
+    assert await jobs.reconcile() == 1
     assert await jobs.claim(job.job_id) == "terminal"
     async with engine.connect() as conn:
         assert await conn.scalar(text("SELECT state FROM graph.jobs")) == "expired"
@@ -132,3 +134,65 @@ async def test_fence_cancelled_job(engine: AsyncEngine) -> None:
     async with engine.connect() as conn:
         row = await conn.execute(text("SELECT state, result_json FROM graph.jobs"))
         assert row.one() == ("cancelled", None)
+
+
+async def test_dispatch_retry_and_lost_delivery(engine: AsyncEngine) -> None:
+    jobs = PostgresRepository(engine)
+    job = new_job()
+    await jobs.insert(job)
+    await engine.dispose()
+    reservations = await asyncio.gather(jobs.reserve_dispatch(), jobs.reserve_dispatch())
+    (first,) = (r for r in reservations if r is not None)
+    assert Task.model_validate_json(first.body).job_id == job.job_id
+
+    # The sender crashed before recording the outcome. No new task name is safe yet.
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE graph.jobs SET dispatch_due = clock_timestamp()"))
+    assert await jobs.reconcile() == 0
+    retry = await jobs.reserve_dispatch()
+    assert retry and retry.task_name == first.task_name and retry.body == first.body
+    assert not await jobs.acknowledge(first)
+    assert await jobs.acknowledge(retry)
+    assert await jobs.reserve_dispatch() is None
+    assert await jobs.reconcile() == 0
+
+    # A backlog alone must not duplicate tasks. Confirm loss for this generation.
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE graph.jobs SET dispatch_due = clock_timestamp()"))
+    assert await jobs.reconcile() == 0
+    assert await jobs.reconcile(missing=retry) == 1
+    replacement = await jobs.reserve_dispatch()
+    assert replacement and replacement.task_name != first.task_name
+    assert replacement.generation == first.generation + 1 and replacement.body == first.body
+    assert not await jobs.acknowledge(retry)
+    assert await jobs.acknowledge(replacement)
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE graph.jobs SET dispatch_due = clock_timestamp()"))
+    assert await jobs.reconcile(missing=retry) == 0
+    assert await jobs.cancel(job.job_id, job.owner_id)
+    assert not await jobs.acknowledge(replacement)
+    assert await jobs.reconcile() == 0
+    assert await jobs.reserve_dispatch() is None
+
+
+async def test_sweep_recovers_worker_loss_without_delivery(engine: AsyncEngine) -> None:
+    jobs = PostgresRepository(engine)
+    job = new_job()
+    await jobs.insert(job)
+    for generation in (1, 2, 3):
+        dispatch = await jobs.reserve_dispatch()
+        assert dispatch and dispatch.generation == generation
+        attempt = await jobs.claim(job.job_id)
+        assert isinstance(attempt, Attempt)
+        assert not await jobs.acknowledge(dispatch)
+        assert await jobs.reconcile() == 0
+        async with engine.begin() as conn:
+            await conn.execute(text("UPDATE graph.jobs SET lease_until = clock_timestamp()"))
+        assert sum(await asyncio.gather(jobs.reconcile(), jobs.reconcile())) == 1
+        assert not await jobs.publish(job.job_id, attempt.attempt_id, main_path(job.graph))
+    assert await jobs.reserve_dispatch() is None
+    async with engine.connect() as conn:
+        row = await conn.execute(
+            text("SELECT state, attempts, dispatch_generation FROM graph.jobs")
+        )
+        assert row.one() == ("failed", 3, 3)
