@@ -28,7 +28,7 @@ jobs:
     timeout-minutes: 15
     strategy:
       matrix:
-        target: [search]
+        target: [search, app]
     env:
       TARGET: ${{ matrix.target }}
     steps:
@@ -41,13 +41,19 @@ jobs:
         run: |
           id=$(docker run -d --read-only --network none --cap-drop ALL --security-opt no-new-privileges "ok-$TARGET:check")
           trap 'docker logs "$id" && docker rm -f "$id" >/dev/null' EXIT
-          docker exec -i "$id" .venv/bin/python - <<'PY'
-          import os
+          docker exec -i "$id" .venv/bin/python - "$TARGET" <<'PY'
+          import os, sys
           from pathlib import Path
           import httpx
 
           assert os.getuid() != 0
-          assert not Path("services/app").exists()
+          target = sys.argv[1]
+          for sibling in {"app", "search"} - {target}:
+              assert not Path("services", sibling).exists()
           with httpx.Client(base_url="http://127.0.0.1:8080", transport=httpx.HTTPTransport(retries=5)) as client:
-              assert client.post("/v1/papers", json={"q": "example"}).status_code == 403
+              if target == "app":
+                  assert client.get("/api/v1/session").json()["mode"] == "disabled"
+                  assert client.get("/api/v1/papers", params={"q": "example"}).status_code == 403
+              else:
+                  assert client.post("/v1/papers", json={"q": "example"}).status_code == 403
           PY

@@ -7,3 +7,4 @@
 !pipelines/pyproject.toml
 !services/*.py
 !services/search/**/*.py
+!services/app/**/*.py

@@ -1,4 +1,4 @@
-# Build from the repository root with --target search.
+# Build from the repository root with --target search or --target app.
 FROM python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS python
 
 FROM ghcr.io/astral-sh/uv:0.13.16@sha256:492bbd8e3e2c99944a4c1d7b27710e89394d969552b744997797029223094c09 AS uv
@@ -23,8 +23,13 @@ COPY services/*.py services/
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 USER 10001:10001
 EXPOSE 8080
-ENTRYPOINT ["/app/.venv/bin/python", "-m", "uvicorn", "--factory", "--host", "0.0.0.0", "--port", "8080", "--no-access-log", "--no-proxy-headers"]
+ENTRYPOINT ["/app/.venv/bin/python", "-m", "uvicorn", "--factory", "--host", "0.0.0.0", "--port", "8080", "--no-access-log"]
 
 FROM runtime AS search
 COPY services/search services/search
-CMD ["services.search.main:create_app"]
+CMD ["--no-proxy-headers", "services.search.main:create_app"]
+
+FROM runtime AS app
+COPY services/app services/app
+ENV FORWARDED_ALLOW_IPS=""
+CMD ["--proxy-headers", "services.app.main:create_app"]

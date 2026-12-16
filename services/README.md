@@ -1,6 +1,7 @@
-# Private paper search
+# Web API and private paper search
 
-Build from the repository root with `docker build -f services/alpha.Dockerfile --target search .`.
+Build from the repository root with `docker build -f services/alpha.Dockerfile --target search .`
+or use `--target app` for the web API.
 Only grant read access to the papers alias. Use `POST /v1/papers` with a JSON search request
 and `GET /v1/papers/{id}` for details. Requests require service authentication. Keep
 credentials separate from user sessions and never enable URL or request-body logging.
@@ -33,3 +34,38 @@ Check inherited invoker and service account impersonation grants too. Route only
 through the public HTTPS load balancer.
 
 The physical index comes from each search hit. Only an explicit `source_release` supplies the release.
+
+## Browser access
+
+`OK_APP_MODE` defaults to `disabled`. Login and protected reads are denied.
+To serve the [web client](https://github.com/OpenKnowledgeOrg/OpenKnowledgeWeb) on the same origin,
+mount its production build read-only under `/app/web` in the app image, or use `web/`
+at the repository root locally. Only mount reviewed public assets. Never use the Pages preview
+build for authenticated requests. For local development, open `http://127.0.0.1:8110/` directly and choose **Dev login**.
+
+```sh
+OK_APP_MODE=dev uv run --locked --only-group services uvicorn services.app.main:create_app --factory --host 127.0.0.1 --port 8110 --no-proxy-headers --no-access-log
+```
+
+Dev requires direct loopback HTTP with a matching numeric host and port. Do not proxy or
+tunnel it. Leave app origin, WorkOS settings and allowlist unset. Search is optional and
+must use a loopback IP in this mode. Keep proxy header handling disabled for dev.
+
+For `OK_APP_MODE=workos`, set `OK_APP_ORIGIN` to the external HTTPS origin. Terminate TLS
+directly or set `FORWARDED_ALLOW_IPS` to the trusted ingress proxy addresses. The image
+defaults to trusting no proxy. Preserve the Host header. Exclude raw request URLs from
+load balancer and service request logs before enabling traffic, including OAuth callbacks.
+Set `WORKOS_CLIENT_ID`, `WORKOS_API_KEY` and the exact `WORKOS_ISSUER` from the environment's
+[AuthKit session configuration](https://workos.com/docs/authkit/sessions). Use the standard
+RS256 access token with `client_id` and no custom audience. Register the app origin plus
+`/api/v1/auth/callback` as the redirect URI and the origin plus `/` as the sign-out URI.
+`OK_ALLOWED_USERS` is a JSON array of invited WorkOS user IDs for that issuer. Empty denies
+everyone. Restart to apply changes. Email never links accounts.
+
+Run **one app instance with one worker**. Opaque cookies refer to in-memory sessions
+(maximum 1,024, eight hours). Restarts lose sessions and pending logins. On each protected
+request the app rechecks account access and the active WorkOS session within the first
+100 sessions. Provider outages deny reads. Logout clears local access first and sends the
+browser to hosted logout even if server revocation fails. Shared transactional storage for
+sessions, refresh rotation and pending logins is required before scaling out. Account
+persistence, libraries and history require separate storage.
