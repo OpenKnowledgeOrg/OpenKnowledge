@@ -2,6 +2,7 @@
 
 import json
 import secrets
+import ssl
 import time
 
 import httpx
@@ -71,6 +72,11 @@ async def test_private_invocation(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OPENSEARCH_URL", "https://store.invalid")
     monkeypatch.setenv("OPENSEARCH_USERNAME", "test")
     monkeypatch.setenv("OPENSEARCH_PASSWORD", secrets.token_urlsafe())
+    monkeypatch.setenv("OPENSEARCH_CA_PEM", "invalid")
+    with pytest.raises(ValueError, match="Invalid OPENSEARCH_CA_PEM"):
+        create_app()
+    root = ssl.create_default_context().get_ca_certs(binary_form=True)[0]
+    monkeypatch.setenv("OPENSEARCH_CA_PEM", ssl.DER_cert_to_PEM_cert(root))
     config = CallerSettings()
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     claims = dict(
@@ -111,8 +117,12 @@ async def test_private_invocation(monkeypatch: pytest.MonkeyPatch) -> None:
     valid = await authorization(config, origin)
     reads = 0
 
-    async def store(req: httpx.Request, *, seconds: int, auth: httpx.Auth) -> bytes:
+    async def store(
+        req: httpx.Request, *, seconds: int, auth: httpx.Auth, tls: ssl.SSLContext
+    ) -> bytes:
         nonlocal reads
+        assert tls.check_hostname and tls.verify_mode == ssl.CERT_REQUIRED
+        assert tls.get_ca_certs(binary_form=True) == [root]
         reads += 1
         return (
             b'{"timed_out":false,"_shards":{"total":1,"successful":1,"failed":0},'

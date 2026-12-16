@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import ssl
 from typing import Self
 
 import httpx
@@ -28,6 +29,20 @@ class Settings(CallerSettings):
     opensearch_url: Origin | None = None
     opensearch_username: str | None = None
     opensearch_password: SecretStr | None = None
+    opensearch_ca_pem: SecretStr | None = None
+
+    def store_tls(self) -> ssl.SSLContext | None:
+        if self.opensearch_ca_pem is None:
+            return None
+        if not self.opensearch_url or self.opensearch_url.scheme != "https":
+            raise ValueError("A store CA requires an HTTPS OpenSearch URL")
+        pem = self.opensearch_ca_pem.get_secret_value()
+        if "PRIVATE KEY" in pem:
+            raise ValueError("Only CA certificates belong in OPENSEARCH_CA_PEM")
+        try:
+            return ssl.create_default_context(cadata=pem)
+        except (ssl.SSLError, ValueError):
+            raise ValueError("Invalid OPENSEARCH_CA_PEM") from None
 
     @model_validator(mode="after")
     def private_search(self) -> Self:
@@ -40,6 +55,7 @@ class Settings(CallerSettings):
 
 
 def routes(config: Settings) -> APIRouter:
+    tls = config.store_tls()
     slots = asyncio.Semaphore(4)
 
     async def authenticate(request: Request) -> None:
@@ -70,7 +86,7 @@ def routes(config: Settings) -> APIRouter:
             auth = httpx.BasicAuth(
                 config.opensearch_username, config.opensearch_password.get_secret_value()
             )
-            payload = await fetch(request, seconds=6, auth=auth)
+            payload = await fetch(request, seconds=6, auth=auth, tls=tls)
             try:
                 reply = Reply.model_validate_json(payload, strict=True)
                 return reply, reply.page(query, interpretation)
