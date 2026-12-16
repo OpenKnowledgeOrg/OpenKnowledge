@@ -89,7 +89,12 @@ For a local rehearsal, apply `services/graph/jobs.sql` once in a fresh `graph` s
 and inject `PostgresRepository` with an async SQLAlchemy engine. Each bounded task
 gets a 30-second lease and at most three claims. Run the database tests with
 `OK_GRAPH_TEST_SOCKET` pointing to a disposable PostgreSQL socket directory.
-Before rollout, separate the schema owner, app and worker roles with column grants.
+For the role rehearsal, use separate NOLOGIN roles `graph_owner`, `graph_app`,
+`graph_worker` and `graph_dispatch`. As `graph_owner`, create the schema and apply
+`jobs.sql` then `grants.sql` in one transaction. Grant each runtime login only
+its matching role. The app still enforces ownership. Workers can read job inputs
+and are trusted to compute correct results for live claims. Verify actual IAM
+memberships and shared database permissions before rollout.
 Set statement and lock timeouts below the worker deadline. The dispatcher and
 periodic runner still need wiring. Reserve a dispatch, send its stable task name
 and body, then acknowledge creation or `ALREADY_EXISTS`. On uncertain delivery

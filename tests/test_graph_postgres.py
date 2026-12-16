@@ -11,7 +11,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 from services.graph import dispatch as sender
 from services.graph.dispatch import CreateTask, GraphQueue, Receipt, sweep_once
@@ -24,34 +24,42 @@ QUEUE = GraphQueue(project_id="graph-test", project_number="123456789", region="
 SCHEMA = (Path(__file__).parents[1] / "services/graph/jobs.sql").read_text()
 
 
-@pytest.fixture
-async def engine() -> AsyncIterator[AsyncEngine]:
+def connect(user: str = "graph_test") -> AsyncEngine:
     directory = os.environ.get("OK_GRAPH_TEST_SOCKET")
     if not directory:
         if os.environ.get("GITHUB_ACTIONS"):
             pytest.fail("CI requires OK_GRAPH_TEST_SOCKET")
         pytest.skip("requires an isolated PostgreSQL Unix socket")
     assert Path(directory).is_absolute() and (Path(directory) / ".s.PGSQL.5432").is_socket()
-    db = create_async_engine(
-        "postgresql+asyncpg://graph_test@/ok_graph_test",
+    return create_async_engine(
+        f"postgresql+asyncpg://{user}@/ok_graph_test",
         connect_args=dict(
             host=directory, port=5432, ssl=False, password=lambda: "", timeout=5, command_timeout=5
         ),
         hide_parameters=True,
     )
+
+
+async def run_script(conn: AsyncConnection, script: str) -> None:
+    # asyncpg accepts multi-statement DDL outside prepared statements.
+    raw = await conn.get_raw_connection()
+    assert raw.driver_connection is not None
+    await raw.driver_connection.execute(script)
+
+
+@pytest.fixture
+async def engine() -> AsyncIterator[AsyncEngine]:
+    db = connect()
     try:
         async with db.begin() as conn:
             await conn.execute(text("CREATE SCHEMA graph"))
-            # asyncpg accepts multi-statement DDL outside prepared statements.
-            raw = await conn.get_raw_connection()
-            assert raw.driver_connection is not None
-            await raw.driver_connection.execute(SCHEMA)
+            await run_script(conn, SCHEMA)
         try:
             yield db
         finally:
             async with db.begin() as conn:
                 await conn.execute(text("DROP TABLE graph.jobs"))
-                await conn.execute(text("DROP FUNCTION graph.reject_input_update()"))
+                await conn.execute(text("DROP FUNCTION graph.reject_job_update()"))
                 await conn.execute(text("DROP SCHEMA graph"))
     finally:
         await db.dispose()
