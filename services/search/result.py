@@ -64,7 +64,7 @@ class Hit(BaseModel):
         count = self.fields.author_count[0] if self.fields.author_count else None
         # v3 added OpenAlex fallback abstracts. Withhold text of unknown provenance.
         origin = s.abstract_source
-        if origin is None and s.contract_version != 3:
+        if origin is None and s.contract_version == 2:
             origin = "s2"
         if not s.abstract or origin not in ("s2", "openalex"):
             origin = None
