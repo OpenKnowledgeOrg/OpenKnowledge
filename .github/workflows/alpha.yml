@@ -1,0 +1,53 @@
+name: Alpha
+
+on:
+  pull_request:
+    paths: &inputs
+      - .github/workflows/alpha.yml
+      - services/**
+      - packages/contracts/**
+      - packages/*/pyproject.toml
+      - pipelines/pyproject.toml
+      - pyproject.toml
+      - uv.lock
+      - .python-version
+  push:
+    branches: [main]
+    paths: *inputs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: alpha-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        target: [search]
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build service image
+        run: docker build -f services/alpha.Dockerfile --target "$TARGET" -t "ok-$TARGET:check" .
+      - name: Check isolated startup, access defaults
+        run: |
+          id=$(docker run -d --read-only --network none --cap-drop ALL --security-opt no-new-privileges "ok-$TARGET:check")
+          trap 'docker logs "$id" && docker rm -f "$id" >/dev/null' EXIT
+          docker exec -i "$id" .venv/bin/python - <<'PY'
+          import os
+          from pathlib import Path
+          import httpx
+
+          assert os.getuid() != 0
+          assert not Path("services/app").exists()
+          with httpx.Client(base_url="http://127.0.0.1:8080", transport=httpx.HTTPTransport(retries=5)) as client:
+              assert client.post("/v1/papers", json={"q": "example"}).status_code == 403
+          PY

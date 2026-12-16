@@ -1,0 +1,103 @@
+"""Shared HTTP boundaries. Never relay an upstream body, URL or exception."""
+
+import asyncio
+from secrets import compare_digest
+from typing import Annotated
+
+import httpx
+from fastapi import FastAPI, Request, Response
+from fastapi.exceptions import RequestValidationError
+from pydantic import AfterValidator, HttpUrl, SecretStr
+from starlette.exceptions import HTTPException
+
+from services.observability import configure_logging, failure, observe
+
+
+def _origin(url: HttpUrl) -> HttpUrl:
+    if (
+        url.username
+        or url.password
+        or url.path != "/"
+        or url.query is not None
+        or url.fragment is not None
+        or not url.port
+        or (url.scheme != "https" and url.host not in {"localhost", "127.0.0.1", "[::1]"})
+    ):
+        raise ValueError("expected an HTTPS origin or loopback HTTP")
+    return url
+
+
+Origin = Annotated[HttpUrl, AfterValidator(_origin)]
+
+
+def _token(secret: SecretStr) -> SecretStr:
+    value = secret.get_secret_value()
+    if not value.isascii() or not value.isprintable() or " " in value:
+        raise ValueError("expected an ASCII token without whitespace")
+    return secret
+
+
+Token = Annotated[SecretStr, AfterValidator(_token)]
+
+
+def matches(expected: SecretStr | None, supplied: str) -> bool:
+    value = expected.get_secret_value() if expected else ""
+    return bool(value.strip()) and compare_digest(value.encode(), supplied.encode())
+
+
+class Problem(Exception):
+    def __init__(self, status: int, code: str) -> None:
+        self.status = status
+        self.code = code
+
+
+def api(name: str) -> FastAPI:
+    configure_logging()
+    # Never reflect callback codes or private queries into slash-correction redirects.
+    app = FastAPI(title=name, openapi_url=None, redirect_slashes=False)
+    app.middleware("http")(observe)
+
+    @app.exception_handler(Problem)
+    @app.exception_handler(RequestValidationError)
+    @app.exception_handler(HTTPException)
+    async def error(request: Request, exc: Exception) -> Response:
+        if isinstance(exc, Problem):
+            return failure(request, exc.status, exc.code)
+        if isinstance(exc, HTTPException):
+            return failure(
+                request, exc.status_code, "not_found" if exc.status_code == 404 else "http_error"
+            )
+        return failure(request, 400, "invalid_parameter")
+
+    return app
+
+
+async def fetch(
+    request: httpx.Request, *, seconds: int, internal: bool = False, auth: httpx.Auth | None = None
+) -> bytes:
+    """One attempt with a wall-clock deadline and bounded, uncompressed input."""
+    try:
+        async with (
+            asyncio.timeout(seconds),
+            httpx.AsyncClient(trust_env=False, timeout=seconds) as client,
+        ):
+            request.headers["Accept-Encoding"] = "identity"
+            response = await client.send(request, stream=True, auth=auth)
+            if internal and response.status_code in (400, 429, 504):
+                code = {400: "invalid_identifier", 429: "rate_limited", 504: "upstream_timeout"}
+                raise Problem(response.status_code, code[response.status_code])
+            if (
+                response.status_code != 200
+                or response.headers.get("content-encoding", "identity") != "identity"
+            ):
+                raise Problem(503, "upstream_unavailable")
+            content = bytearray()
+            async for chunk in response.aiter_raw():
+                if len(content) + len(chunk) > 2 * 1024 * 1024:
+                    raise Problem(503, "upstream_unavailable")
+                content.extend(chunk)
+            return bytes(content)
+    except (TimeoutError, httpx.TimeoutException):
+        raise Problem(504, "upstream_timeout") from None
+    except httpx.HTTPError:
+        raise Problem(503, "upstream_unavailable") from None

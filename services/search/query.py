@@ -1,0 +1,177 @@
+"""DevTool's default paper and topic policies, without caller-controlled ranking or scripts."""
+
+import re
+from urllib.parse import unquote
+
+from pydantic import JsonValue
+
+from openknowledge_contracts.api import Flow, Identifier, SearchRequest
+from services.http import Problem
+
+_PREFIXES: dict[str, Identifier] = {
+    "doi": "DOI",
+    "arxiv": "ArXiv",
+    "pubmed": "PubMed",
+    "pmid": "PubMed",
+    "pubmedcentral": "PubMedCentral",
+    "pmc": "PubMedCentral",
+    "mag": "MAG",
+    "acl": "ACL",
+    "dblp": "DBLP",
+    "corpusid": "corpusid",
+}
+_CITATION_PRIOR = (
+    "double c = doc['citationcount'].size() == 0 ? 0.0 : "
+    "Math.max(0.0, (double) doc['citationcount'].value); "
+    "return 1.0 + 0.5 * (c / (c + 100.0));"
+)
+
+
+def identifier(q: str) -> tuple[Identifier, str] | None:
+    # The inspector links should round-trip as exact lookups, without fetching the URLs.
+    if match := re.fullmatch(r"https?://arxiv\.org/abs/([^?#\s]+?)/?", q, re.I):
+        return "ArXiv", match[1]
+    if match := re.fullmatch(r"https?://pubmed\.ncbi\.nlm\.nih\.gov/([0-9]+)/?", q, re.I):
+        return "PubMed", match[1]
+    prefix, _, value = q.partition(":")
+    kind = _PREFIXES.get(prefix.lower()) if ":" in q else None
+    doi = re.match(r"^https?://(?:dx\.)?doi\.org/", q, re.I)
+    if doi:
+        kind, value = "DOI", q[doi.end() :]
+    elif re.fullmatch(r"10\.\d{4,9}/\S+", q):
+        kind, value = "DOI", q
+    if kind is None:
+        return None
+    if kind == "DOI":
+        value = unquote(value)
+        if match := re.fullmatch(r"10\.48550/arxiv\.(\S+)", value.strip(), re.I):
+            return "ArXiv", match[1]
+    value = value.strip()
+    if not value or not value.isprintable():
+        raise Problem(400, "invalid_identifier")
+    return kind, value
+
+
+def _term(kind: Identifier, value: str, boost: int = 50) -> JsonValue:
+    field = "corpusid" if kind == "corpusid" else f"externalids.{kind}"
+    return {"term": {field: {"value": value, "case_insensitive": True, "boost": boost}}}
+
+
+def build_query(request: SearchRequest) -> tuple[Flow | Identifier, dict[str, JsonValue]]:
+    q = request.q
+    filters: list[JsonValue] = []
+    for field, low, high in (
+        ("year", request.year_from, request.year_to),
+        ("citationcount", request.citation_min, request.citation_max),
+    ):
+        bounds: dict[str, JsonValue] = {}
+        if low is not None:
+            bounds["gte"] = low
+        if high is not None:
+            bounds["lte"] = high
+        if bounds:
+            filters.append({"range": {field: bounds}})
+    if request.open_access is not None:
+        filters.append({"term": {"isopenaccess": request.open_access}})
+
+    exact = identifier(q)
+    clauses: list[JsonValue]
+    if exact:
+        clauses = [_term(*exact)]
+    else:
+        if request.flow == "topic":
+            clauses = [
+                {
+                    "multi_match": {
+                        "query": q,
+                        "type": "most_fields",
+                        "fields": ["title", "tldr", "abstract"],
+                        "minimum_should_match": "1",
+                    }
+                }
+            ]
+        else:
+            clauses = [
+                {
+                    "multi_match": {
+                        "query": q,
+                        "type": "best_fields",
+                        "fields": [
+                            "title^5",
+                            "title.exact^5",
+                            "tldr^2",
+                            "abstract",
+                            "authors.name^3",
+                        ],
+                        "fuzziness": "AUTO",
+                        "prefix_length": 1,
+                        "max_expansions": 25,
+                        "minimum_should_match": "1",
+                    }
+                },
+                {"match_phrase": {"title": {"query": q, "boost": 8}}},
+            ]
+        if not any(c.isspace() for c in q):
+            for kind in dict.fromkeys(_PREFIXES.values()):
+                if kind not in ("DOI", "corpusid"):
+                    clauses.append(_term(kind, q, 20))
+            if q.isascii() and q.isdigit():
+                clauses.append(_term("corpusid", q))
+
+    query: JsonValue = {"bool": {"should": clauses, "minimum_should_match": 1, "filter": filters}}
+    sort: JsonValue = {"_score": "desc"}
+    if request.sort != "relevance":
+        field = "year" if request.sort == "year_desc" else "citationcount"
+        sort = {field: {"order": "desc", "missing": "_last"}}
+    elif not exact and request.flow == "paper":
+        query = {
+            "function_score": {
+                "query": query,
+                "script_score": {"script": {"source": _CITATION_PRIOR}},
+                "boost_mode": "multiply",
+            }
+        }
+
+    # Limit large author lists in the store, before they cross the wire.
+    return exact[0] if exact else request.flow, {
+        "query": query,
+        "from": request.offset,
+        "size": request.limit,
+        "timeout": "4s",
+        "sort": [sort, {"corpusid": "asc"}],
+        "track_total_hits": 1000,
+        "_source": {
+            "includes": [
+                "corpusid",
+                "contract_version",
+                "title",
+                "referencecount",
+                "abstract",
+                "abstract_source",
+                "tldr",
+                "venue",
+                "year",
+                "citationcount",
+                "isopenaccess",
+                "externalids.DOI",
+                "externalids.ArXiv",
+                "externalids.PubMed",
+                "source_release",
+            ]
+        },
+        "script_fields": {
+            "authors": {
+                "script": {
+                    "source": (
+                        "def a = params._source.authors; "
+                        "return a == null || a.size() <= 5 ? a : a.subList(0, 5)"
+                    )
+                }
+            },
+            "author_count": {
+                "script": {
+                    "source": ("def a = params._source.authors; return a == null ? null : a.size()")
+                }
+            },
+        },
+    }
