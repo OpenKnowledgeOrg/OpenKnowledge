@@ -3,6 +3,7 @@ import json
 import pytest
 from pydantic import ValidationError
 
+from openknowledge_contracts.sources import SOURCES
 from openknowledge_core.ingestion.consumers import ArchiveConsumer, ConsumeBase
 from openknowledge_core.ingestion.fulltext import LookupRequest, lookup, metadata
 from packages.core.tests.test_consumers import FULLTEXT, TrackedStore, completed
@@ -14,7 +15,10 @@ async def test_lookup_retains_lineage_and_restricts_even_reported_ccby() -> None
     store = TrackedStore()
     paper = {**FULLTEXT, "openaccessinfo": {"license": "CCBY", "status": "GREEN"}}
     await completed(command, store, gz((json.dumps(paper) + "\n").encode()))
-    result = await lookup(ArchiveConsumer(store).stream(command), LookupRequest(corpusid=12))
+    result = await lookup(
+        ArchiveConsumer(store, SOURCES["semantic-scholar"]).stream(command),
+        LookupRequest(corpusid=12),
+    )
     assert result.status == "found" and result.metadata is not None
     item = result.metadata
     assert item.source.object_ref.generation > 0 and item.source.line == 1
@@ -33,10 +37,14 @@ async def test_lookup_distinguishes_budget_from_stream_absence() -> None:
     store = TrackedStore()
     await completed(command, store, gz((json.dumps(FULLTEXT) + "\n").encode()) * 2)
     limited = await lookup(
-        ArchiveConsumer(store).stream(command), LookupRequest(corpusid=99, max_records=1)
+        ArchiveConsumer(store, SOURCES["semantic-scholar"]).stream(command),
+        LookupRequest(corpusid=99, max_records=1),
     )
     assert limited.status == "scan-limit-reached" and limited.scanned == 1
-    absent = await lookup(ArchiveConsumer(store).stream(command), LookupRequest(corpusid=99))
+    absent = await lookup(
+        ArchiveConsumer(store, SOURCES["semantic-scholar"]).stream(command),
+        LookupRequest(corpusid=99),
+    )
     assert absent.status == "absent-in-stream" and absent.scanned == 2
     assert store.closed == 2
 
@@ -46,7 +54,7 @@ async def test_empty_text_and_unknown_license_are_explicit() -> None:
     store = TrackedStore()
     paper = {**FULLTEXT, "body": {"text": "  "}, "openaccessinfo": {"license": 42}}
     await completed(command, store, gz((json.dumps(paper) + "\n").encode()))
-    rows = ArchiveConsumer(store).stream(command)
+    rows = ArchiveConsumer(store, SOURCES["semantic-scholar"]).stream(command)
     try:
         item = metadata(await anext(rows))
     finally:
@@ -67,8 +75,14 @@ async def test_upstream_prefix_exhaustion_is_only_absence_in_supplied_stream() -
     other = {**FULLTEXT, "corpusid": 99}
     data = (json.dumps(FULLTEXT) + "\n" + json.dumps(other) + "\n").encode()
     await completed(command, store, gz(data))
-    result = await lookup(ArchiveConsumer(store).stream(command), LookupRequest(corpusid=99))
+    result = await lookup(
+        ArchiveConsumer(store, SOURCES["semantic-scholar"]).stream(command),
+        LookupRequest(corpusid=99),
+    )
     assert result.status == "absent-in-stream" and result.scanned == 1
     whole = command.model_copy(update={"max_records": None})
-    found = await lookup(ArchiveConsumer(store).stream(whole), LookupRequest(corpusid=99))
+    found = await lookup(
+        ArchiveConsumer(store, SOURCES["semantic-scholar"]).stream(whole),
+        LookupRequest(corpusid=99),
+    )
     assert found.metadata is not None and found.metadata.source.line == 2

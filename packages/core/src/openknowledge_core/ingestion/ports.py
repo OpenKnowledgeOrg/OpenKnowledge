@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
+from pathlib import Path
 from typing import Literal, Protocol
+from uuid import UUID
 
 from openknowledge_contracts.datasets import DatasetName, ReleaseId, ReleaseMetadata
 from openknowledge_contracts.manifests import ManifestEntry, ObjectPath, ObjectRef, Producer
-from openknowledge_core.ingestion.citation_edges import BuildCitationEdgesResult
 from openknowledge_core.ingestion.families import ArchiveFamily
 from openknowledge_core.ingestion.measurement import LoadSnapshot
 from openknowledge_core.ingestion.models import (
@@ -19,14 +20,17 @@ from openknowledge_core.ingestion.models import (
     DiffChain,
     Duplicates,
     JobOutcome,
+    LiveTable,
     LoadObject,
     LoadRecord,
     PreparedLoad,
+    ReleaseDocument,
     ShardJob,
     ShardLink,
     StoredObject,
     TableState,
 )
+from openknowledge_core.ingestion.read_tables import BuildReadTablesResult
 
 
 class ReleaseCatalog(Protocol):
@@ -34,6 +38,10 @@ class ReleaseCatalog(Protocol):
 
     async def resolve_release(self, selector: ReleaseId | Literal["latest"]) -> ReleaseMetadata:
         """Resolves ``latest`` to the explicit release id it stands for."""
+        ...
+
+    async def release_documents(self, release_id: ReleaseId) -> tuple[ReleaseDocument, ...]:
+        """Files the source publishes about the release itself, to be archived verbatim."""
         ...
 
     async def list_dataset(self, release_id: ReleaseId, dataset: DatasetName) -> DatasetListing:
@@ -80,6 +88,34 @@ class ArtifactStore(Protocol):
 class TableLoader(Protocol):
     async def table(self, dataset: DatasetName) -> TableState: ...
 
+    async def receipts(
+        self, table: TableState, release: ReleaseId, *, prefix: str
+    ) -> Mapping[str, LoadRecord]:
+        """The receipt of each object of ``release`` archived under ``prefix``, by object."""
+        ...
+
+    async def stage(self, table: TableState, release: ReleaseId) -> TableState:
+        """The empty staging copy of a staged table, or the one a run of ``release`` left.
+
+        Raises TableRejected where the database cannot exchange tables.
+        """
+        ...
+
+    async def swap(self, table: TableState) -> None:
+        """Exchange the staging copy ``table`` loaded with the live table, then drop the old one.
+
+        Given the live table, it only drops a staging copy left behind.
+        """
+        ...
+
+    async def drop_leftover(self, table: TableState, held: ReleaseId) -> None:
+        """Drop a staging copy of a staged table that holds no release newer than ``held``.
+
+        A crash between the swap and its drop leaves the old release there; a copy of a newer
+        release is a load to resume.
+        """
+        ...
+
     async def loaded(
         self, dataset: DatasetName, source_object: ObjectPath
     ) -> LoadRecord | None: ...
@@ -90,7 +126,11 @@ class TableLoader(Protocol):
 
     async def record(self, record: LoadRecord) -> None: ...
 
-    async def live_rows(self, dataset: DatasetName, release: ReleaseId) -> int: ...
+    async def live_rows(self, table: TableState, release: ReleaseId) -> int: ...
+
+    async def broken_indexes(self, table: TableState, release: ReleaseId) -> int:
+        """Live rows of ``release`` whose abstract index was unreadable and loaded empty."""
+        ...
 
     async def duplicates(self, dataset: DatasetName, objects: Sequence[ObjectPath]) -> Duplicates:
         """Keys that repeat across the objects, which are read again."""
@@ -102,10 +142,21 @@ class TableLoader(Protocol):
 
 
 class AppliedReleases(Protocol):
+    async def took(self, target: str, target_uuid: UUID, release: ReleaseId) -> bool: ...
+
+    async def rebased(
+        self, target: str, target_uuid: UUID, after: ReleaseId, through: ReleaseId
+    ) -> bool:
+        """Whether the table took a base release in ``(after, through]``."""
+        ...
+
     async def record(self, applied: AppliedRelease) -> None: ...
 
-    async def latest(self, target: str) -> AppliedRelease | None:
-        """The last release recorded for the table, whatever UUID it had then."""
+    async def latest(self, target: str, target_uuid: UUID | None = None) -> AppliedRelease | None:
+        """The last release recorded for the table, whatever UUID it had then.
+
+        With ``target_uuid``, the last one recorded under that UUID.
+        """
         ...
 
 
@@ -139,7 +190,45 @@ class LoadTelemetry(Protocol):
     async def snapshot(self, dataset: DatasetName) -> LoadSnapshot: ...
 
 
-class CitationEdges(Protocol):
+class ReadTables(Protocol):
+    async def is_current(self, releases: Mapping[str, ReleaseId]) -> bool:
+        """All live read tables have markers for their source releases and UUIDs."""
+        ...
+
+    async def reclaim(self) -> None:
+        """Drop the staging copies a failed or interrupted build left behind."""
+        ...
+
     async def build(
-        self, producer: Producer, clock: Callable[[], datetime]
-    ) -> BuildCitationEdgesResult: ...
+        self, producer: Producer, clock: Callable[[], datetime], *, full: bool = False
+    ) -> BuildReadTablesResult:
+        """Bring the read tables current, in place from diffs when possible, else rebuilt."""
+        ...
+
+
+class ExportGuardSource(Protocol):
+    """What a ClickHouse export checks before and after it reads, so it never mixes loads."""
+
+    async def live_tables(self) -> dict[str, LiveTable]:
+        """Each table the export reads, by name; a swap changes its UUID, a write its block."""
+        ...
+
+    async def running_writes(self) -> list[str]:
+        """Running write query IDs, and unfinished mutations on the tables the export reads."""
+        ...
+
+    async def newest_papers_release(self) -> ReleaseId | None:
+        """The newest ``source_release`` stored in ``papers``, deletion tombstones included."""
+        ...
+
+    async def pending_deltas(self) -> list[str]:
+        """Kept read-table delta tables still present from an unfinished in-place update."""
+        ...
+
+
+class PartStore(ArtifactStore, Protocol):
+    async def replace_file(
+        self, path: ObjectPath, file: Path, *, content_type: str
+    ) -> StoredObject:
+        """Upload a local file, replacing any object at ``path``."""
+        ...

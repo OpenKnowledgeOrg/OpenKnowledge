@@ -10,6 +10,7 @@ from openknowledge_contracts.tables.s2 import CONTRACTS
 from openknowledge_core.ingestion.archive_progress import HashedRef
 from openknowledge_core.ingestion.commands import DownloadDataset
 from openknowledge_core.ingestion.errors import IngestionError
+from openknowledge_core.ingestion.read_tables import BuildReadTablesResult
 
 CORE_ORDER = (
     "papers",
@@ -61,19 +62,21 @@ class DatasetSyncResult(BaseModel):
 
 class SyncResult(BaseModel):
     datasets: list[DatasetSyncResult] = Field(default_factory=lambda: [])
+    read_tables: BuildReadTablesResult | None = None
+    read_tables_failure: str | None = None
 
 
 class SyncIncomplete(IngestionError):
     def __init__(self, result: SyncResult) -> None:
         self.result = result
-        super().__init__(
-            "S2 sync incomplete: "
-            + "; ".join(
-                f"{item.dataset}: {item.reason or item.outcome}"
-                for item in result.datasets
-                if item.outcome in ("failed", "needs_base")
-            )
-        )
+        failures = [
+            f"{item.dataset}: {item.reason or item.outcome}"
+            for item in result.datasets
+            if item.outcome in ("failed", "needs_base")
+        ]
+        if result.read_tables_failure is not None:
+            failures.append(f"read tables: {result.read_tables_failure}")
+        super().__init__("S2 sync incomplete: " + "; ".join(failures))
 
 
 def guard_diff(base: DatasetManifest, dataset: str, diff_bytes: int) -> None:

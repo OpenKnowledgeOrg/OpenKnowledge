@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 from pydantic import SecretStr
 
-from openknowledge_contracts.datasets import DatasetSummary, ReleaseMetadata, ShardRef
+from openknowledge_contracts.datasets import DatasetSummary, ReleaseId, ReleaseMetadata, ShardRef
 from openknowledge_contracts.manifests import ObjectPath, ObjectRef, Producer
 from openknowledge_contracts.tables.contract import UpdateMode
+from openknowledge_core.embeddings import ConvertJob
 from openknowledge_core.ingestion.commands import DownloadDataset, DownloadDiff, DownloadShard
 from openknowledge_core.ingestion.errors import (
     IncompleteTransfer,
@@ -36,6 +41,7 @@ from openknowledge_core.ingestion.models import (
     LoadObject,
     LoadRecord,
     Operation,
+    ReleaseDocument,
     ShardJob,
     ShardLink,
     StoredObject,
@@ -45,6 +51,7 @@ from openknowledge_core.ingestion.service import DownloadDatasetService
 from openknowledge_core.search.errors import BulkRefused
 from openknowledge_core.search.models import (
     AbstractRow,
+    BestAbstractRow,
     BulkOperation,
     DeleteDocument,
     PaperRow,
@@ -62,6 +69,13 @@ STEP = 1000
 
 def gz(payload: bytes) -> bytes:
     return gzip.compress(payload, mtime=0)
+
+
+def parquet(rows: int, row_group_size: int | None = None) -> bytes:
+    sink = pa.BufferOutputStream()
+    table = pa.table({"id": [f"https://openalex.org/W{i}" for i in range(1, rows + 1)]})  # pyright: ignore[reportUnknownMemberType]
+    pq.write_table(table, sink, row_group_size=row_group_size)  # pyright: ignore[reportUnknownMemberType]
+    return sink.getvalue().to_pybytes()
 
 
 PAPERS = {"part-0.gz": gz(b'{"id": 1}\n'), "part-1.gz": gz(b'{"id": 2}\n' * 50)}
@@ -107,6 +121,7 @@ class FakeSource:
     def __init__(self) -> None:
         self.releases = [RELEASE]
         self.files: dict[str, dict[str, bytes]] = {}
+        self.documents: tuple[ReleaseDocument, ...] = ()
         self.readme = "Terms of use for the release."
         self.listings = 0
         self.resolved: list[str] = []
@@ -115,6 +130,8 @@ class FakeSource:
         self.unavailable: list[str] = []
         self.cut: set[str] = set()
         self.declared: dict[str, int | None] = {}
+        self.records: dict[str, int] = {}
+        self.sizes: dict[str, int] = {}
         self.reorder = False
         self.diffs: dict[str, list[tuple[str, str, list[str], list[str]]]] = {}
         self.diff_files: dict[str, bytes] = {}
@@ -148,6 +165,9 @@ class FakeSource:
             }
         )
 
+    async def release_documents(self, release_id: str) -> tuple[ReleaseDocument, ...]:
+        return self.documents
+
     async def list_dataset(self, release_id: str, dataset: str) -> DatasetListing:
         self.listings += 1
         names = list(self.files[dataset])
@@ -160,6 +180,8 @@ class FakeSource:
                     f"https://files.test{shard_ref(dataset, name).source_path}"
                     f"?AWSAccessKeyId=AKIAFAKE&Signature=secret{self.listings}"
                 ),
+                size=self.sizes.get(name),
+                records=self.records.get(name),
             )
             for name in names
         )
@@ -207,10 +229,10 @@ class FakeSource:
         if shard.file_name in self.unavailable:
             self.unavailable.remove(shard.file_name)
             raise SourceUnavailable(f"HTTP 503 from https://files.test{shard.source_path}")
-        dataset = shard.source_path.split("/")[-2]
         data = self.diff_files.get(shard.source_path)
         if data is None:
-            data = self.files[dataset][shard.file_name]
+            dataset, name = shard.source_path.removeprefix(f"/staging/{RELEASE}/").split("/", 1)
+            data = self.files[dataset][name]
         size = self.declared.get(shard.file_name, len(data))
         return ByteStream(expected_size=size, chunks=self._chunks(shard.file_name, data))
 
@@ -224,7 +246,9 @@ class FakeSource:
 
 
 def shard_ref(dataset: str, name: str) -> ShardRef:
-    return ShardRef(source_path=f"/staging/{RELEASE}/{dataset}/{name}", file_name=name)
+    return ShardRef(
+        source_path=f"/staging/{RELEASE}/{dataset}/{name}", file_name=name.rsplit("/", 1)[-1]
+    )
 
 
 def diff_ref(part: str, old: str, new: str, dataset: str, name: str) -> ShardRef:
@@ -314,6 +338,13 @@ class FakeStore:
         self.content_types[str(path)] = content_type
         return self._stored(path)
 
+    async def replace_file(
+        self, path: ObjectPath, file: Path, *, content_type: str
+    ) -> StoredObject:
+        self.put(path, await asyncio.to_thread(file.read_bytes))
+        self.content_types[str(path)] = content_type
+        return self._stored(path)
+
     async def open_read(self, ref: ObjectRef) -> ByteStream:
         stored = self.objects.get(str(ref.path))
         if stored is None or stored.generation != ref.generation:
@@ -330,14 +361,20 @@ class FakeStore:
 
 
 class FakeTables:
-    """ClickHouse as the loader sees it, counting rows per object."""
+    """ClickHouse as the loader sees it, counting rows per object.
 
-    def __init__(self, store: FakeStore) -> None:
+    A ``staged`` table loads into a staging copy, which holds ``staging_rows`` of
+    ``staging_release`` under ``staging_uuid`` until it is swapped in.
+    """
+
+    def __init__(self, store: FakeStore, archive: dict[str, str] | None = None) -> None:
         self.store = store
+        self.archive = archive or {}
         self.uuid = UUID(int=1)
         self.updates: UpdateMode = "diffs"
+        self.load_sql = "0" * 64
         self.rows: dict[str, int] = {}
-        self.records: dict[str, LoadRecord] = {}
+        self.records: dict[tuple[str, str], LoadRecord] = {}
         self.loads: list[str] = []
         self.operations: list[Operation] = []
         self.failures: list[IngestionError] = []
@@ -346,38 +383,101 @@ class FakeTables:
         self.found = Duplicates(identical_rows=0, conflicting_keys=0, examples=())
         self.scanned: list[str] = []
         self.flagged = 0
+        self.broken = 0
         self.marked: list[str] = []
+        self.keys: set[str] = set()
+        self.staged = False
+        self.staging_uuid: UUID | None = None
+        self.staging_release: str | None = None
+        self.staging_rows: dict[str, int] = {}
+        self.copies = 0
+        self.swaps = 0
 
     async def table(self, dataset: str) -> TableState:
         return TableState(
             name=dataset,
+            into=dataset,
+            staged=self.staged,
+            dataset=dataset,
+            archive=self.archive.get(dataset, dataset),
             uuid=self.uuid,
             has_rows=bool(self.rows),
-            load_sql_sha256="0" * 64,
+            load_sql_sha256=self.load_sql,
             delete_sql_sha256="1" * 64,
             updates=self.updates,
         )
 
+    async def receipts(
+        self, table: TableState, release: str, *, prefix: str
+    ) -> dict[str, LoadRecord]:
+        return {
+            record.source_object: record
+            for record in self.records.values()
+            if record.target == table.name and record.source_release == release
+        }
+
+    async def stage(self, table: TableState, release: str) -> TableState:
+        if self.staging_uuid is None or self.staging_release != release:
+            self.copies += 1
+            self.staging_uuid = UUID(int=100 + self.copies)
+            self.staging_release, self.staging_rows = release, {}
+        return table.model_copy(
+            update={
+                "into": f"{table.name}_staging",
+                "uuid": self.staging_uuid,
+                "has_rows": bool(self.staging_rows),
+            }
+        )
+
+    async def swap(self, table: TableState) -> None:
+        if table.into != table.name:
+            assert self.staging_uuid == table.uuid
+            self.uuid, self.rows = table.uuid, self.staging_rows
+        self.swaps += 1
+        self.staging_uuid, self.staging_release, self.staging_rows = None, None, {}
+
+    async def drop_leftover(self, table: TableState, held: str) -> None:
+        if self.staging_release is None or self.staging_release <= held:
+            self.staging_uuid, self.staging_release, self.staging_rows = None, None, {}
+
+    def _into(self, table: str) -> dict[str, int]:
+        return self.staging_rows if table.endswith("_staging") else self.rows
+
     async def loaded(self, dataset: str, source_object: ObjectPath) -> LoadRecord | None:
-        return self.records.get(str(source_object))
+        self.keys.add(dataset)
+        return self.records.get((dataset, str(source_object)))
 
     async def load(self, request: LoadObject) -> int:
+        self.keys.add(request.dataset)
         path = request.object_ref.path
         self.loads.append(path.name.rsplit("/", 1)[-1])
         self.operations.append(request.operation)
         if self.failures:
             raise self.failures.pop(0)
-        lines = gzip.decompress(self.store.data(path)).count(b"\n")
-        self.rows[str(path)] = lines - self.short_by
-        return self.rows[str(path)]
+        data = self.store.data(path)
+        if path.name.endswith(".parquet"):
+            rows = pq.read_metadata(pa.BufferReader(data)).num_rows  # pyright: ignore[reportUnknownMemberType]
+        else:
+            rows = gzip.decompress(data).count(b"\n")
+        into = self._into(request.into)
+        into[f"{request.dataset}:{path}"] = rows - self.short_by
+        return into[f"{request.dataset}:{path}"]
 
     async def record(self, record: LoadRecord) -> None:
-        self.records[record.source_object] = record
+        self.records[(record.target, record.source_object)] = record
 
-    async def live_rows(self, dataset: str, release: str) -> int:
-        return sum(self.rows.values()) - self.collapsed
+    async def live_rows(self, table: TableState, release: str) -> int:
+        self.keys.add(table.dataset)
+        found = self._into(table.into).items()
+        return sum(count for key, count in found if key.startswith(f"{table.dataset}:")) - (
+            self.collapsed
+        )
+
+    async def broken_indexes(self, table: TableState, release: str) -> int:
+        return self.broken
 
     async def duplicates(self, dataset: str, objects: Sequence[ObjectPath]) -> Duplicates:
+        self.keys.add(dataset)
         self.scanned = [path.name.rsplit("/", 1)[-1] for path in objects]
         return self.found
 
@@ -395,8 +495,34 @@ class FakeApplied:
     async def record(self, applied: AppliedRelease) -> None:
         self.records.append(applied)
 
-    async def latest(self, target: str) -> AppliedRelease | None:
-        return next((found for found in reversed(self.records) if found.target == target), None)
+    async def took(self, target: str, target_uuid: UUID, release: ReleaseId) -> bool:
+        return any(
+            record.target == target
+            and record.target_uuid == target_uuid
+            and record.release == release
+            for record in self.records
+        )
+
+    async def rebased(
+        self, target: str, target_uuid: UUID, after: ReleaseId, through: ReleaseId
+    ) -> bool:
+        return any(
+            record.target == target
+            and record.target_uuid == target_uuid
+            and record.from_release is None
+            and after < record.release <= through
+            for record in self.records
+        )
+
+    async def latest(self, target: str, target_uuid: UUID | None = None) -> AppliedRelease | None:
+        return next(
+            (
+                found
+                for found in reversed(self.records)
+                if found.target == target and target_uuid in (None, found.target_uuid)
+            ),
+            None,
+        )
 
 
 class FakeJobs:
@@ -412,6 +538,7 @@ class FakeJobs:
         self.left: dict[str, bool] = {}
         self.deleted: list[str] = []
         self.waited: list[str] = []
+        self.converts: list[ConvertJob] = []
 
     async def running(self, family: ArchiveFamily = ArchiveFamily.CORE) -> dict[str, bool]:
         self.family = family
@@ -444,6 +571,12 @@ class FakeJobs:
             )
         name = f"job-{len(self.submitted)}"
         self.outcomes[name] = outcome
+        return name
+
+    async def submit_convert(self, job: ConvertJob) -> str:
+        self.converts.append(job)
+        name = f"convert-{len(self.converts)}"
+        self.outcomes[name] = JobOutcome.SUCCEEDED
         return name
 
     async def wait(self, name: str) -> JobOutcome:
@@ -484,6 +617,14 @@ class FakeSearchSource:
 class FakeSearchSink:
     """An index per name, keeping each id's latest version and its source, or None once deleted."""
 
+    target: str | None = None
+
+    async def alias_target(self, alias: str) -> str | None:
+        return self.target
+
+    async def switch_alias(self, alias: str, index: str) -> None:
+        self.target = index
+
     def __init__(self) -> None:
         self.indices: dict[str, dict[str, tuple[int, dict[str, Any] | None]]] = {}
         self.created: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
@@ -522,9 +663,6 @@ class FakeSearchSink:
     async def refresh(self, index: str) -> None:
         self.refreshed.append(index)
 
-    async def count(self, index: str) -> int:
-        return sum(1 for _, source in self.indices[index].values() if source is not None)
-
 
 def paper_row(corpusid: int, version: int, **values: Any) -> PaperRow:  # noqa: ANN401
     """A live ``papers`` row at ``version`` with ``values`` over the defaults."""
@@ -539,16 +677,21 @@ def paper_row(corpusid: int, version: int, **values: Any) -> PaperRow:  # noqa: 
     )
 
 
-def abstract_row(corpusid: int, version: int, text: str = "A synthetic abstract.") -> AbstractRow:
-    return AbstractRow(
-        corpusid=corpusid, version=version, source_release=RELEASE, is_deleted=False, abstract=text
-    )
+def abstract_row(corpusid: int, version: int) -> AbstractRow:
+    return AbstractRow(corpusid=corpusid, version=version, source_release=RELEASE, is_deleted=False)
 
 
-def search_document(paper: PaperRow, abstract: AbstractRow | None = None) -> BulkOperation:
-    """The write the core builds for ``paper`` and ``abstract`` at contract version 1."""
-    operation = document_operation(
-        SourceRows(corpusid=paper.corpusid, paper=paper, abstract=abstract), 1
-    )
+def best_row(
+    corpusid: int,
+    text: str = "A synthetic abstract.",
+    source: Literal["s2", "openalex"] = "s2",
+    work_id: int | None = None,
+) -> BestAbstractRow:
+    return BestAbstractRow(corpusid=corpusid, abstract=text, source=source, work_id=work_id)
+
+
+def search_document(paper: PaperRow) -> BulkOperation:
+    """The write the core builds for ``paper`` at contract version 1."""
+    operation = document_operation(SourceRows(corpusid=paper.corpusid, paper=paper), 1)
     assert operation is not None
     return operation

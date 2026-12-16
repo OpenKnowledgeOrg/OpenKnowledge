@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import AsyncGenerator
 from enum import StrEnum
-from typing import Annotated, Literal, Self
+from typing import Annotated, Literal, NamedTuple, Self
 from uuid import UUID, uuid4
 
 from pydantic import (
@@ -30,6 +30,7 @@ from openknowledge_contracts.datasets import (
     DatasetName,
     DatasetSummary,
     DiffPart,
+    FileName,
     ReleaseId,
     ShardRef,
 )
@@ -44,6 +45,7 @@ from openknowledge_contracts.manifests import (
     ObjectRef,
     Sha256Hex,
 )
+from openknowledge_contracts.sources import SourceName
 from openknowledge_contracts.tables.contract import UpdateMode
 
 type Operation = Literal["upsert", "delete"]
@@ -66,6 +68,17 @@ class ShardLink(BaseModel):
 
     shard: ShardRef
     url: SecretStr
+    size: NonNegativeInt | None = None
+    records: NonNegativeInt | None = None
+
+
+class ReleaseDocument(BaseModel):
+    """A file the source publishes about a release, archived byte for byte."""
+
+    model_config = ConfigDict(frozen=True)
+
+    name: FileName
+    data: bytes
 
 
 class DatasetListing(BaseModel):
@@ -139,6 +152,7 @@ class PinnedDataset(BaseModel):
     shards: tuple[ShardRef, ...]
     from_release: ReleaseId | None = None
     part: DiffPart | None = None
+    folders: NonNegativeInt = 0
 
     @model_validator(mode="after")
     def _diff(self) -> Self:
@@ -161,10 +175,10 @@ class PinnedDataset(BaseModel):
         )
 
     def object_path(self, shard: ShardRef) -> ObjectPath:
-        return self.path(shard.file_name)
+        return self.path(archive_name(shard, self.folders))
 
     def receipt_path(self, shard: ShardRef) -> ObjectPath:
-        return self.path(shard.file_name + RECEIPT_SUFFIX)
+        return self.path(archive_name(shard, self.folders) + RECEIPT_SUFFIX)
 
     @property
     def inventory_path(self) -> ObjectPath:
@@ -182,6 +196,11 @@ class PinnedDataset(BaseModel):
     @property
     def manifest_path(self) -> ObjectPath:
         return self.path(MANIFEST_NAME)
+
+
+def archive_name(shard: ShardRef, folders: int) -> str:
+    """The last folders + 1 segments of the source path, so partition folders stay in names."""
+    return "/".join(shard.source_path.split("/")[-(folders + 1) :])
 
 
 def release_record_path(bucket: str, prefix: str, release_id: str) -> ObjectPath:
@@ -230,11 +249,20 @@ class ShardOutcome(StrEnum):
 
 
 class TableState(BaseModel):
-    """A dataset's table when a load starts, whose UUID changes when it is created again."""
+    """A dataset's table when a load starts, whose UUID changes when it is created again.
+
+    A ``staged`` table takes a release into a copy that then replaces it whole. While the copy
+    is loaded, ``into`` names it and ``uuid`` and ``has_rows`` are its own; ``name`` stays the
+    live table, which receipts and markers name.
+    """
 
     model_config = ConfigDict(frozen=True)
 
     name: str
+    into: str
+    staged: bool
+    dataset: DatasetName
+    archive: DatasetName
     uuid: UUID
     has_rows: bool
     load_sql_sha256: Sha256Hex
@@ -294,6 +322,7 @@ class LoadObject(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     dataset: DatasetName
+    into: str
     release: ReleaseId
     object_ref: ObjectRef
     operation: Operation = "upsert"
@@ -352,6 +381,7 @@ class ShardJob(BaseModel):
 
     operation_id: UUID = Field(default_factory=uuid4)
     """One logical submission, retained across retries and renewed for the next round."""
+    source: SourceName
     release_id: ReleaseId
     dataset: DatasetName
     bucket: BucketName
@@ -369,3 +399,23 @@ class ShardJob(BaseModel):
 class JobOutcome(StrEnum):
     SUCCEEDED = "succeeded"
     FAILED = "failed"
+
+
+class LiveTable(NamedTuple):
+    """A table as an export reads it: a swap changes its UUID, a write its block."""
+
+    uuid: UUID
+    block: int
+    """The highest block number of its parts: an insert or a mutation raises it, a merge not."""
+
+
+class KeyRange(NamedTuple):
+    start: int
+    stop: int
+    """Exclusive."""
+
+
+def key_ranges(low: int, high: int, parts: int) -> list[KeyRange]:
+    """Split ``[low, high]`` into at most ``parts`` adjacent ranges of equal width."""
+    step = -(-(high - low + 1) // parts)
+    return [KeyRange(start, min(start + step, high + 1)) for start in range(low, high + 1, step)]

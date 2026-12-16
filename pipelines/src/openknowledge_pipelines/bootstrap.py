@@ -2,16 +2,41 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Callable
+import asyncio
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from importlib.metadata import version
 from typing import TYPE_CHECKING
 
-from openknowledge_adapters import batch, clickhouse, gcs, opensearch, semantic_scholar
+from openknowledge_adapters import batch, clickhouse, gcs, openalex, opensearch, semantic_scholar
+from openknowledge_adapters.clickhouse.embedding_index import write_index
+from openknowledge_contracts.datasets import DatasetName, ReleaseId
 from openknowledge_contracts.manifests import TRANSFORM_VERSION, Producer
+from openknowledge_contracts.sources import SOURCES
+from openknowledge_core.duplicates import DuplicateInputExport
+from openknowledge_core.embedding_runs import (
+    RUNS,
+    EmbedSubmission,
+    InputCleanup,
+    InputExport,
+    JobLimits,
+    RunPlanner,
+    RunReport,
+    RunValidation,
+    ShardEmbedding,
+)
+from openknowledge_core.embeddings import (
+    ConvertJobs,
+    EmbeddingConversion,
+    EmbeddingIndexLoad,
+    EmbeddingVectors,
+    lookup_vectors,
+)
 from openknowledge_core.ingestion import (
     DownloadDatasetService,
+    LoadDataset,
     LoadDatasetService,
     ShardJobs,
     WatchdogService,
@@ -19,14 +44,23 @@ from openknowledge_core.ingestion import (
 from openknowledge_core.ingestion.archive_progress import ArchiveProgress
 from openknowledge_core.ingestion.consumers import ArchiveConsumer
 from openknowledge_core.ingestion.coordinator import CORE_ORDER, LARGE_ORDER
+from openknowledge_core.ingestion.errors import IngestionError
 from openknowledge_core.ingestion.families import ArchiveFamily
 from openknowledge_core.ingestion.measurement import LoadObservation
-from openknowledge_core.ingestion.ports import CitationEdges, LoadTelemetry
-from openknowledge_core.search import SearchIndexService
+from openknowledge_core.ingestion.ports import LoadTelemetry, ReadTables
+from openknowledge_core.search import IndexPapers, SearchIndexService
+from openknowledge_core.search.commands import IndexPapersResult
 from openknowledge_pipelines.settings import (
+    BatchJobSettings,
     BatchSettings,
+    ClickHouseSettings,
     CommonSettings,
+    DuplicatesExportSettings,
+    EmbedBatchSettings,
+    EmbedExportSettings,
     LoadSettings,
+    OpenAlexBatchSettings,
+    OpenAlexSettings,
     PipelineSettings,
     SearchSettings,
     SyncSettings,
@@ -38,6 +72,7 @@ if TYPE_CHECKING:
     from openknowledge_pipelines.flows.s2_download import S2DownloadFlow
     from openknowledge_pipelines.flows.s2_load import S2LoadFlows
     from openknowledge_pipelines.flows.s2_sync import SyncServices
+    from openknowledge_pipelines.flows.search_index import SearchIndexResult
     from openknowledge_pipelines.flows.watchdog import WatchdogFlow
 
 
@@ -60,6 +95,28 @@ async def open_service(settings: PipelineSettings) -> AsyncGenerator[DownloadDat
             store=store,
             producer=producer(settings),
             clock=lambda: datetime.now(UTC),
+            source=SOURCES["semantic-scholar"],
+        )
+
+
+@asynccontextmanager
+async def open_openalex_service(
+    settings: OpenAlexSettings,
+) -> AsyncGenerator[DownloadDatasetService, None]:
+    config = openalex.OpenAlexConfig(
+        base_url=settings.openalex_base_url,
+        timeout_seconds=settings.openalex_timeout_seconds,
+        download_connect_timeout_seconds=settings.download_connect_timeout_seconds,
+        download_read_timeout_seconds=settings.download_read_timeout_seconds,
+    )
+    async with openalex.connect(config) as oa, gcs.connect(_gcs(settings)) as store:
+        yield DownloadDatasetService(
+            catalog=oa.catalog,
+            downloads=oa.downloads,
+            store=store,
+            producer=producer(settings),
+            clock=lambda: datetime.now(UTC),
+            source=SOURCES["openalex"],
         )
 
 
@@ -85,15 +142,6 @@ async def open_watchdog(settings: WatchdogSettings) -> AsyncGenerator[WatchdogSe
         yield WatchdogService(applied=ch.applied, clock=lambda: datetime.now(UTC))
 
 
-@asynccontextmanager
-async def open_search_service(settings: SearchSettings) -> AsyncGenerator[SearchIndexService]:
-    async with (
-        clickhouse.connect(_clickhouse(settings, settings.clickhouse_timeout_seconds)) as ch,
-        opensearch.connect(_opensearch(settings)) as sink,
-    ):
-        yield SearchIndexService(source=ch.search, sink=sink, shards=settings.index_shards)
-
-
 def _gcs(settings: CommonSettings) -> gcs.GcsConfig:
     return gcs.GcsConfig(
         request_timeout_seconds=settings.gcs_request_timeout_seconds,
@@ -103,13 +151,13 @@ def _gcs(settings: CommonSettings) -> gcs.GcsConfig:
 
 
 def _clickhouse(
-    settings: LoadSettings, timeout_seconds: float | None
+    settings: ClickHouseSettings, timeout_seconds: float | None
 ) -> clickhouse.ClickHouseConfig:
     return clickhouse.ClickHouseConfig(
         url=settings.clickhouse_url,
         user=settings.clickhouse_user,
         password=settings.clickhouse_password,
-        raw_bucket=settings.clickhouse_raw_bucket,
+        raw_bucket=settings.clickhouse_raw_bucket if isinstance(settings, LoadSettings) else None,
         timeout_seconds=timeout_seconds,
     )
 
@@ -143,13 +191,16 @@ def download_flow(service: DownloadDatasetService, settings: PipelineSettings) -
     )
 
 
-def load_flows(service: LoadDatasetService, settings: LoadSettings) -> S2LoadFlows:
+def load_flows(
+    service: LoadDatasetService, settings: LoadSettings, *, parallelism: int = 1
+) -> S2LoadFlows:
     from openknowledge_pipelines.flows.s2_load import s2_load_flows
 
     return s2_load_flows(
         service,
         task_retries=settings.task_retries,
         retry_delay_seconds=settings.task_retry_delay_seconds,
+        parallelism=parallelism,
     )
 
 
@@ -168,7 +219,28 @@ def watchdog_flow(service: WatchdogService, settings: WatchdogSettings) -> Watch
 async def open_batch_download(
     settings: BatchSettings,
 ) -> AsyncGenerator[tuple[DownloadDatasetService, ShardJobs], None]:
-    config = batch.BatchConfig(
+    config = _batch_config(
+        settings,
+        parallelism=settings.batch_parallelism,
+        secrets={"S2_API_KEY": settings.batch_s2_key_secret},
+    )
+    async with open_service(settings) as service, batch.connect(config) as jobs:
+        yield service, jobs
+
+
+@asynccontextmanager
+async def open_openalex_download(
+    settings: OpenAlexBatchSettings,
+) -> AsyncGenerator[tuple[DownloadDatasetService, ShardJobs], None]:
+    config = _batch_config(settings, parallelism=settings.batch_openalex_parallelism, secrets={})
+    async with open_openalex_service(settings) as service, batch.connect(config) as jobs:
+        yield service, jobs
+
+
+def _batch_config(
+    settings: BatchJobSettings, *, parallelism: int, secrets: dict[str, str]
+) -> batch.BatchConfig:
+    return batch.BatchConfig(
         project=settings.batch_project,
         region=settings.batch_region,
         service_account=settings.batch_service_account,
@@ -176,22 +248,61 @@ async def open_batch_download(
         subnetwork=settings.batch_subnetwork,
         image=f"{settings.batch_image_repository}@{settings.image_digest}",
         machine_type=settings.batch_machine_type,
-        parallelism=settings.batch_parallelism,
+        parallelism=parallelism,
         provisioning_model=settings.batch_provisioning_model,
         max_run_seconds=settings.batch_max_run_seconds,
         poll_seconds=settings.batch_poll_seconds,
         wait_timeout_seconds=settings.batch_wait_timeout_seconds,
         environment={"OKP_IMAGE_DIGEST": settings.image_digest},
-        secrets={"S2_API_KEY": settings.batch_s2_key_secret},
+        secrets=secrets,
     )
-    async with open_service(settings) as service, batch.connect(config) as jobs:
-        yield service, jobs
+
+
+@asynccontextmanager
+async def open_embedding_conversion(
+    settings: CommonSettings,
+) -> AsyncGenerator[EmbeddingConversion, None]:
+    async with gcs.connect(_gcs(settings)) as store:
+        yield EmbeddingConversion(store, write_index)
+
+
+@asynccontextmanager
+async def open_index_load(settings: LoadSettings) -> AsyncGenerator[EmbeddingIndexLoad, None]:
+    async with (
+        gcs.connect(_gcs(settings)) as store,
+        clickhouse.connect(_clickhouse(settings, settings.clickhouse_timeout_seconds)) as ch,
+    ):
+        yield EmbeddingIndexLoad(
+            store=store,
+            index=ch.locations,
+            applied=ch.applied,
+            producer=producer(settings),
+            clock=lambda: datetime.now(UTC),
+        )
+
+
+@asynccontextmanager
+async def open_vector_lookup(
+    settings: ClickHouseSettings,
+) -> AsyncGenerator[Callable[[Iterable[int], str], Awaitable[EmbeddingVectors]], None]:
+    async with (
+        gcs.connect(_gcs(settings)) as store,
+        clickhouse.connect(_clickhouse(settings, settings.clickhouse_read_timeout_seconds)) as ch,
+    ):
+        yield lambda corpusids, bucket: lookup_vectors(corpusids, ch.locations, store, bucket)
+
+
+@asynccontextmanager
+async def open_conversion_jobs(settings: BatchJobSettings) -> AsyncGenerator[ConvertJobs, None]:
+    config = _batch_config(settings, parallelism=settings.batch_parallelism, secrets={})
+    async with batch.connect(config) as jobs:
+        yield jobs
 
 
 def batch_download_flows(
     service: DownloadDatasetService,
     jobs: ShardJobs,
-    settings: BatchSettings,
+    settings: BatchJobSettings,
     family: ArchiveFamily = ArchiveFamily.CORE,
 ) -> S2BatchDownloadFlows:
     from openknowledge_pipelines.flows.s2_batch_download import s2_batch_download_flows
@@ -211,7 +322,13 @@ async def open_archive_progress(
     settings: PipelineSettings,
 ) -> AsyncGenerator[ArchiveProgress, None]:
     async with open_service(settings) as service, gcs.connect(_gcs(settings)) as store:
-        yield ArchiveProgress(store, service, producer(settings), lambda: datetime.now(UTC))
+        yield ArchiveProgress(
+            store,
+            service,
+            producer(settings),
+            lambda: datetime.now(UTC),
+            SOURCES["semantic-scholar"],
+        )
 
 
 @asynccontextmanager
@@ -219,6 +336,8 @@ async def open_sync(
     settings: SyncSettings,
     s2_lease: Callable[[], AbstractAsyncContextManager[None]],
     load_lease: Callable[[], AbstractAsyncContextManager[None]],
+    *,
+    read_table_stage: Callable[[str], AbstractAsyncContextManager[None]] | None = None,
 ) -> AsyncGenerator[SyncServices, None]:
     from openknowledge_core.ingestion.families import archive_family
     from openknowledge_pipelines.flows.s2_sync import SyncServices
@@ -227,8 +346,15 @@ async def open_sync(
         open_batch_download(settings) as (service, jobs),
         gcs.connect(_gcs(settings)) as store,
         clickhouse.connect(_clickhouse(settings, settings.clickhouse_timeout_seconds)) as ch,
+        open_read_tables(settings, stage=read_table_stage) as edges,
     ):
-        progress = ArchiveProgress(store, service, producer(settings), lambda: datetime.now(UTC))
+        progress = ArchiveProgress(
+            store,
+            service,
+            producer(settings),
+            lambda: datetime.now(UTC),
+            SOURCES["semantic-scholar"],
+        )
         loader = LoadDatasetService(
             store=store,
             tables=ch.tables,
@@ -243,19 +369,23 @@ async def open_sync(
             applied=ch.applied,
             progress=progress,
             downloads={
-                dataset: batch_download_flows(service, jobs, settings, archive_family(dataset))
+                dataset: batch_download_flows(
+                    service, jobs, settings, archive_family(dataset, "semantic-scholar")
+                )
                 for dataset in (*CORE_ORDER, *LARGE_ORDER)
             },
             loads=load_flows(loader, settings),
             s2_lease=s2_lease,
             load_lease=load_lease,
+            read_tables=edges,
+            build_read_tables=lambda: edges.build(producer(settings), lambda: datetime.now(UTC)),
         )
 
 
 @asynccontextmanager
 async def open_archive_consumer(settings: CommonSettings) -> AsyncGenerator[ArchiveConsumer]:
     async with gcs.connect(_gcs(settings)) as store:
-        yield ArchiveConsumer(store)
+        yield ArchiveConsumer(store, SOURCES["semantic-scholar"])
 
 
 @asynccontextmanager
@@ -282,7 +412,257 @@ async def open_measured_load(
 
 
 @asynccontextmanager
-async def open_citation_edges(settings: LoadSettings) -> AsyncGenerator[CitationEdges, None]:
+async def open_read_tables(
+    settings: LoadSettings,
+    *,
+    stage: Callable[[str], AbstractAsyncContextManager[None]] | None = None,
+) -> AsyncGenerator[ReadTables, None]:
+    from openknowledge_pipelines.flows.sync_observability import SyncObservation
+
+    observer = SyncObservation()
     # A full rebuild can outlast the per-object load timeout. Keep the connect timeout.
-    async with clickhouse.connect(_clickhouse(settings, None)) as ch:
-        yield ch.edges
+    async with clickhouse.connect(
+        _clickhouse(settings, None),
+        read_table_stage=stage or observer.stage,
+        read_tables_max_delta_share=settings.read_tables_max_delta_share,
+        read_tables_max_delta_keys=settings.read_tables_max_delta_keys,
+        read_tables_memory_share=settings.read_tables_memory_share,
+    ) as ch:
+        yield ch.read_tables
+
+
+@asynccontextmanager
+async def open_held_releases(
+    settings: LoadSettings,
+    *,
+    prefix: str,
+    tidy: bool = False,
+) -> AsyncGenerator[
+    tuple[
+        Callable[[DatasetName, ReleaseId], Awaitable[bool]],
+        Callable[[ReleaseId], Awaitable[bool]],
+    ],
+    None,
+]:
+    """Whether a dataset's table holds a release, and whether OpenAlex built the read tables.
+
+    A table holds a release as LoadDatasetService.holds decides, from the archive under
+    ``prefix`` in the raw bucket. ``tidy``, only for a caller holding the loader lease, drops
+    the staging copy a table that holds the release has left over.
+    """
+    async with (
+        gcs.connect(_gcs(settings)) as store,
+        clickhouse.connect(_clickhouse(settings, settings.clickhouse_timeout_seconds)) as ch,
+    ):
+        service = LoadDatasetService(
+            store=store,
+            tables=ch.tables,
+            applied=ch.applied,
+            producer=producer(settings),
+            clock=lambda: datetime.now(UTC),
+        )
+
+        async def holds(dataset: DatasetName, release: ReleaseId) -> bool:
+            command = LoadDataset(
+                release=release,
+                dataset=dataset,
+                bucket=settings.clickhouse_raw_bucket,
+                prefix=prefix,
+            )
+            return await service.holds(command, tidy=tidy)
+
+        async def built(release: ReleaseId) -> bool:
+            return await ch.read_tables.built_from("openalex", release)
+
+        yield holds, built
+
+
+async def _index_search_part(settings: SearchSettings, command: IndexPapers) -> IndexPapersResult:
+    async with (
+        clickhouse.connect(_clickhouse(settings, settings.clickhouse_timeout_seconds)) as ch,
+        opensearch.connect(_opensearch(settings)) as sink,
+    ):
+        service = SearchIndexService(source=ch.search, sink=sink, shards=settings.index_shards)
+        return await service.index(command)
+
+
+def _search_part_worker(settings: SearchSettings, command: IndexPapers) -> IndexPapersResult:
+    # Never send vendor exceptions, response bodies, or settings over the result pipe.
+    try:
+        return asyncio.run(_index_search_part(settings, command))
+    except IngestionError as exc:
+        raise type(exc)(str(exc)) from None
+    except Exception:
+        raise RuntimeError(
+            "Search part failed; inspect source and sink health before resuming"
+        ) from None
+
+
+async def run_search_index(settings: SearchSettings) -> SearchIndexResult:
+    from openknowledge_pipelines import admission
+    from openknowledge_pipelines.flows.process_parts import PartProcesses
+    from openknowledge_pipelines.flows.search_index import run_index
+
+    async with (
+        clickhouse.connect(_clickhouse(settings, settings.clickhouse_timeout_seconds)) as ch,
+        opensearch.connect(_opensearch(settings)) as sink,
+    ):
+        service = SearchIndexService(source=ch.search, sink=sink, shards=settings.index_shards)
+        workers = PartProcesses(partial(_search_part_worker, settings), settings.index_parallelism)
+        try:
+            return await run_index(
+                service,
+                ch.search,
+                sink,
+                ch.indexed,
+                execution=lambda: admission.execution(release_on_exception=True),
+                base_parts=settings.index_base_parts,
+                diff_parts=settings.index_diff_parts,
+                parallelism=settings.index_parallelism,
+                index=workers.index,
+            )
+        finally:
+            await workers.close()
+
+
+@asynccontextmanager
+async def open_duplicate_export(
+    settings: DuplicatesExportSettings,
+) -> AsyncGenerator[DuplicateInputExport, None]:
+    limits = clickhouse.ExportLimits(
+        read_bytes_per_second=settings.duplicates_read_bytes_per_second,
+        direct_io=settings.duplicates_direct_io,
+        max_seconds=settings.duplicates_part_seconds,
+    )
+    # The read timeout for the small queries; each part's download sets its own, longer one.
+    timeout = settings.clickhouse_read_timeout_seconds
+    async with (
+        gcs.connect(_gcs(settings)) as store,
+        clickhouse.connect(_clickhouse(settings, timeout), export_limits=limits) as ch,
+    ):
+        yield DuplicateInputExport(
+            store=store,
+            source=ch.duplicate_inputs,
+            applied=ch.applied,
+            producer=producer(settings),
+            clock=lambda: datetime.now(UTC),
+        )
+
+
+def _embed_limits(settings: EmbedExportSettings) -> clickhouse.ExportLimits:
+    return clickhouse.ExportLimits(
+        read_bytes_per_second=settings.embed_read_bytes_per_second,
+        direct_io=settings.embed_direct_io,
+        max_seconds=settings.embed_part_seconds,
+    )
+
+
+@asynccontextmanager
+async def open_run_planner(settings: EmbedExportSettings) -> AsyncGenerator[RunPlanner, None]:
+    timeout = settings.clickhouse_read_timeout_seconds
+    async with (
+        gcs.connect(_gcs(settings)) as store,
+        clickhouse.connect(
+            _clickhouse(settings, timeout), export_limits=_embed_limits(settings)
+        ) as ch,
+    ):
+        yield RunPlanner(store, ch.embedding_inputs, producer(settings), lambda: datetime.now(UTC))
+
+
+@asynccontextmanager
+async def open_input_export(settings: EmbedExportSettings) -> AsyncGenerator[InputExport, None]:
+    # The read timeout for the small queries; each shard's download sets its own, longer one.
+    timeout = settings.clickhouse_read_timeout_seconds
+    async with (
+        gcs.connect(_gcs(settings)) as store,
+        clickhouse.connect(
+            _clickhouse(settings, timeout), export_limits=_embed_limits(settings)
+        ) as ch,
+    ):
+        yield InputExport(
+            store=store,
+            source=ch.embedding_inputs,
+            applied=ch.applied,
+            producer=producer(settings),
+            clock=lambda: datetime.now(UTC),
+        )
+
+
+def _embed_batch(settings: EmbedBatchSettings, parallelism: int | None) -> batch.EmbedBatchConfig:
+    return batch.EmbedBatchConfig(
+        project=settings.batch_project,
+        region=settings.batch_region,
+        service_account=settings.embed_batch_service_account,
+        network=settings.batch_network,
+        subnetwork=settings.embed_batch_subnetwork,
+        image_repository=settings.embed_batch_image_repository,
+        machine_type=settings.embed_batch_machine_type,
+        provisioning_model=settings.embed_batch_provisioning_model,
+        parallelism=parallelism or settings.embed_batch_parallelism,
+        max_run_seconds=settings.embed_batch_max_run_seconds,
+        max_retries=settings.embed_batch_max_retries,
+        boot_disk_gb=settings.embed_batch_boot_disk_gb,
+        container_options=settings.embed_batch_container_options,
+    )
+
+
+@asynccontextmanager
+async def open_embed_submission(
+    settings: EmbedBatchSettings, parallelism: int | None = None
+) -> AsyncGenerator[EmbedSubmission, None]:
+    limits = JobLimits(
+        max_run_seconds=settings.embed_batch_max_run_seconds,
+        attempts=settings.embed_batch_max_retries + 1,
+    )
+    async with (
+        gcs.connect(_gcs(settings)) as store,
+        batch.connect_embed(_embed_batch(settings, parallelism)) as jobs,
+    ):
+        yield EmbedSubmission(store, jobs, limits, lambda: datetime.now(UTC))
+
+
+@asynccontextmanager
+async def open_shard_embedding(
+    settings: CommonSettings, run: str, attempt: int
+) -> AsyncGenerator[ShardEmbedding, None]:
+    # Imported here: only the GPU image has torch, so the control VM never loads it.
+    from openknowledge_adapters import encoders
+
+    config = RUNS[run]
+    encoder_config = encoders.EncoderConfig(
+        model_id=config.model_id,
+        revision=config.model_revision,
+        weights_file=config.weights_file,
+        weights_sha256=config.weights_sha256,
+        max_tokens=config.max_tokens,
+    )
+    async with gcs.connect(_gcs(settings)) as store:
+        # The task opens the model only for a shard that needs it, and times the load.
+        yield ShardEmbedding(
+            store=store,
+            encoder=lambda: encoders.connect(encoder_config),
+            producer=producer(settings),
+            clock=lambda: datetime.now(UTC),
+            attempt=attempt,
+        )
+
+
+@asynccontextmanager
+async def open_run_report(settings: EmbedBatchSettings) -> AsyncGenerator[RunReport, None]:
+    async with (
+        gcs.connect(_gcs(settings)) as store,
+        batch.connect_embed(_embed_batch(settings, None)) as jobs,
+    ):
+        yield RunReport(store, jobs, lambda: datetime.now(UTC))
+
+
+@asynccontextmanager
+async def open_run_validation(settings: CommonSettings) -> AsyncGenerator[RunValidation, None]:
+    async with gcs.connect(_gcs(settings)) as store:
+        yield RunValidation(store, lambda: datetime.now(UTC))
+
+
+@asynccontextmanager
+async def open_input_cleanup(settings: CommonSettings) -> AsyncGenerator[InputCleanup, None]:
+    async with gcs.connect(_gcs(settings)) as store:
+        yield InputCleanup(store)

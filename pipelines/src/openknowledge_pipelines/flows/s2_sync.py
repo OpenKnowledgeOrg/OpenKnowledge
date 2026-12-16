@@ -1,6 +1,6 @@
-"""Sequential coordinator composition; each source call owns exactly one S2 lease."""
+"""Sequential coordinator composition under one S2 lease, with per-operation recovery."""
 
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 
@@ -35,12 +35,15 @@ from openknowledge_core.ingestion.families import ArchiveFamily, archive_family
 from openknowledge_core.ingestion.models import held_release
 from openknowledge_core.ingestion.ports import (
     AppliedReleases,
+    ReadTables,
     ReleaseCatalog,
     ShardJobs,
     TableLoader,
 )
+from openknowledge_core.ingestion.read_tables import BuildReadTablesResult
 from openknowledge_pipelines.flows.s2_batch_download import S2BatchDownloadFlows, recover_jobs
 from openknowledge_pipelines.flows.s2_load import S2LoadFlows
+from openknowledge_pipelines.flows.sync_observability import SyncObservation
 
 
 @dataclass(frozen=True)
@@ -54,6 +57,8 @@ class SyncServices:
     loads: S2LoadFlows
     s2_lease: Callable[[], AbstractAsyncContextManager[None]]
     load_lease: Callable[[], AbstractAsyncContextManager[None]]
+    read_tables: ReadTables
+    build_read_tables: Callable[[], Awaitable[BuildReadTablesResult]]
 
 
 @asynccontextmanager
@@ -61,15 +66,25 @@ async def _source_operation(
     services: SyncServices,
     family: ArchiveFamily = ArchiveFamily.CORE,
 ) -> AsyncGenerator[None]:
+    await recover_jobs(services.jobs, family)
+    yield
+
+
+async def run_sync(
+    command: SyncCommand, services: SyncServices, *, observation: SyncObservation | None = None
+) -> SyncResult:
+    observation = observation or SyncObservation()
+    # Keep manual source work out even while this sync is loading ClickHouse.
     async with services.s2_lease():
-        await recover_jobs(services.jobs, family)
-        yield
+        return await _run_sync(command, services, observation)
 
 
-async def run_sync(command: SyncCommand, services: SyncServices) -> SyncResult:
-    async with _source_operation(services):
+async def _run_sync(
+    command: SyncCommand, services: SyncServices, observation: SyncObservation
+) -> SyncResult:
+    async with observation.stage("release discovery"), _source_operation(services):
         discovery = ReleaseDiscovery(services.catalog, await services.catalog.list_releases())
-    result = SyncResult()
+    result = observation.result
     # Freeze every core target before any archive work. Ordinary failures remain per-dataset.
     for dataset in CORE_ORDER:
         item = DatasetSyncResult(dataset=dataset)
@@ -92,13 +107,17 @@ async def run_sync(command: SyncCommand, services: SyncServices) -> SyncResult:
         if item.reason is not None or item.outcome == "current":
             continue
         try:
-            await _core(command, services, item)
+            async with observation.stage(f"sync {item.dataset}"):
+                await _core(command, services, item)
             item.outcome = "synced"
         except (SharedCapacityError, BatchTimedOut):
             raise
         except IngestionError as exc:
             item.outcome, item.reason = "failed", str(exc)
-    if any(item.outcome in ("failed", "needs_base") for item in result.datasets):
+    await _read_tables(services, result)
+    if result.read_tables_failure is not None or any(
+        item.outcome in ("failed", "needs_base") for item in result.datasets
+    ):
         _incomplete(result)
     for dataset in LARGE_ORDER:
         item = DatasetSyncResult(dataset=dataset)
@@ -107,42 +126,47 @@ async def run_sync(command: SyncCommand, services: SyncServices) -> SyncResult:
             item.outcome = "disabled"
             continue
         try:
-            baseline = command.archives.get(dataset)
-            if baseline is None:
-                raise IngestionError(
-                    "enabled archive requires an explicit verified base completion"
+            async with observation.stage(f"archive {dataset}"):
+                baseline = command.archives.get(dataset)
+                if baseline is None:
+                    raise IngestionError(
+                        "enabled archive requires an explicit verified base completion"
+                    )
+                if (baseline.base.dataset, baseline.base.bucket, baseline.base.prefix) != (
+                    dataset,
+                    command.bucket,
+                    command.prefix,
+                ):
+                    raise IngestionError(
+                        "archive baseline configuration identifies another location/dataset"
+                    )
+                item.start, predecessor = await services.progress.head(
+                    baseline.base, baseline.completion
                 )
-            if (baseline.base.dataset, baseline.base.bucket, baseline.base.prefix) != (
-                dataset,
-                command.bucket,
-                command.prefix,
-            ):
-                raise IngestionError(
-                    "archive baseline configuration identifies another location/dataset"
-                )
-            item.start, predecessor = await services.progress.head(
-                baseline.base, baseline.completion
-            )
-            item.final = item.start
-            async with _source_operation(services, archive_family(dataset)):
-                item.target = await discovery.target(dataset, item.start)
-            if item.target == item.start:
-                item.outcome = "current"
-                continue
-            for old, new in await _transitions(services, dataset, item.start, item.target):
-                download = DownloadDiff(
-                    bucket=command.bucket,
-                    prefix=command.prefix,
-                    dataset=dataset,
-                    from_release=old,
-                    release=new,
-                )
-                async with _source_operation(services, archive_family(dataset)):
-                    await services.downloads[dataset].diff.fn(download)
-                    predecessor = await services.progress.finalize(download, predecessor)
-                item.archived.append(SyncTransition(start=old, release=new, objects=(predecessor,)))
-                item.final = new
-            item.outcome = "synced"
+                item.final = item.start
+                async with _source_operation(services, archive_family(dataset, "semantic-scholar")):
+                    item.target = await discovery.target(dataset, item.start)
+                if item.target == item.start:
+                    item.outcome = "current"
+                    continue
+                for old, new in await _transitions(services, dataset, item.start, item.target):
+                    download = DownloadDiff(
+                        bucket=command.bucket,
+                        prefix=command.prefix,
+                        dataset=dataset,
+                        from_release=old,
+                        release=new,
+                    )
+                    async with _source_operation(
+                        services, archive_family(dataset, "semantic-scholar")
+                    ):
+                        await services.downloads[dataset].diff.fn(download)
+                        predecessor = await services.progress.finalize(download, predecessor)
+                    item.archived.append(
+                        SyncTransition(start=old, release=new, objects=(predecessor,))
+                    )
+                    item.final = new
+                item.outcome = "synced"
         except (SharedCapacityError, BatchTimedOut):
             raise
         except IngestionError as exc:
@@ -159,7 +183,7 @@ async def _transitions(
 ) -> tuple[tuple[str, str], ...]:
     if target is None:
         raise IngestionError("no advertised dataset target")
-    async with _source_operation(services, archive_family(dataset)):
+    async with _source_operation(services, archive_family(dataset, "semantic-scholar")):
         chain = await services.catalog.list_diffs(start, target, dataset)
     return contiguous(chain, dataset, start, target)
 
@@ -202,6 +226,22 @@ async def _core(command: SyncCommand, services: SyncServices, item: DatasetSyncR
             await services.loads.diff.fn(LoadDiff(**common, from_release=old, release=new))
         item.loaded.append(transition)
         item.final = new
+
+
+async def _read_tables(services: SyncServices, result: SyncResult) -> None:
+    """Rebuild together when either source moves."""
+    sources = [item for item in result.datasets if item.dataset in ("papers", "citations")]
+    if len(sources) != 2 or any(item.outcome not in ("synced", "current") for item in sources):
+        return
+    releases = {item.dataset: item.final for item in sources if item.final is not None}
+    try:
+        async with services.load_lease():
+            if len(releases) == 2 and await services.read_tables.is_current(releases):
+                await services.read_tables.reclaim()
+                return
+            result.read_tables = await services.build_read_tables()
+    except IngestionError as exc:
+        result.read_tables_failure = str(exc)
 
 
 def _incomplete(result: SyncResult) -> None:

@@ -12,9 +12,9 @@ from typing import Any
 
 import pytest
 
+from openknowledge_contracts.sources import all_contracts
 from openknowledge_contracts.tables import DatasetContract
 from openknowledge_contracts.tables.clickhouse import Column, table_columns
-from openknowledge_contracts.tables.s2 import CONTRACTS
 from tests.clickhouse_local import (
     MIGRATIONS,
     clickhouse_local,
@@ -30,8 +30,16 @@ type Catalog = dict[str, list[dict[str, Any]]]
 
 # Tables that hold no dataset: which objects were loaded into which table, and which release each
 # table holds.
-BOOKKEEPING = {"loads", "applied"}
-DERIVED = {"citation_edges_out", "citation_edges_in"}
+BOOKKEEPING = {"loads", "applied", "indexed"}
+DERIVED = {
+    "papers_slim",
+    "citation_edges_out",
+    "citation_edges_in",
+    "paper_xwalk",
+    "paper_abstract_best",
+    "paper_abstract_best_invalidations",
+    "paper_embedding_locations",
+}
 
 
 def test_every_migration_is_a_numbered_goose_file_with_up_and_down() -> None:
@@ -66,7 +74,7 @@ def test_the_migrations_create_the_dataset_bookkeeping_and_derived_tables(
 ) -> None:
     created = sorted(table["table"] for table in catalog["tables"])
     assert created == sorted(
-        {contract.table for contract in CONTRACTS.values()} | BOOKKEEPING | DERIVED
+        {contract.table for contract in all_contracts()} | BOOKKEEPING | DERIVED
     )
 
 
@@ -77,7 +85,7 @@ def expression(column: Column) -> tuple[str, str]:
 
 
 @needs_clickhouse
-@pytest.mark.parametrize("contract", CONTRACTS.values(), ids=list(CONTRACTS))
+@pytest.mark.parametrize("contract", all_contracts(), ids=lambda c: c.name)
 def test_columns_match_the_contract(catalog: Catalog, contract: DatasetContract) -> None:
     actual = [
         (c["name"], c["type"], c["default_kind"], c["default_expression"])
@@ -89,7 +97,7 @@ def test_columns_match_the_contract(catalog: Catalog, contract: DatasetContract)
 
 
 @needs_clickhouse
-@pytest.mark.parametrize("contract", CONTRACTS.values(), ids=list(CONTRACTS))
+@pytest.mark.parametrize("contract", all_contracts(), ids=lambda c: c.name)
 def test_tables_keep_the_highest_version_per_key(
     catalog: Catalog, contract: DatasetContract
 ) -> None:
@@ -293,3 +301,62 @@ def test_replays_converge_whatever_order_batches_land_in(
         SELECT corpusid, text FROM tldrs FINAL ORDER BY corpusid FORMAT JSONEachRow;
     """
     assert clickhouse_local(sql, tmp_path) == [{"corpusid": 2, "text": f"r{second}"}]
+
+
+@needs_clickhouse
+def test_edge_citationid_upgrade_and_rollback_preserve_existing_edges(tmp_path: Path) -> None:
+    migration = MIGRATIONS / "00018_add_citation_edges_citationid.sql"
+    upgrade, downgrade = section(migration, "Up"), section(migration, "Down")
+    migration_in = MIGRATIONS / "00020_add_citation_edges_in_citationid.sql"
+    upgrade_in, downgrade_in = section(migration_in, "Up"), section(migration_in, "Down")
+    sql = f"""
+        {section(MIGRATIONS / "00015_create_citation_edges.sql", "Up")}
+        INSERT INTO citation_edges_out VALUES (1, 2, false, 0);
+        INSERT INTO citation_edges_in VALUES (1, 2, false, 0);
+        {upgrade}
+        {upgrade}
+        {upgrade_in}
+        {upgrade_in}
+        SELECT citationid FROM citation_edges_out FORMAT JSONEachRow;
+        SELECT citationid FROM citation_edges_in FORMAT JSONEachRow;
+        {downgrade_in}
+        {downgrade_in}
+        SELECT * FROM citation_edges_in FORMAT JSONEachRow;
+        SELECT name FROM system.columns
+        WHERE table = 'citation_edges_out' AND name = 'citationid' FORMAT JSONEachRow;
+        {downgrade}
+        {downgrade}
+        SELECT * FROM citation_edges_out FORMAT JSONEachRow;
+    """
+    assert clickhouse_local(sql, tmp_path) == [
+        {"citationid": 0},
+        {"citationid": 0},
+        {"citing": 1, "cited": 2, "isinfluential": False, "intents": 0},
+        {"name": "citationid"},
+        {"citing": 1, "cited": 2, "isinfluential": False, "intents": 0},
+    ]
+
+
+@needs_clickhouse
+def test_paper_xwalk_title_key_upgrade_and_refused_rollback(tmp_path: Path) -> None:
+    migration = MIGRATIONS / "00053_add_paper_xwalk_title_key.sql"
+    upgrade, downgrade = section(migration, "Up"), section(migration, "Down")
+    select = "SELECT corpusid, match_key FROM paper_xwalk ORDER BY corpusid FORMAT JSONEachRow;"
+    sql = f"""
+        {section(MIGRATIONS / "00024_create_paper_xwalk.sql", "Up")}
+        INSERT INTO paper_xwalk (corpusid, work_id, match_key, rank, chosen, shared_work)
+        VALUES (1, 10, 'mag', 1, 1, 0);
+        {upgrade}
+        {upgrade}
+        {downgrade}
+        {upgrade}
+        INSERT INTO paper_xwalk (corpusid, work_id, match_key, rank, chosen, shared_work)
+        VALUES (2, 20, 'title', 1, 1, 0);
+        {select}
+    """
+    existing = [{"corpusid": 1, "match_key": "mag"}, {"corpusid": 2, "match_key": "title"}]
+    assert clickhouse_local(sql, tmp_path) == existing
+    refused = run(downgrade, tmp_path)
+    assert refused.returncode != 0
+    assert "paper_xwalk holds title matches; rollback refused" in refused.stderr
+    assert clickhouse_local(select, tmp_path) == existing

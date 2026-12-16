@@ -1,8 +1,10 @@
 """SQL that loads one archived object into its dataset's table.
 
-ClickHouse reads the object as text, one record per line, and checks each record against the
-contract with JSON functions before it extracts a value, because its JSON input formats accept
-missing fields, quoted numbers and overflowing integers. A failing record stops the insert with
+ClickHouse reads the object as text, one record per line, guards non-object lines with
+``JSONType(line)`` where record checks run, performs one shared key/value extraction per line with
+``JSONExtractKeysAndValuesRaw``, and checks every field against the contract before extracting
+values, because ClickHouse's JSON input formats accept missing fields, quoted numbers and
+overflowing integers. A failing record stops the insert with
 ``<table>: <field> breaks the contract`` (``throwIf``, code 395), which never holds the data.
 """
 
@@ -10,7 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from typing import Any, Literal, cast
 
 import pyarrow as pa
@@ -40,14 +42,6 @@ _TYPES: dict[pa.DataType, str] = {
     pa.uint32(): "UInt32",
     pa.uint64(): "UInt64",
 }
-_RANGES: dict[pa.DataType, tuple[int, int]] = {
-    pa.int8(): (-(2**7), 2**7 - 1),
-    pa.int16(): (-(2**15), 2**15 - 1),
-    pa.int32(): (-(2**31), 2**31 - 1),
-    pa.uint8(): (0, 2**8 - 1),
-    pa.uint16(): (0, 2**16 - 1),
-    pa.uint32(): (0, 2**32 - 1),
-}
 
 
 def upsert_query(contract: DatasetContract, source: Source = "s3") -> str:
@@ -76,10 +70,10 @@ def removed_query(contract: DatasetContract) -> str:
         raise ValueError(f"{contract.name}: only a snapshot contract flags removed keys")
     columns = [column.name for column in table_columns(contract) if not column.materialized]
     replaced = {"source_release": _RELEASE, REMOVED: "true"}
-    selected = ",\n    ".join(replaced.get(name, _identifier(name)) for name in columns)
-    table = _identifier(contract.table)
+    selected = ",\n    ".join(replaced.get(name, identifier(name)) for name in columns)
+    table = identifier(contract.table)
     return (
-        f"INSERT INTO {table} ({', '.join(_identifier(name) for name in columns)})\n"
+        f"INSERT INTO {table} ({', '.join(identifier(name) for name in columns)})\n"
         f"SELECT\n    {selected}\n"
         f"FROM {table} FINAL\n"
         f"WHERE source_release < {_RELEASE} AND NOT {REMOVED}"
@@ -93,7 +87,7 @@ def problems_query(contract: DatasetContract, source: Source = "s3") -> str:
     checks = query.record(fields, required=[f.name for f in fields if not f.nullable])
     checks += [query.field(field, _raw(field.name)) for field in fields]
     branches = ",\n        ".join(
-        f"NOT ({condition}), {_literal(message)}" for condition, message in checks
+        f"NOT ({condition}), {literal(message)}" for condition, message in checks
     )
     return (
         f"SELECT line, problem FROM (\n{_with(fields)}"
@@ -193,15 +187,22 @@ class _Query:
 
     def record(self, fields: Sequence[ArrowField], *, required: Sequence[str]) -> list[Check]:
         table = self._contract.table
-        keys = "JSONExtractKeys(line)"
+        if len(fields) == 1:
+            all_declared = f"arrayAll(k -> k = {literal(fields[0].name)}, _line_keys)"
+        else:
+            declared = "(" + ", ".join(literal(f.name) for f in fields) + ")"
+            all_declared = f"arrayAll(k -> k IN {declared}, _line_keys)"
+        present = " + ".join(f"notEmpty({_raw(f.name)})" for f in fields)
+        unique = (
+            f"if({all_declared}, length(_line_keys) = ({present}), "
+            "length(_line_keys) = length(arrayDistinct(_line_keys)))"
+        )
+        has_required = " AND ".join(f"notEmpty({_raw(name)})" for name in required) or "1"
         return [
             ("JSONType(line) = 'Object'", f"{table}: a line is not a JSON object"),
-            (f"length({keys}) = length(arrayDistinct({keys}))", f"{table}: a record repeats a key"),
-            (
-                f"hasAll({_array(f.name for f in fields)}, {keys})",
-                f"{table}: a record has a key the contract does not declare",
-            ),
-            (f"hasAll({keys}, {_array(required)})", f"{table}: a record lacks a required field"),
+            (unique, f"{table}: a record repeats a key"),
+            (all_declared, f"{table}: a record has a key the contract does not declare"),
+            (has_required, f"{table}: a record lacks a required field"),
         ]
 
     def field(self, field: ArrowField, raw: str) -> Check:
@@ -213,96 +214,129 @@ class _Query:
         type_ = field.type
         if isinstance(type_, pa.MapType):
             map_type = cast("pa.MapType[pa.DataType, pa.DataType]", type_)
-            pairs = f"JSONExtractKeysAndValuesRaw({raw})"
-            pair = self._variable()
-            value = self.value(map_type.item_field, f"tupleElement({pair}, 2)")
+            kv = self._variable()
+            key_pair = self._variable()
+            val_pair = self._variable()
+            value = self.value(map_type.item_field, f"tupleElement({val_pair}, 2)")
             return (
-                f"mapFromArrays(arrayMap({pair} -> tupleElement({pair}, 1), {pairs}), "
-                f"arrayMap({pair} -> {value}, {pairs}))"
+                f"arrayMap({kv} -> mapFromArrays("
+                f"arrayMap({key_pair} -> tupleElement({key_pair}, 1), {kv}), "
+                f"arrayMap({val_pair} -> {value}, {kv})), "
+                f"[JSONExtractKeysAndValuesRaw({raw})])[1]"
             )
         if isinstance(type_, pa.ListType):
             item = cast("pa.ListType[pa.DataType]", type_).value_field
+            if isinstance(item.type, pa.StructType) and (ch_type := _extract_type(field)):
+                return f"JSONExtract({raw}, {literal(ch_type)})"
             variable = self._variable()
             value = self.value(item, variable)
             return f"arrayMap({variable} -> {value}, JSONExtractArrayRaw({raw}))"
         if isinstance(type_, pa.StructType):
-            values = [
-                self.value(f, f"JSONExtractRaw({raw}, {_literal(f.name)})")
-                for f in fields_of(type_)
-            ]
-            return f"tuple({', '.join(values)})"
+            if ch_type := _extract_type(field):
+                return f"JSONExtract({raw}, {literal(ch_type)})"
+            kv = self._variable()
+            key_pair = self._variable()
+            val_pair = self._variable()
+            mapping = self._variable()
+            values = [self.value(f, f"{mapping}[{literal(f.name)}]") for f in fields_of(type_)]
+            return (
+                f"arrayMap({kv} -> arrayMap({mapping} -> tuple({', '.join(values)}), "
+                f"[mapFromArrays(arrayMap({key_pair} -> tupleElement({key_pair}, 1), {kv}), "
+                f"arrayMap({val_pair} -> tupleElement({val_pair}, 2), {kv}))])[1], "
+                f"[JSONExtractKeysAndValuesRaw({raw})])[1]"
+            )
         if isinstance(type_, pa.JsonType):
-            return f"if(JSONType({raw}) = 'Null', NULL, {raw})" if field.nullable else raw
-        name = _TYPES[_scalar(type_)]
-        return f"JSONExtract({raw}, {_literal(f'Nullable({name})' if field.nullable else name)})"
+            return f"if({_is_null(raw)}, NULL, {raw})" if field.nullable else raw
+        scalar = _scalar(type_)
+        if scalar == pa.string():
+            unquoted = (
+                f"if(position({raw}, '\\\\') = 0, "
+                f"substring({raw}, 2, length({raw}) - 2), JSONExtractString({raw}))"
+            )
+            if field.nullable:
+                return f"if({_is_null(raw)}, NULL, {unquoted})"
+            return f"if(NOT startsWith({raw}, '\"'), '', {unquoted})"
+        if scalar == pa.bool_():
+            if field.nullable:
+                return f"if({_is_null(raw)}, NULL, {raw} = 'true')"
+            return f"{raw} = 'true'"
+        name = _TYPES[scalar]
+        token = _int_raw(scalar, raw)
+        if field.nullable:
+            return f"to{name}OrNull({token})"
+        return f"coalesce(to{name}OrNull({token}), to{name}(0))"
 
     def _check(self, field: ArrowField, raw: str, path: str) -> str:
         condition = self._typed(field.type, raw, path)
         if path in self._contract.null_as_empty:
             condition = f"{condition} AND {self._not_empty(field.type, raw, path)}"
         if field.nullable:
-            return f"(JSONType({raw}) = 'Null' OR ({condition}))"
+            return f"({_is_null(raw)} OR ({condition}))"
         return f"({condition})"
 
     def _typed(self, type_: pa.DataType, raw: str, path: str) -> str:
         if isinstance(type_, pa.MapType):
             map_type = cast("pa.MapType[pa.DataType, pa.DataType]", type_)
             item = map_type.item_field
-            pair = self._variable()
-            value = self._check(item, f"tupleElement({pair}, 2)", f"{path}.{item.name}")
-            keys = f"JSONExtractKeys({raw})"
+            kv = self._variable()
+            key_pair = self._variable()
+            val_pair = self._variable()
+            value = self._check(item, f"tupleElement({val_pair}, 2)", f"{path}.{item.name}")
             return (
-                f"JSONType({raw}) = 'Object' AND length({keys}) = length(arrayDistinct({keys})) "
-                f"AND arrayAll({pair} -> {value}, JSONExtractKeysAndValuesRaw({raw}))"
+                f"startsWith({raw}, '{{') "
+                f"AND arrayAll({kv} -> length({kv}) = length(arrayDistinct("
+                f"arrayMap({key_pair} -> tupleElement({key_pair}, 1), {kv}))) "
+                f"AND arrayAll({val_pair} -> {value}, {kv}), "
+                f"[JSONExtractKeysAndValuesRaw({raw})])"
             )
         if isinstance(type_, pa.ListType):
             item = cast("pa.ListType[pa.DataType]", type_).value_field
             variable = self._variable()
             check = self._check(item, variable, f"{path}.{item.name}")
             return (
-                f"JSONType({raw}) = 'Array' "
+                f"startsWith({raw}, '[') "
                 f"AND arrayAll({variable} -> {check}, JSONExtractArrayRaw({raw}))"
             )
         if isinstance(type_, pa.StructType):
             return self._object(raw, fields_of(type_), path)
         if isinstance(type_, pa.JsonType):
-            return f"JSONType({raw}) != 'Null'"
+            return f"NOT {_is_null(raw)}"
         scalar = _scalar(type_)
         if scalar == pa.string():
-            return f"JSONType({raw}) = 'String'"
+            return f"startsWith({raw}, '\"')"
         if scalar == pa.bool_():
-            return f"JSONType({raw}) = 'Bool'"
-        if scalar == pa.int64():
-            return f"JSONType({raw}) = 'Int64'"
-        if scalar == pa.uint64():
-            # JSONType says UInt64 only above the Int64 range, and neither for 2**64 and above.
-            return (
-                f"(JSONType({raw}) = 'UInt64' "
-                f"OR JSONType({raw}) = 'Int64' AND JSONExtractInt({raw}) >= 0)"
-            )
-        low, high = _RANGES[scalar]
-        return f"JSONType({raw}) = 'Int64' AND JSONExtractInt({raw}) BETWEEN {low} AND {high}"
+            return f"({raw} = 'true' OR {raw} = 'false')"
+        return f"to{_TYPES[scalar]}OrNull({_int_raw(scalar, raw)}) IS NOT NULL"
 
     def _object(self, raw: str, fields: Sequence[ArrowField], path: str) -> str:
-        keys = f"JSONExtractKeys({raw})"
-        required = [f.name for f in fields if not f.nullable]
-        parts = [
-            f"JSONType({raw}) = 'Object'",
-            f"length({keys}) = length(arrayDistinct({keys}))",
-            f"hasAll({_array(f.name for f in fields)}, {keys})",
-        ]
-        if required:
-            parts.append(f"hasAll({keys}, {_array(required)})")
+        kv = self._variable()
+        pair = self._variable()
+        parts: list[str] = []
+        branches: list[str] = []
         for field in fields:
-            nested = f"JSONExtractRaw({raw}, {_literal(field.name)})"
-            parts.append(self._check(field, nested, f"{path}.{field.name}"))
-        return " AND ".join(parts)
+            cnt = self._variable()
+            op = "<= 1" if field.nullable else "= 1"
+            parts.append(
+                f"arrayCount({cnt} -> tupleElement({cnt}, 1) = {literal(field.name)}, {kv}) {op}"
+            )
+            check = self._check(field, f"tupleElement({pair}, 2)", f"{path}.{field.name}")
+            branches.append(f"tupleElement({pair}, 1) = {literal(field.name)}, {check}")
+        all_valid = (
+            f"arrayAll({pair} -> multiIf({', '.join(branches)}, 0), {kv})"
+            if branches
+            else f"empty({kv})"
+        )
+        parts.append(all_valid)
+        return (
+            f"startsWith({raw}, '{{') "
+            f"AND arrayAll({kv} -> {' AND '.join(parts)}, [JSONExtractKeysAndValuesRaw({raw})])"
+        )
 
     def _not_empty(self, type_: pa.DataType, raw: str, path: str) -> str:
         if isinstance(type_, pa.ListType):
-            return f"length(JSONExtractArrayRaw({raw})) > 0"
+            return f"{raw} != '[]'"
         if isinstance(type_, pa.MapType):
-            return f"length(JSONExtractKeys({raw})) > 0"
+            return f"{raw} != '{{}}'"
         raise TypeError(f"{self._contract.name}: an empty {type_} at {path} cannot stand for null")
 
     def _variable(self) -> str:
@@ -323,7 +357,7 @@ def _load(
     for field in fields:
         checks.append(query.field(field, _raw(field.name)))
         values += _stored(query, field)
-    values += _provenance(is_deleted)
+    values += provenance(is_deleted)
     return _insert(contract, fields, values, checks, source)
 
 
@@ -334,13 +368,13 @@ def _insert(
     checks: Sequence[Check],
     source: Source,
 ) -> str:
-    columns = ", ".join(_identifier(name) for name, _ in values)
+    columns = ", ".join(identifier(name) for name, _ in values)
     selected = ",\n    ".join(expression for _, expression in values)
     where = "\n    AND ".join(
-        f"NOT throwIf(NOT ({condition}), {_literal(message)})" for condition, message in checks
+        f"NOT throwIf(NOT ({condition}), {literal(message)})" for condition, message in checks
     )
     return (
-        f"INSERT INTO {_identifier(contract.table)} ({columns})\n"
+        f"INSERT INTO {identifier(contract.table)} ({columns})\n"
         # Refuse an unmigrated destination rather than checkpointing coerced NULLs.
         "SETTINGS insert_null_as_default = 0\n"
         f"{_with(fields)}"
@@ -351,10 +385,14 @@ def _insert(
 
 
 def _with(fields: Sequence[ArrowField]) -> str:
-    raws = ",\n    ".join(
-        f"JSONExtractRaw(line, {_literal(f.name)}) AS {_raw(f.name)}" for f in fields
+    raws = ",\n    ".join(f"_line_raw[{literal(f.name)}] AS {_raw(f.name)}" for f in fields)
+    return (
+        "WITH\n"
+        "    JSONExtractKeysAndValuesRaw(line) AS _line_kv,\n"
+        "    arrayMap(p -> p.1, _line_kv) AS _line_keys,\n"
+        "    mapFromArrays(_line_keys, arrayMap(p -> p.2, _line_kv)) AS _line_raw,\n"
+        f"    {raws}\n"
     )
-    return f"WITH\n    {raws}\n"
 
 
 def _stored(query: _Query, field: ArrowField) -> list[tuple[str, str]]:
@@ -362,8 +400,12 @@ def _stored(query: _Query, field: ArrowField) -> list[tuple[str, str]]:
     raw = _raw(field.name)
     columns = [(field.name, query.value(field, raw))]
     if field.nullable and _is_composite(field.type):
-        columns.append((field.name + NULL_FLAG_SUFFIX, f"JSONType({raw}) = 'Null'"))
+        columns.append((field.name + NULL_FLAG_SUFFIX, _is_null(raw)))
     return columns
+
+
+def _is_null(raw: str) -> str:
+    return f"({raw} = '' OR {raw} = 'null')"
 
 
 def _source(source: Source, parameter: str = "source_file") -> str:
@@ -377,7 +419,7 @@ def _source(source: Source, parameter: str = "source_file") -> str:
     return f"file({name}, 'LineAsString', 'line String', 'gzip')"
 
 
-def _provenance(is_deleted: int) -> list[tuple[str, str]]:
+def provenance(is_deleted: int) -> list[tuple[str, str]]:
     values = {
         "source_release": _RELEASE,
         "source_object": "{source_object:String}",
@@ -395,8 +437,51 @@ def _scalar(type_: pa.DataType) -> pa.DataType:
     return type_
 
 
+def _int_raw(scalar: pa.DataType, raw: str) -> str:
+    """Normalize ClickHouse's ``'-0'`` token from JSON ``-0.0``/``-0e0`` for unsigned integers."""
+    if pa.types.is_unsigned_integer(scalar):
+        return f"if({raw} = '-0', '0', {raw})"
+    return raw
+
+
 def _is_composite(type_: pa.DataType) -> bool:
     return isinstance(type_, pa.ListType | pa.MapType | pa.StructType)
+
+
+def _extract_type(field: ArrowField) -> str | None:
+    """ClickHouse type for direct ``JSONExtract``, or ``None`` if item-by-item decoding is needed.
+
+    ``JSONExtract`` drops null elements from an ``Array`` of composites (turning ``[null, null]``
+    into ``[]`` instead of ``[[], []]``) and unquotes strings instead of keeping raw JSON for
+    ``pa.JsonType``. Any schema containing either falls back to item-by-item extraction.
+    """
+    type_ = field.type
+    if isinstance(type_, pa.JsonType):
+        return None
+    if isinstance(type_, pa.ListType):
+        item = cast("pa.ListType[pa.DataType]", type_).value_field
+        if item.nullable and _is_composite(item.type):
+            return None
+        inner = _extract_type(item)
+        return None if inner is None else f"Array({inner})"
+    if isinstance(type_, pa.MapType):
+        item = cast("pa.MapType[pa.DataType, pa.DataType]", type_).item_field
+        if item.nullable and _is_composite(item.type):
+            return None
+        inner = _extract_type(item)
+        return None if inner is None else f"Map(String, {inner})"
+    if isinstance(type_, pa.StructType):
+        members: list[str] = []
+        for member in fields_of(type_):
+            if not _PLAIN_NAME.fullmatch(member.name):
+                return None
+            inner = _extract_type(member)
+            if inner is None:
+                return None
+            members.append(f"{identifier(member.name)} {inner}")
+        return f"Tuple({', '.join(members)})"
+    name = _TYPES[_scalar(type_)]
+    return f"Nullable({name})" if field.nullable else name
 
 
 def _raw(name: str) -> str:
@@ -405,13 +490,9 @@ def _raw(name: str) -> str:
     return f"raw_{name}"
 
 
-def _identifier(name: str) -> str:
+def identifier(name: str) -> str:
     return "`" + name.replace("\\", "\\\\").replace("`", "\\`") + "`"
 
 
-def _literal(text: str) -> str:
+def literal(text: str) -> str:
     return "'" + text.replace("\\", "\\\\").replace("'", "\\'") + "'"
-
-
-def _array(names: Iterable[str]) -> str:
-    return "[" + ", ".join(_literal(name) for name in names) + "]"

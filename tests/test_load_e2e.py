@@ -1,9 +1,10 @@
-"""``okp s2 load`` against ClickHouse and a fake GCS in Docker, which CI must have."""
+"""``okp s2 load`` against disposable ClickHouse, GCS and PostgreSQL-backed Prefect."""
 
 from __future__ import annotations
 
 import asyncio
 import gzip
+import inspect
 import json
 import os
 import shutil
@@ -12,13 +13,23 @@ import subprocess
 from collections.abc import Awaitable, Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import httpx
 import pytest
 from click.testing import CliRunner, Result
-from prefect.testing.utilities import prefect_test_harness
+from prefect.events.worker import EventsWorker
+from prefect.logging.handlers import APILogHandler
+from prefect.settings import (
+    PREFECT_API_AUTH_STRING,
+    PREFECT_API_KEY,
+    PREFECT_API_URL,
+    temporary_settings,
+)
+from prefect.utilities.asyncutils import run_coro_as_sync
 
 from openknowledge_adapters import gcs
+from openknowledge_contracts.sources import SOURCES
 from openknowledge_core.ingestion import (
     DownloadDataset,
     DownloadDatasetService,
@@ -29,7 +40,7 @@ from openknowledge_core.ingestion import (
     PinnedDataset,
     PreparedLoad,
 )
-from openknowledge_pipelines import cli, deployments
+from openknowledge_pipelines import admission, cli, deployments
 from tests.clickhouse_local import MIGRATIONS, section, up
 from tests.fakes.ports import PRODUCER, FakeSource, clock
 
@@ -55,18 +66,38 @@ def _free_port() -> str:
 
 @pytest.fixture(scope="module")
 def ports() -> Iterator[dict[str, str]]:
-    ports = {name: _free_port() for name in ("CLICKHOUSE_PORT", "GCS_PORT", "OPENSEARCH_PORT")}
+    ports = {
+        name: _free_port()
+        for name in ("CLICKHOUSE_PORT", "GCS_PORT", "PREFECT_PORT", "OPENSEARCH_PORT")
+    }
     env = {**os.environ, **ports}
+    project = f"okp-e2e-{uuid4().hex}"
+    print(f"E2E Compose project: {project}", flush=True)
     compose = [
         DOCKER or "docker",
         "compose",
         "-p",
-        f"okp-e2e-{os.getpid()}",
+        project,
         "-f",
         str(E2E / "compose.yaml"),
     ]
     try:
-        subprocess.run([*compose, "up", "-d", "--wait"], env=env, check=True)
+        subprocess.run(
+            [
+                *compose,
+                "up",
+                "-d",
+                "--wait",
+                "--wait-timeout",
+                "120",
+                "--pull",
+                "never",
+                "--no-build",
+            ],
+            env=env,
+            check=True,
+            timeout=150,
+        )
         subprocess.run(
             [
                 *compose,
@@ -80,15 +111,44 @@ def ports() -> Iterator[dict[str, str]]:
             text=True,
             env=env,
             check=True,
+            timeout=30,
         )
+        api_url = f"http://127.0.0.1:{ports['PREFECT_PORT']}/api"
         gcs_root = f"http://127.0.0.1:{ports['GCS_PORT']}"
         httpx.post(
             f"{gcs_root}/storage/v1/b", params={"project": "e2e"}, json={"name": BUCKET}
         ).raise_for_status()
-        with prefect_test_harness():
-            yield ports
+        with temporary_settings(
+            {
+                PREFECT_API_URL: api_url,
+                PREFECT_API_KEY: None,
+                PREFECT_API_AUTH_STRING: None,
+            }
+        ):
+            # One initialization per project; failed loads retain occupancy across tests.
+            admission.ensure_closed()
+            deployments.ensure_limits()
+            admission.status("open")
+            try:
+                yield ports
+            finally:
+                # Flush while the owned API is still available, as Prefect's harness does.
+                run_coro_as_sync(_drain_prefect_workers())
     finally:
-        subprocess.run([*compose, "down", "--volumes"], env=env, check=True)
+        subprocess.run(
+            [*compose, "down", "--volumes", "--timeout", "10"],
+            env=env,
+            check=True,
+            timeout=45,
+        )
+
+
+async def _drain_prefect_workers() -> None:
+    async with asyncio.timeout(30):
+        await APILogHandler.aflush()
+        result = EventsWorker.drain_all()
+        if inspect.isawaitable(result):
+            await result
 
 
 def packed(lines: list[str]) -> bytes:
@@ -111,7 +171,12 @@ def archiving(
         async with gcs.connect(config) as store:
             await work(
                 DownloadDatasetService(
-                    catalog=source, downloads=source, store=store, producer=PRODUCER, clock=clock
+                    catalog=source,
+                    downloads=source,
+                    store=store,
+                    producer=PRODUCER,
+                    clock=clock,
+                    source=SOURCES["semantic-scholar"],
                 )
             )
 
@@ -414,17 +479,21 @@ def test_measured_failure_retains_partial_writes_and_failure(
     assert query(ports, f"SELECT count() FROM applied WHERE release = '{release}'") == "0\n"
 
 
-def test_build_citation_edges(ports: dict[str, str]) -> None:
+def test_build_read_tables(ports: dict[str, str]) -> None:
     query(ports, "TRUNCATE TABLE citations")
+    query(ports, "TRUNCATE TABLE papers")
+    query(ports, "TRUNCATE TABLE abstracts")
     deployments.ensure_limits()
     env = {
         "OKP_CLICKHOUSE_URL": f"http://127.0.0.1:{ports['CLICKHOUSE_PORT']}",
+        "OKP_CLICKHOUSE_USER": "openknowledge",
         "CLICKHOUSE_PASSWORD": "openknowledge",
         "OKP_CLICKHOUSE_RAW_BUCKET": BUCKET,
+        "OKP_READ_TABLES_MAX_DELTA_SHARE": "1",
     }
 
-    def build() -> Result:
-        return CliRunner().invoke(cli.main, ["s2", "build-citation-edges"], env=env)
+    def build(*args: str) -> Result:
+        return CliRunner().invoke(cli.main, ["s2", "build-read-tables", *args], env=env)
 
     refused = build()
     assert refused.exit_code != 0 and "no completed release" in refused.output
@@ -446,14 +515,68 @@ def test_build_citation_edges(ports: dict[str, str]) -> None:
     query(ports, "SYSTEM STOP MERGES citations")
     tombstone = "INSERT INTO citations (citationid, source_release, is_deleted) VALUES "
     query(ports, tombstone + "(6270000003, '2026-10-21', 1)")
-    for _ in range(2):
-        result = build()
+    papers = [
+        json.loads(line) for line in FIXTURE.with_name("papers.jsonl").read_text().splitlines()
+    ][:3]
+    archive(ports, "2026-10-19", [json.dumps(row) for row in papers], "papers")
+    ran(ports, "load", "--release", "2026-10-19", "--dataset", "papers")
+    abstracts = FIXTURE.with_name("abstracts.jsonl").read_text().splitlines()
+    archive(ports, "2026-10-19", abstracts, "abstracts")
+    ran(ports, "load", "--release", "2026-10-19", "--dataset", "abstracts")
+    query(ports, "SYSTEM STOP MERGES papers")
+    query(
+        ports,
+        "INSERT INTO papers (corpusid, title, source_release, is_deleted) VALUES "
+        "(102, NULL, '2026-10-20', 1), "
+        "(18446744073709551615, 'Latest title', '2026-10-20', 0)",
+    )
+    for args in ((), ("--full",)):
+        result = build(*args)
         assert result.exit_code == 0, result.output
         built = json.loads(result.output.splitlines()[-1])
-        assert built["source_release"] == "2026-10-20"
+        # The CLI runs the budget query as openknowledge with the grants in users.xml.
+        budget = built["budget"]
+        assert budget["memory_bytes"] >= 10**9 and budget["memory_bytes"] % 10**9 == 0
+        assert budget["spill_bytes"] == budget["memory_bytes"] // 2
+        assert 1 <= budget["max_threads"] <= max(1, budget["memory_bytes"] // (4 * 10**9))
+        assert budget["max_threads"] <= (os.cpu_count() or 1)
+        assert built["paths"] == {"papers": "full", "citations": "full", "openalex": "full"}
+        assert built["source_releases"] == {
+            "papers": "2026-10-19",
+            "citations": "2026-10-20",
+            "abstracts": "2026-10-19",
+        }
+        assert built["tables"]["papers_slim"]["rows"] == 2
+        # No OpenAlex release is loaded: the crosswalk is built empty, with no quarterly marker.
+        assert built["tables"]["paper_xwalk"]["rows"] == 0
+        # Paper 102 is deleted, so only 101 keeps its S2 abstract.
+        assert built["tables"]["paper_abstract_best"]["rows"] == 1
+        assert query(ports, "SELECT corpusid, source FROM paper_abstract_best") == "101\ts2\n"
+        assert query(ports, "SELECT corpusid, title FROM papers_slim ORDER BY corpusid") == (
+            "101\tA Synthetic Paper\n18446744073709551615\tLatest title\n"
+        )
+        markers = [
+            json.loads(line)
+            for line in query(
+                ports,
+                "SELECT target, argMax(release, applied_at) AS release FROM applied "
+                "WHERE target IN ('papers_slim', 'citation_edges_out', 'citation_edges_in', "
+                "'paper_xwalk', 'paper_abstract_best') "
+                "GROUP BY target ORDER BY target FORMAT JSONEachRow",
+            ).splitlines()
+        ]
+        assert markers == [
+            {"target": "citation_edges_in", "release": "2026-10-20"},
+            {"target": "citation_edges_out", "release": "2026-10-20"},
+            {"target": "paper_abstract_best", "release": "2026-10-19"},
+            {"target": "paper_xwalk", "release": "2026-10-19"},
+            {"target": "papers_slim", "release": "2026-10-19"},
+        ]
+        quarterly = "SELECT count() FROM applied WHERE target LIKE '%@openalex_works'"
+        assert query(ports, quarterly) == "0\n"
         for table in ("citation_edges_out", "citation_edges_in"):
-            assert built[table]["rows"] == 3
-            assert built[table]["seconds"] > 0
+            assert built["tables"][table]["rows"] == 3
+            assert built["tables"][table]["seconds"] > 0
             found = [
                 json.loads(line)
                 for line in query(
@@ -461,14 +584,55 @@ def test_build_citation_edges(ports: dict[str, str]) -> None:
                 ).splitlines()
             ]
             assert found == [
-                {"citing": 101, "cited": 102, "isinfluential": True, "intents": mask}
-                for mask in (0, 2, 7)
+                {
+                    "citing": 101,
+                    "cited": 102,
+                    "isinfluential": True,
+                    "intents": mask,
+                    "citationid": citationid,
+                }
+                for mask, citationid in ((0, 6270000005), (2, 6270000001), (7, 6270000004))
             ]
     edges = "SELECT count() FROM applied WHERE target LIKE 'citation_edges_%' AND release = "
     assert query(ports, edges + "'2026-10-20'") == "4\n"
     query(ports, tombstone + "(6270000004, '2026-10-21', 1), (6270000005, '2026-10-21', 1)")
-    shrunk = build()
-    assert shrunk.exit_code != 0 and "no edge tables were swapped" in shrunk.output
+    shrunk = build("--full")
+    assert shrunk.exit_code != 0 and "no read tables were swapped" in shrunk.output
     assert query(ports, "SELECT count() FROM citation_edges_in") == "3\n"
+    # The diff moves citation 4 to paper 103 and tombstones citation 5.
+    old, new = "2026-10-20", "2026-10-22"
+    moved = next(row for row in rows if row["citationid"] == 6270000004)
+    archive_diff(
+        ports,
+        old,
+        new,
+        updates=[json.dumps({**moved, "citedcorpusid": 103})],
+        deletes=['{"citationid": 6270000005}'],
+        dataset="citations",
+    )
+    ran(ports, "load-diff", "--from-release", old, "--release", new, "--dataset", "citations")
+    updated = build()
+    assert updated.exit_code == 0, updated.output
+    built = json.loads(updated.output.splitlines()[-1])
+    assert built["paths"] == {
+        "papers": "current",
+        "citations": "incremental",
+        "openalex": "current",
+    }
+    # Citations 3, 4 and 5: the tombstones inserted by hand at 10-21 are in range, besides the diff.
+    assert built["touched"] == {"citations": 3}
+    assert set(built["tables"]) == {"citation_edges_out", "citation_edges_in"}
+    marker = (
+        "SELECT release, from_release FROM applied WHERE target = '{}' ORDER BY applied_at DESC"
+    )
+    for table in ("citation_edges_out", "citation_edges_in"):
+        assert built["tables"][table]["rows"] == 1
+        assert query(
+            ports, f"SELECT citing, cited, citationid FROM {table} ORDER BY citationid"
+        ) == ("101\t102\t6270000001\n101\t103\t6270000004\n")
+        assert query(ports, marker.format(table) + " LIMIT 1") == f"{new}\t{old}\n"
+    assert query(ports, "SELECT count() FROM applied WHERE target = 'papers_slim'") == "2\n"
     query(ports, "SYSTEM START MERGES citations")
+    query(ports, "SYSTEM START MERGES papers")
+    query(ports, "TRUNCATE TABLE abstracts")
     query(ports, "TRUNCATE TABLE citations")

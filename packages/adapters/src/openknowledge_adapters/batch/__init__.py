@@ -10,7 +10,8 @@ import aiohttp
 from gcloud.aio.auth import Token
 
 from openknowledge_adapters.batch.config import BatchConfig
-from openknowledge_adapters.batch.jobs import CloudBatchJobs, job_spec
+from openknowledge_adapters.batch.embed import CloudEmbedJobs, EmbedBatchConfig, embed_spec
+from openknowledge_adapters.batch.jobs import CloudBatchJobs, convert_spec, job_spec
 
 BATCH_API = "https://batch.googleapis.com/v1"
 SCOPES = ["https://www.googleapis.com/auth/cloud-platform"]
@@ -34,4 +35,27 @@ async def connect(
         )
 
 
-__all__ = ["BatchConfig", "CloudBatchJobs", "connect", "job_spec"]
+@asynccontextmanager
+async def connect_embed(
+    config: EmbedBatchConfig,
+    *,
+    api_root: str = BATCH_API,
+    token: Token | None = None,
+) -> AsyncGenerator[CloudEmbedJobs, None]:
+    async with aiohttp.ClientSession() as session:
+        yield CloudEmbedJobs(
+            session, token or Token(session=session, scopes=SCOPES), config, api_root=api_root
+        )
+
+
+__all__ = [
+    "BatchConfig",
+    "CloudBatchJobs",
+    "CloudEmbedJobs",
+    "EmbedBatchConfig",
+    "connect",
+    "connect_embed",
+    "convert_spec",
+    "embed_spec",
+    "job_spec",
+]

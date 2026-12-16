@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import socket
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import NamedTuple
 
 import httpx
 
-from openknowledge_adapters.clickhouse.citation_edges import ClickHouseCitationEdges
 from openknowledge_adapters.clickhouse.client import ClickHouseClient
 from openknowledge_adapters.clickhouse.config import ClickHouseConfig
+from openknowledge_adapters.clickhouse.duplicates import ClickHouseDuplicateInputs
+from openknowledge_adapters.clickhouse.embedding_inputs import ClickHouseEmbeddingInputs
+from openknowledge_adapters.clickhouse.embedding_locations import EmbeddingLocations
+from openknowledge_adapters.clickhouse.export import ExportLimits
+from openknowledge_adapters.clickhouse.indexed import ClickHouseIndexed
+from openknowledge_adapters.clickhouse.read_tables import ClickHouseReadTables
 from openknowledge_adapters.clickhouse.search import ClickHouseSearchSource
 from openknowledge_adapters.clickhouse.tables import ClickHouseAppliedReleases, ClickHouseTables
 from openknowledge_adapters.clickhouse.telemetry import ClickHouseLoadTelemetry
@@ -32,16 +37,27 @@ def keepalive_options() -> list[tuple[int, int, int]]:
 
 
 class ClickHouse(NamedTuple):
-    edges: ClickHouseCitationEdges
+    read_tables: ClickHouseReadTables
     tables: ClickHouseTables
     applied: ClickHouseAppliedReleases
     telemetry: ClickHouseLoadTelemetry
     search: ClickHouseSearchSource
+    indexed: ClickHouseIndexed
+    locations: EmbeddingLocations
+    duplicate_inputs: ClickHouseDuplicateInputs
+    embedding_inputs: ClickHouseEmbeddingInputs
 
 
 @asynccontextmanager
 async def connect(
-    config: ClickHouseConfig, *, transport: httpx.AsyncBaseTransport | None = None
+    config: ClickHouseConfig,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+    read_table_stage: Callable[[str], AbstractAsyncContextManager[None]] | None = None,
+    read_tables_max_delta_share: float = 0.1,
+    read_tables_max_delta_keys: int = 100_000_000,
+    read_tables_memory_share: float | None = None,
+    export_limits: ExportLimits | None = None,
 ) -> AsyncGenerator[ClickHouse, None]:
     http = httpx.AsyncClient(
         base_url=str(config.url),
@@ -58,11 +74,23 @@ async def connect(
         tables = ClickHouseTables(client, raw_bucket=config.raw_bucket)
         applied = ClickHouseAppliedReleases(client)
         yield ClickHouse(
-            edges=ClickHouseCitationEdges(client, tables, applied),
+            read_tables=ClickHouseReadTables(
+                client,
+                tables,
+                applied,
+                read_table_stage,
+                read_tables_max_delta_share,
+                read_tables_max_delta_keys,
+                read_tables_memory_share,
+            ),
             tables=tables,
             applied=applied,
             telemetry=ClickHouseLoadTelemetry(client),
             search=ClickHouseSearchSource(client),
+            indexed=ClickHouseIndexed(client),
+            locations=EmbeddingLocations(client),
+            duplicate_inputs=ClickHouseDuplicateInputs(client, export_limits or ExportLimits()),
+            embedding_inputs=ClickHouseEmbeddingInputs(client, export_limits or ExportLimits()),
         )
 
 
@@ -70,7 +98,10 @@ __all__ = [
     "ClickHouse",
     "ClickHouseAppliedReleases",
     "ClickHouseConfig",
+    "ClickHouseDuplicateInputs",
+    "ClickHouseEmbeddingInputs",
     "ClickHouseSearchSource",
     "ClickHouseTables",
+    "ExportLimits",
     "connect",
 ]

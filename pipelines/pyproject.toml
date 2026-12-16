@@ -6,6 +6,7 @@ requires-python = ">=3.12"
 dependencies = [
     # Matches the Prefect server on the control VM.
     "prefect==3.8.8",
+    "anyio>=4,<5",
     "click>=8,<9",
     "httpx>=0.28,<1",
     "openknowledge-adapters[batch,clickhouse,gcs,opensearch,semantic-scholar]",

@@ -10,7 +10,9 @@ from prefect.logging.handlers import APILogHandler
 from prefect.settings import PREFECT_RESULTS_LOCAL_STORAGE_PATH, temporary_settings
 
 from openknowledge_contracts.manifests import DatasetManifest
+from openknowledge_contracts.sources import SOURCES
 from openknowledge_core.ingestion import (
+    DownloadDataset,
     DownloadDatasetService,
     JobOutcome,
     LoadDataset,
@@ -27,6 +29,7 @@ from openknowledge_core.ingestion.errors import (
     TableUnavailable,
 )
 from openknowledge_core.ingestion.families import ArchiveFamily, archive_family
+from openknowledge_core.ingestion.models import DatasetListing, LoadObject
 from openknowledge_pipelines.flows.s2_batch_download import s2_batch_download_flows
 from openknowledge_pipelines.flows.s2_download import S2DownloadFlow, s2_download_flow
 from openknowledge_pipelines.flows.s2_load import S2LoadFlow, s2_load_flows
@@ -60,7 +63,12 @@ async def test_the_flow_archives_the_dataset_then_writes_its_manifest(
     manifest = DatasetManifest.from_json(store.data(result.manifest))
     assert len(manifest.entries) == 2
     rerun = DownloadDatasetService(
-        catalog=source, downloads=source, store=store, producer=PRODUCER, clock=clock
+        catalog=source,
+        downloads=source,
+        store=store,
+        producer=PRODUCER,
+        clock=clock,
+        source=SOURCES["semantic-scholar"],
     )
     again = await build(rerun)(COMMAND)
     assert (again.created, again.verified, again.manifest) == (0, 2, result.manifest)
@@ -136,6 +144,59 @@ async def test_only_transient_load_errors_are_retried(
     with pytest.raises(ContractViolation):
         await load_flow(store, tables)(LOAD)
     assert tables.loads == ["part-0.gz", "part-0.gz"]
+
+
+class GatedTables(FakeTables):
+    """Loads that take a moment, counting how many run at once.
+
+    A listed part fails once ``wide`` loads are in flight, before any of them finishes.
+    """
+
+    def __init__(self, store: FakeStore, fail: set[str], wide: int) -> None:
+        super().__init__(store)
+        self.fail, self.wide = fail, wide
+        self.in_flight = self.max_in_flight = 0
+        self.started: list[str] = []
+        self.wide_open = asyncio.Event()
+
+    async def load(self, request: LoadObject) -> int:
+        name = request.object_ref.path.name.rsplit("/", 1)[-1]
+        self.started.append(name)
+        self.in_flight += 1
+        self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        if self.in_flight >= self.wide:
+            self.wide_open.set()
+        try:
+            if self.fail:
+                await asyncio.wait_for(self.wide_open.wait(), 5)
+            if name in self.fail:
+                raise ContractViolation("bad record")
+            await asyncio.sleep(0.05)
+            return await super().load(request)
+        finally:
+            self.in_flight -= 1
+
+
+async def test_objects_load_at_most_parallelism_at_a_time_and_stop_after_a_failure(
+    service: DownloadDatasetService, source: FakeSource, store: FakeStore
+) -> None:
+    for index in range(2, 5):
+        source.add("papers", f"part-{index}.gz", PAPERS["part-0.gz"])
+    await build(service)(COMMAND)
+    tables, applied = GatedTables(store, fail={"part-1.gz"}, wide=3), FakeApplied()
+    loader = LoadDatasetService(
+        store=store, tables=tables, applied=applied, producer=PRODUCER, clock=clock
+    )
+    flow = s2_load_flows(loader, task_retries=0, retry_delay_seconds=0, parallelism=3).dataset
+    with pytest.raises(ContractViolation):
+        await flow(LOAD)
+    # part-0 and part-2 were in flight beside part-1 and finished; no later part started.
+    assert sorted(tables.started) == ["part-0.gz", "part-1.gz", "part-2.gz"]
+    assert (sorted(tables.loads), applied.records) == (["part-0.gz", "part-2.gz"], [])
+    tables.fail = set()
+    result = await flow(LOAD)
+    assert (result.loaded, result.already_loaded, tables.max_in_flight) == (3, 2, 3)
+    assert len(applied.records) == 1
 
 
 async def test_batch_rounds_run_only_unfinished_shards(
@@ -223,7 +284,7 @@ async def test_archive_families_resume_base_and_both_diff_parts(
     for name, data in PAPERS.items():
         source.add(dataset, name, data)
     source.add_diff(dataset, RELEASE, NEXT, dict(PAPERS), dict(PAPERS))
-    family = archive_family(dataset)
+    family = archive_family(dataset, "semantic-scholar")
     jobs = FakeJobs(service, failing={1})
     flows = s2_batch_download_flows(
         service, jobs, family=family, rounds=1, task_retries=0, retry_delay_seconds=0
@@ -257,7 +318,7 @@ async def test_missing_diff_does_not_create_manifest_or_submit_jobs(
     flows = s2_batch_download_flows(
         service,
         jobs,
-        family=archive_family(dataset),
+        family=archive_family(dataset, "semantic-scholar"),
         rounds=1,
         task_retries=0,
         retry_delay_seconds=0,
@@ -295,3 +356,38 @@ async def test_refused_inventory_never_cleans_up_or_pins(
             await flows.dataset(COMMAND.model_copy(update={"dataset": "s2orc_v2"}))
     assert (jobs.deleted, jobs.waited, jobs.submitted) == ([], [], [])
     assert not store.objects
+
+
+async def test_a_release_that_flips_mid_archive_writes_no_manifest(
+    oa_service: DownloadDatasetService, oa_source: FakeSource, store: FakeStore
+) -> None:
+    serving = [RELEASE]
+
+    async def list_dataset(release_id: str, dataset: str) -> DatasetListing:
+        if release_id != serving[0]:
+            raise SourceRejected(f"OpenAlex serves release {serving[0]} now, not {release_id}")
+        return await FakeSource.list_dataset(oa_source, release_id, dataset)
+
+    class FlippingJobs(FakeJobs):
+        async def submit(self, job: ShardJob) -> str:
+            name = await super().submit(job.model_copy(update={"shards": job.shards[:1]}))
+            serving[0] = "2027-01-13"
+            self.outcomes[name] = JobOutcome.FAILED
+            return name
+
+    oa_source.list_dataset = list_dataset  # type: ignore[method-assign]
+    jobs = FlippingJobs(oa_service, failing=set())
+    flows = s2_batch_download_flows(
+        oa_service,
+        jobs,
+        family=ArchiveFamily.OPENALEX,
+        rounds=1,
+        task_retries=0,
+        retry_delay_seconds=0,
+    )
+    command = DownloadDataset(release=RELEASE, dataset="works", bucket="raw", prefix="openalex")
+    with pytest.raises(ManifestIncomplete, match="openalex-batch-download/control-vm"):
+        await flows.dataset(command)
+    names = sorted(store.objects)
+    assert any(name.endswith("part_0000.parquet.receipt.json") for name in names)
+    assert not any(name.endswith("works/manifest.json") for name in names)

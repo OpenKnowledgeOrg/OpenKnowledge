@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from typing import Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, NonNegativeInt, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, NonNegativeInt, model_validator
 
 from openknowledge_contracts.datasets import DatasetName, DiffPart, ReleaseId, ShardRef
 from openknowledge_contracts.manifests import BucketName, ObjectPath, ObjectPrefix
+from openknowledge_contracts.tables.openalex import CONTRACTS as OPENALEX_CONTRACTS
 from openknowledge_core.ingestion.models import AppliedRelease, ShardOutcome, check_diff
+from openknowledge_core.ingestion.read_tables import BuildReadTablesResult
 
 DEFAULT_PREFIX = "semantic-scholar"
 
@@ -111,7 +113,13 @@ class LoadDataset(BaseModel):
 
 
 class LoadDatasetResult(BaseModel):
-    """``removed`` counts the rows that flag keys a snapshot release no longer lists."""
+    """``removed`` counts the rows that flag keys a snapshot release no longer lists.
+
+    A staged table is replaced whole, so it flags none.
+
+    ``broken_indexes`` counts the live rows whose abstract index was unreadable, which loaded
+    with an empty abstract.
+    """
 
     model_config = ConfigDict(frozen=True)
 
@@ -125,6 +133,7 @@ class LoadDatasetResult(BaseModel):
     identical_duplicates: NonNegativeInt
     enriched_duplicates: NonNegativeInt = 0
     removed: NonNegativeInt
+    broken_indexes: NonNegativeInt = 0
     manifest: ObjectPath
 
 
@@ -173,6 +182,56 @@ class BatchDownloadResult(BaseModel):
     shards: NonNegativeInt
     jobs: tuple[str, ...]
     manifest: ObjectPath
+
+
+class ArchiveRelease(BaseModel):
+    """One OpenAlex release: every registered dataset, or only ``dataset``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    release: ReleaseId
+    bucket: BucketName
+    prefix: ObjectPrefix = "openalex"
+    dataset: DatasetName | None = None
+
+
+class ArchiveReleaseResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    release_id: ReleaseId
+    datasets: tuple[BatchDownloadResult, ...]
+
+
+class OpenAlexLoad(BaseModel):
+    """Load selected OpenAlex tables or every table when no selection is given."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    release: ReleaseId
+    bucket: BucketName
+    prefix: ObjectPrefix = "openalex"
+    datasets: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def _known_datasets(self) -> Self:
+        if unknown := sorted(set(self.datasets) - OPENALEX_CONTRACTS.keys()):
+            raise ValueError(
+                f"unknown OpenAlex --dataset {', '.join(unknown)}. "
+                f"Choose from {', '.join(OPENALEX_CONTRACTS)}"
+            )
+        return self
+
+
+class OpenAlexLoadResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    sources: LoadDatasetResult | None = None
+    works: LoadDatasetResult | None = None
+    abstracts: LoadDatasetResult | None = None
+    additional: dict[DatasetName, LoadDatasetResult] = Field(default_factory=dict)
+    read_tables: BuildReadTablesResult | None = None
+    read_tables_failure: str | None = None
+    """Why the read-table build after the load failed; the load stays applied."""
 
 
 class BatchDiffDownloadResult(BaseModel):

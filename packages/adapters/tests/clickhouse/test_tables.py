@@ -1,10 +1,15 @@
 import json
+from uuid import UUID
 
 import httpx
 import pytest
 
 from openknowledge_adapters import clickhouse
+from openknowledge_adapters.clickhouse.load_sql import sql_sha256
+from openknowledge_adapters.clickhouse.parquet_sql import parquet_upsert_query
+from openknowledge_contracts.manifests import ObjectPath, ObjectRef
 from openknowledge_contracts.tables.clickhouse import version_expression
+from openknowledge_contracts.tables.openalex import CONTRACTS as OPENALEX_CONTRACTS
 from openknowledge_contracts.tables.s2 import CITATIONS
 from openknowledge_core.ingestion import LoadDataset, LoadDatasetService
 from openknowledge_core.ingestion.errors import (
@@ -14,6 +19,7 @@ from openknowledge_core.ingestion.errors import (
     TableRejected,
     TableUnavailable,
 )
+from openknowledge_core.ingestion.models import LoadObject
 from tests.fakes.ports import PRODUCER, FakeApplied, FakeStore, clock
 
 CONFIG = clickhouse.ClickHouseConfig.model_validate(
@@ -53,7 +59,7 @@ async def test_errors_map_by_exception_code(
 
     async with clickhouse.connect(CONFIG, transport=httpx.MockTransport(handle)) as ch:
         with pytest.raises(error) as raised:
-            await ch.tables.live_rows("papers", "2026-10-06")
+            await ch.tables.table("papers")
     assert str(raised.value).startswith(message)
     assert "hunter2" not in str(raised.value)
 
@@ -91,3 +97,97 @@ async def test_citations_require_enrichment_versions_before_checkpoint_reuse(cur
             with pytest.raises(TableRejected, match="populated legacy table must be preserved"):
                 await service.prepare(command)
     assert len(queries) == 2  # No checkpoint lookup, archive scan, or INSERT on legacy versions.
+
+
+@pytest.mark.parametrize("found", [False, True])
+async def test_applied_took_and_rebased_match_target_uuid_and_releases(found: bool) -> None:
+    target_uuid = UUID("00000000-0000-0000-0000-000000000001")
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        query, params = request.content.decode(), request.url.params
+        assert (params["param_target"], params["param_uuid"]) == ("papers", str(target_uuid))
+        if "from_release" in query:
+            # A base load records no from_release; a diff records the release it starts from.
+            assert query == (
+                "SELECT 1 FROM applied WHERE target = {target:String} "
+                "AND target_uuid = {uuid:UUID} AND from_release IS NULL "
+                "AND release > {after:Date} AND release <= {through:Date} "
+                "LIMIT 1 FORMAT JSONEachRow"
+            )
+            assert (params["param_after"], params["param_through"]) == ("2026-10-06", "2026-10-13")
+        else:
+            assert query == (
+                "SELECT 1 FROM applied WHERE target = {target:String} "
+                "AND target_uuid = {uuid:UUID} AND release = {release:String} LIMIT 1 "
+                "FORMAT JSONEachRow"
+            )
+            assert params["param_release"] == "2026-10-06"
+        return httpx.Response(200, text='{"1":1}\n' if found else "")
+
+    async with clickhouse.connect(CONFIG, transport=httpx.MockTransport(handle)) as ch:
+        assert await ch.applied.took("papers", target_uuid, "2026-10-06") is found
+        assert await ch.applied.rebased("papers", target_uuid, "2026-10-06", "2026-10-13") is found
+
+
+@pytest.mark.parametrize("dataset", ["works-abstracts", "openalex-authors"])
+async def test_openalex_loads_from_the_contracts_archived_parquet(dataset: str) -> None:
+    contract = OPENALEX_CONTRACTS[dataset]
+    queries: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        queries.append(request.content.decode())
+        if "system.tables" in queries[-1]:
+            row = {"uuid": "00000000-0000-0000-0000-000000000001", "total_rows": 0}
+            return httpx.Response(200, text=json.dumps(row))
+        if queries[-1].startswith("SELECT count()"):
+            return httpx.Response(200, text='{"rows":2}')
+        return httpx.Response(200, headers={"X-ClickHouse-Summary": '{"written_rows": "2"}'})
+
+    path = ObjectPath(
+        bucket="raw",
+        name=f"openalex/2026-10-14/{contract.archived}/updated_date=2026-10-14/part_0000.parquet",
+    )
+    async with clickhouse.connect(CONFIG, transport=httpx.MockTransport(handle)) as ch:
+        table = await ch.tables.table(dataset)
+        written = await ch.tables.load(
+            LoadObject(
+                dataset=dataset,
+                into=table.into,
+                release="2026-10-14",
+                object_ref=ObjectRef(path=path, generation=1),
+            )
+        )
+        assert await ch.tables.live_rows(table, "2026-10-14") == 2
+    assert (table.archive, table.name, written) == (contract.archived, contract.table, 2)
+    assert table.staged and table.into == table.name
+    assert table.load_sql_sha256 == sql_sha256(parquet_upsert_query(contract))
+    assert queries[-2] == parquet_upsert_query(contract)
+    settings = "\nSETTINGS max_threads = 1, max_memory_usage = 6000000000"
+    assert ("max_memory_usage = 6000000000" in queries[-2]) == (dataset == "openalex-authors")
+    # A wide table's parts close at 256 MB of data, not at a row count.
+    byte_blocks = "min_insert_block_size_rows = 0, min_insert_block_size_bytes = 268435456"
+    assert (byte_blocks in queries[-2]) == (dataset == "openalex-authors")
+    assert "max_insert_block_size_rows" not in queries[-2]
+    suffix = settings if dataset == "openalex-authors" else ""
+    assert queries[-1] == (
+        "SELECT count() AS rows FROM {table:Identifier} FINAL "
+        "WHERE source_release = {release:Date} AND NOT removed"
+        f"{suffix} FORMAT JSONEachRow"
+    )
+
+
+async def test_a_retried_parquet_duplicates_check_keeps_its_query_id() -> None:
+    ids: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        ids.append(request.url.params["query_id"])
+        row: dict[str, object] = {"identical_rows": 1, "conflicting_keys": 0, "examples": []}
+        return httpx.Response(200, text=json.dumps(row))
+
+    paths = [
+        ObjectPath(bucket="raw", name=f"openalex/2026-10-14/works/part_{i}.parquet") for i in (0, 1)
+    ]
+    async with clickhouse.connect(CONFIG, transport=httpx.MockTransport(handle)) as ch:
+        for _ in range(2):
+            await ch.tables.duplicates("works", paths)
+    assert ids[0] == ids[1]

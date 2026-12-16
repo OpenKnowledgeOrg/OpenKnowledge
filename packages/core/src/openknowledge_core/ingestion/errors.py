@@ -36,8 +36,16 @@ class SourceRejected(IngestionError):
     """Semantic Scholar refused a request, or sent data this code cannot use."""
 
 
+class DatasetNotInRelease(SourceRejected):
+    """The release does not list a dataset the source registry archives."""
+
+
 class LinkExpired(IngestionError):
     """A signed link no longer works and needs a fresh listing."""
+
+
+class DatasetNotArchived(IngestionError):
+    """The source registry does not list the requested dataset."""
 
 
 class ShardNotListed(IngestionError):
@@ -100,6 +108,10 @@ class GzipInvalid(IntegrityError):
     pass
 
 
+class ParquetInvalid(IntegrityError):
+    pass
+
+
 class IncompleteTransfer(IntegrityError):
     pass
 
@@ -126,3 +138,7 @@ class ConflictingKeys(IntegrityError):
 
 class SharedCapacityError(BatchRejected):
     """An active foreign job prevents any further source work."""
+
+
+class ExportRefused(IngestionError):
+    """An export would not describe one consistent state of the corpus, so it stops."""

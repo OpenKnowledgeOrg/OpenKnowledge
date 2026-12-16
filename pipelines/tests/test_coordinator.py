@@ -2,18 +2,23 @@
 
 import asyncio
 import logging
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+import signal
+from collections.abc import AsyncGenerator, Callable, Mapping
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import AsyncMock
+from uuid import UUID
 
 import pytest
 from prefect import flow
 from prefect.client.schemas.objects import ConcurrencyLimitStrategy
 from prefect.client.schemas.schedules import CronSchedule
+from prefect.exceptions import TerminationSignal
 
 from openknowledge_contracts.datasets import ReleaseMetadata
 from openknowledge_contracts.manifests import ObjectPath
+from openknowledge_contracts.sources import SOURCES
 from openknowledge_contracts.tables.s2 import CONTRACTS
 from openknowledge_core.ingestion import (
     BatchDiffDownloadResult,
@@ -27,7 +32,7 @@ from openknowledge_core.ingestion import (
     LoadDiff,
     LoadDiffResult,
 )
-from openknowledge_core.ingestion.archive_progress import ArchiveProgress
+from openknowledge_core.ingestion.archive_progress import ArchiveProgress, HashedRef
 from openknowledge_core.ingestion.coordinator import (
     CORE_ORDER,
     LARGE_ORDER,
@@ -36,16 +41,25 @@ from openknowledge_core.ingestion.coordinator import (
     SyncIncomplete,
 )
 from openknowledge_core.ingestion.errors import (
+    BatchTimedOut,
     CredentialRejected,
     IngestionError,
     SharedCapacityError,
+    TableRejected,
 )
-from openknowledge_core.ingestion.models import TableState
-from openknowledge_pipelines import deployments
+from openknowledge_core.ingestion.models import PreparedDiff, TableState
+from openknowledge_core.ingestion.read_tables import (
+    READ_TABLES,
+    SOURCE_OF,
+    BuildReadTablesResult,
+    ReadTableResult,
+    ReadTablesPath,
+)
+from openknowledge_pipelines import admission, bootstrap, deployments
 from openknowledge_pipelines.flows import s2_batch_download, s2_sync
 from openknowledge_pipelines.flows.s2_batch_download import S2BatchDownloadFlows
 from openknowledge_pipelines.flows.s2_load import S2LoadFlows
-from openknowledge_pipelines.settings import ScheduleSettings
+from openknowledge_pipelines.settings import ScheduleSettings, SyncSettings
 from tests.fakes.ports import (
     NEXT,
     PRODUCER,
@@ -79,7 +93,7 @@ class SyncTables(FakeTables):
             update={"updates": CONTRACTS[dataset].updates}
         )
 
-    async def live_rows(self, dataset: str, release: str) -> int:
+    async def live_rows(self, table: TableState, release: str) -> int:
         return 1  # one key in the snapshot fixture
 
 
@@ -96,9 +110,12 @@ class Cycle:
             store=self.store,
             producer=PRODUCER,
             clock=clock,
+            source=SOURCES["semantic-scholar"],
         )
         self.jobs = FakeJobs(self.downloads, failing=set())
-        self.progress = ArchiveProgress(self.store, self.downloads, PRODUCER, clock)
+        self.progress = ArchiveProgress(
+            self.store, self.downloads, PRODUCER, clock, SOURCES["semantic-scholar"]
+        )
         self.loader = LoadDatasetService(
             store=self.store,
             tables=self.tables,
@@ -107,8 +124,10 @@ class Cycle:
             clock=clock,
         )
         self.events: list[tuple[str, str, str]] = []
+        self.reclaimed = 0
         self.active = 0
         self.leases = 0
+        self.loading = False
         self.fail: str | None = None
         self.command = SyncCommand(bucket="raw", prefix="s2")
 
@@ -124,8 +143,12 @@ class Cycle:
 
     @asynccontextmanager
     async def load_lease(self) -> AsyncGenerator[None]:
-        assert self.active == 0
-        yield
+        assert self.active == 1
+        self.loading = True
+        try:
+            yield
+        finally:
+            self.loading = False
 
     async def initialize(self) -> None:
         self.source.releases = [RELEASE, NEXT, TARGET]
@@ -214,6 +237,43 @@ class Cycle:
             ]
             return await self.loader.finish_diff(prepared, outcomes)
 
+        async def edges_current(releases: Mapping[str, str]) -> bool:
+            assert self.loading, "freshness must be checked under the shared lease"
+            built = [await self.applied.latest(table) for table in READ_TABLES]
+            return all(
+                row is not None
+                and row.release == releases[SOURCE_OF[table]]
+                and row.target_uuid == self.tables.uuid
+                for table, row in zip(READ_TABLES, built, strict=True)
+            )
+
+        async def reclaim() -> None:
+            assert self.loading
+            self.reclaimed += 1
+
+        async def build_read_tables() -> BuildReadTablesResult:
+            assert self.loading
+            if self.fail == "edges":
+                raise TableRejected("not enough disk")
+            citations = await self.applied.latest("citations")
+            assert citations is not None
+            self.events.append(("edges", "citations", citations.release))
+            releases: dict[str, str] = {}
+            for name in ("papers", "citations"):
+                marker = await self.applied.latest(name)
+                assert marker is not None
+                releases[name] = marker.release
+            for table in READ_TABLES:
+                await self.applied.record(
+                    applied_release(table, releases[SOURCE_OF[table]], timedelta())
+                )
+            return BuildReadTablesResult(
+                source_releases=releases,
+                tables={table: ReadTableResult(rows=1, seconds=0) for table in READ_TABLES},
+                paths={"papers": ReadTablesPath.CURRENT, "citations": ReadTablesPath.INCREMENTAL},
+                touched={"citations": 1234},
+            )
+
         return s2_sync.SyncServices(
             jobs=self.jobs,
             catalog=self.source,
@@ -226,6 +286,8 @@ class Cycle:
             loads=S2LoadFlows(load_base, load_diff),
             s2_lease=self.lease,
             load_lease=self.load_lease,
+            read_tables=AsyncMock(is_current=edges_current, reclaim=reclaim),
+            build_read_tables=build_read_tables,
         )
 
 
@@ -267,7 +329,7 @@ async def test_two_transitions_snapshot_order_distinct_targets_and_noop(
         for dataset in CORE_ORDER
         for _ in range(1 if CONTRACTS[dataset].updates == "snapshot" else 2)
     ] + ["s2orc_v2", "s2orc_v2", "embeddings-specter_v2"]
-    assert cycle.leases == 34
+    assert cycle.leases == 1
     cycle.events.clear()
     again = await s2_sync.run_sync(command, cycle.services())
     assert all(item.outcome == "current" for item in again.datasets)
@@ -295,6 +357,81 @@ async def test_core_failure_preserves_checkpoints_and_blocks_archives(
     assert applied is not None and applied.release == RELEASE
     assert all(item.final == NEXT for item in others)
     assert not any(dataset in LARGE_ORDER for _, dataset, _ in cycle.events)
+
+
+async def test_old_read_tables_rebuild_at_final_release_before_archives(cycle: Cycle) -> None:
+    for table in READ_TABLES:
+        await cycle.applied.record(applied_release(table, RELEASE, timedelta()))
+    command = cycle.command.model_copy(update={"enabled_archives": frozenset(LARGE_ORDER)})
+    services = cycle.services()
+    async with cycle.lease(), cycle.load_lease():
+        assert await services.read_tables.is_current({"papers": RELEASE, "citations": RELEASE})
+        assert not await services.read_tables.is_current({"papers": NEXT, "citations": NEXT})
+    result = await s2_sync.run_sync(command, services)
+    citations = next(item for item in result.datasets if item.dataset == "citations")
+    assert (citations.start, citations.final) == (RELEASE, NEXT)
+    assert result.read_tables is not None and result.read_tables.source_releases == {
+        "papers": NEXT,
+        "citations": NEXT,
+    }
+    assert [event for event in cycle.events if event[0] == "edges"] == [
+        ("edges", "citations", NEXT)
+    ]
+    built = cycle.events.index(("edges", "citations", NEXT))
+    assert built > cycle.events.index(("load", "citations", NEXT))
+    archives = [
+        index for index, (_, dataset, _) in enumerate(cycle.events) if dataset in LARGE_ORDER
+    ]
+    assert archives and min(archives) > built
+    for table in READ_TABLES:
+        marker = await cycle.applied.latest(table)
+        assert marker is not None and marker.release == NEXT
+
+
+async def test_read_tables_rebuild_once_per_citations_release(
+    cycle: Cycle,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(s2_sync, "get_run_logger", lambda: logging.getLogger(__name__))
+    command = cycle.command.model_copy(update={"enabled_archives": frozenset(LARGE_ORDER)})
+    cycle.fail = "edges"
+    with pytest.raises(SyncIncomplete, match="read tables: not enough disk"):
+        await s2_sync.run_sync(command, cycle.services())
+    assert not any(dataset in LARGE_ORDER for _, dataset, _ in cycle.events)
+    cycle.fail, cycle.events = None, []
+    await cycle.applied.record(applied_release(READ_TABLES[0], NEXT, timedelta()))
+    assert await cycle.applied.latest(READ_TABLES[1]) is None
+    result = await s2_sync.run_sync(command, cycle.services())
+    assert result.read_tables is not None and result.read_tables.source_releases == {
+        "papers": NEXT,
+        "citations": NEXT,
+    }
+    assert cycle.events[0] == ("edges", "citations", NEXT)
+    cycle.events.clear()
+    await s2_sync.run_sync(command, cycle.services())
+    assert cycle.events == [] and cycle.reclaimed == 1
+
+
+async def test_read_tables_rebuild_when_only_papers_moved(cycle: Cycle) -> None:
+    for dataset in CORE_ORDER:
+        await cycle.applied.record(
+            applied_release(dataset, RELEASE if dataset == "papers" else NEXT, timedelta())
+        )
+    for table in READ_TABLES:
+        await cycle.applied.record(
+            applied_release(table, RELEASE if SOURCE_OF[table] == "papers" else NEXT, timedelta())
+        )
+    services = cycle.services()
+    result = await s2_sync.run_sync(cycle.command, services)
+    papers = next(item for item in result.datasets if item.dataset == "papers")
+    citations = next(item for item in result.datasets if item.dataset == "citations")
+    assert papers.outcome == "synced" and citations.outcome == "current"
+    assert result.read_tables is not None
+    assert result.read_tables.source_releases == {"papers": NEXT, "citations": NEXT}
+    assert sum(event[0] == "edges" for event in cycle.events) == 1
+    cycle.events.clear()
+    await s2_sync.run_sync(cycle.command, services)
+    assert cycle.events == []
 
 
 @pytest.mark.parametrize("failure", ["shared", "cancel"])
@@ -437,3 +574,367 @@ async def test_orphan_recovery_precedes_source_calls(
         command = cycle.command.model_copy(update={"enabled_archives": frozenset({"s2orc_v2"})})
         await s2_sync.run_sync(command, cycle.services())
         assert order == ["inspect", "wait", "source", "source", "source"]
+
+
+async def test_competing_edge_builder_finishes_during_lease_acquisition(cycle: Cycle) -> None:
+    # Settle core loads, then invalidate one marker to require an edge rebuild.
+    await s2_sync.run_sync(cycle.command, cycle.services())
+    cycle.applied.records = [row for row in cycle.applied.records if row.target != READ_TABLES[1]]
+    cycle.events.clear()
+
+    @asynccontextmanager
+    async def competing_lease() -> AsyncGenerator[None]:
+        assert not cycle.loading
+        # The competing builder publishes before handing over the shared slot.
+        await cycle.applied.record(applied_release(READ_TABLES[1], NEXT, timedelta()))
+        async with cycle.load_lease():
+            yield
+
+    services = replace(cycle.services(), load_lease=competing_lease)
+    result = await s2_sync.run_sync(cycle.command, services)
+    assert result.read_tables is None
+    assert cycle.events == []
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_edge_freshness_failure_blocks_archives(
+    cycle: Cycle, monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    monkeypatch.setattr(s2_sync, "get_run_logger", lambda: logging.getLogger(__name__))
+    services = cycle.services()
+    check = AsyncMock(
+        side_effect=asyncio.CancelledError() if cancel else TableRejected("read denied")
+    )
+    monkeypatch.setattr(services.read_tables, "is_current", check)
+    command = cycle.command.model_copy(update={"enabled_archives": frozenset(LARGE_ORDER)})
+    if cancel:
+        with pytest.raises(asyncio.CancelledError):
+            await s2_sync.run_sync(command, services)
+    else:
+        with pytest.raises(SyncIncomplete, match="read tables: read denied"):
+            await s2_sync.run_sync(command, services)
+    assert not cycle.loading
+    assert not any(
+        action == "edges" or dataset in LARGE_ORDER for action, dataset, _ in cycle.events
+    )
+
+
+@pytest.mark.parametrize("failure", ["first", "load", "cancel", "none"])
+async def test_managed_sync_holds_one_lease_and_retains_admission_on_failure(
+    cycle: Cycle, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    slots = acquisitions = 0
+
+    @asynccontextmanager
+    async def admitted() -> AsyncGenerator[None]:
+        nonlocal slots
+        assert cycle.active == 1
+        slots += 1
+        try:
+            yield
+        except BaseException:
+            raise
+        else:
+            slots -= 1
+
+    @asynccontextmanager
+    async def source() -> AsyncGenerator[None]:
+        nonlocal acquisitions
+        acquisitions += 1
+        if failure == "first":
+            raise SharedCapacityError("busy source")
+        async with cycle.lease():
+            yield
+
+    @asynccontextmanager
+    async def opened(
+        settings: SyncSettings,
+        s2_lease: Callable[[], AbstractAsyncContextManager[None]],
+        load_lease: Callable[[], AbstractAsyncContextManager[None]],
+        *,
+        read_table_stage: Callable[[str], AbstractAsyncContextManager[None]] | None = None,
+    ) -> AsyncGenerator[s2_sync.SyncServices]:
+        yield replace(cycle.services(), s2_lease=s2_lease, load_lease=load_lease)
+
+    monkeypatch.setattr(admission, "execution", admitted)
+    monkeypatch.setattr(deployments, "one_s2_user", source)
+    monkeypatch.setattr(deployments, "one_clickhouse_loader", cycle.load_lease)
+    monkeypatch.setattr(bootstrap, "open_sync", opened)
+    monkeypatch.setattr(
+        deployments,
+        "SyncSettings",
+        lambda: SyncSettings.model_construct(
+            sync=cycle.command, image_digest=PRODUCER.image_digest
+        ),
+    )
+    if failure == "cancel":
+        cycle.fail = "cancel"
+        with pytest.raises(asyncio.CancelledError):
+            await deployments.s2_sync.fn()
+    elif failure == "load":
+        cycle.fail = "load"
+        monkeypatch.setattr(s2_sync, "get_run_logger", lambda: logging.getLogger(__name__))
+        with pytest.raises(SyncIncomplete):
+            await deployments.s2_sync.fn()
+    elif failure != "none":
+        with pytest.raises(SharedCapacityError, match="busy source"):
+            await deployments.s2_sync.fn()
+    else:
+        await deployments.s2_sync.fn()
+    assert slots == (1 if failure in ("load", "cancel") else 0)
+    assert acquisitions == 1
+
+
+@pytest.fixture
+async def managed_cycle(
+    cycle: Cycle, prefect_server: None, monkeypatch: pytest.MonkeyPatch
+) -> AsyncGenerator[Cycle]:
+    from prefect.client.orchestration import get_client
+    from prefect.client.schemas.actions import GlobalConcurrencyLimitUpdate
+
+    deployments.ensure_limits()
+    admission.status("open")
+
+    @asynccontextmanager
+    async def opened(
+        settings: SyncSettings,
+        s2_lease: Callable[[], AbstractAsyncContextManager[None]],
+        load_lease: Callable[[], AbstractAsyncContextManager[None]],
+        *,
+        read_table_stage: Callable[[str], AbstractAsyncContextManager[None]] | None = None,
+    ) -> AsyncGenerator[s2_sync.SyncServices]:
+        @asynccontextmanager
+        async def tracked() -> AsyncGenerator[None]:
+            async with s2_lease(), cycle.lease():
+                yield
+
+        @asynccontextmanager
+        async def tracked_load() -> AsyncGenerator[None]:
+            async with load_lease(), cycle.load_lease():
+                yield
+
+        yield replace(cycle.services(), s2_lease=tracked, load_lease=tracked_load)
+
+    monkeypatch.setattr(bootstrap, "open_sync", opened)
+    monkeypatch.setattr(
+        deployments,
+        "SyncSettings",
+        lambda: SyncSettings.model_construct(
+            sync=cycle.command, image_digest=PRODUCER.image_digest
+        ),
+    )
+    monkeypatch.setattr(s2_sync, "get_run_logger", lambda: logging.getLogger(__name__))
+    try:
+        yield cycle
+    finally:
+        # Isolated test database only; production occupancy needs operator reconciliation.
+        with get_client(sync_client=True) as client:
+            client.update_global_concurrency_limit(
+                admission.NAME,
+                GlobalConcurrencyLimitUpdate(limit=admission.OPEN_LIMIT, active_slots=0),
+            )
+
+
+async def test_manual_download_refuses_during_sync_load(
+    managed_cycle: Cycle, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from prefect.concurrency.asyncio import ConcurrencySlotAcquisitionError
+
+    from openknowledge_pipelines.settings import BatchSettings
+
+    entered, resume = asyncio.Event(), asyncio.Event()
+    original = managed_cycle.loader.prepare_diff
+
+    async def paused(command: LoadDiff) -> PreparedDiff:
+        entered.set()
+        await resume.wait()
+        return await original(command)
+
+    monkeypatch.setattr(managed_cycle.loader, "prepare_diff", paused)
+    monkeypatch.setattr(deployments, "BatchSettings", lambda: BatchSettings.model_construct())
+    task = asyncio.create_task(deployments.s2_sync.fn())
+    try:
+        async with asyncio.timeout(30):
+            await entered.wait()
+        assert admission.status().active_slots == 1
+        with pytest.raises(ConcurrencySlotAcquisitionError):
+            await deployments.s2_batch_download.fn(
+                DownloadDataset(bucket="raw", dataset="papers", release=NEXT)
+            )
+        assert admission.status().active_slots == 1
+    finally:
+        resume.set()
+        await task
+    assert admission.status().active_slots == 0
+
+
+async def test_sync_waits_for_standalone_load_then_finishes_without_retained_admission(
+    managed_cycle: Cycle, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from threading import Event
+    from typing import Literal
+
+    import httpx
+    from prefect.client.orchestration import PrefectClient
+    from prefect.client.schemas.objects import ConcurrencyLeaseHolder
+
+    busy = Event()
+    original = PrefectClient.increment_concurrency_slots_with_lease
+
+    async def observed(
+        client: PrefectClient,
+        names: list[str],
+        slots: int,
+        mode: Literal["concurrency", "rate_limit"],
+        lease_duration: float,
+        holder: ConcurrencyLeaseHolder | None = None,
+    ) -> httpx.Response:
+        try:
+            return await original(client, names, slots, mode, lease_duration, holder)
+        except httpx.HTTPStatusError as exc:
+            if names == [deployments.LOAD_LIMIT] and exc.response.status_code == 423:
+                busy.set()
+            raise
+
+    monkeypatch.setattr(PrefectClient, "increment_concurrency_slots_with_lease", observed)
+    acquire = deployments.one_clickhouse_loader
+    task: asyncio.Task[object] | None = None
+    try:
+        # A standalone load has already acquired capacity and admission before sync starts.
+        async with acquire(wait=False), admission.execution():
+            task = asyncio.create_task(deployments.s2_sync.fn())
+            assert await asyncio.to_thread(busy.wait, 30)
+            assert not task.done()
+            assert admission.status().active_slots == 2
+        async with asyncio.timeout(40):
+            await task
+        assert admission.status().active_slots == 0
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_managed_sync_failure_after_external_work_retains_real_admission(
+    managed_cycle: Cycle,
+) -> None:
+    managed_cycle.fail = "load"
+    with pytest.raises(SyncIncomplete):
+        await deployments.s2_sync.fn()
+    assert ("archive", "papers", NEXT) in managed_cycle.events
+    assert admission.status().active_slots == 1
+
+
+@pytest.mark.parametrize("failure", [None, "load", "edges"])
+async def test_sync_artifact_is_persisted_on_its_real_run_with_partial_outcomes(
+    managed_cycle: Cycle, failure: str | None
+) -> None:
+    from prefect.client.orchestration import get_client
+    from prefect.client.schemas.filters import (
+        ArtifactFilter,
+        ArtifactFilterFlowRunId,
+        ArtifactFilterKey,
+    )
+    from prefect.client.schemas.sorting import FlowRunSort
+    from prefect.context import FlowRunContext
+
+    managed_cycle.fail = failure
+    if failure is None:
+        await deployments.s2_sync()
+    else:
+        with pytest.raises(SyncIncomplete):
+            await deployments.s2_sync()
+    async with get_client() as client:
+        [run] = await client.read_flow_runs(sort=FlowRunSort.START_TIME_DESC, limit=1)
+        assert run.state is not None
+        assert run.state.is_completed() if failure is None else run.state.is_failed()
+        [artifact] = await client.read_artifacts(
+            artifact_filter=ArtifactFilter(
+                flow_run_id=ArtifactFilterFlowRunId(any_=[run.id]),
+                key=ArtifactFilterKey(any_=["s2-sync-results"]),
+            )
+        )
+    assert artifact.key == "s2-sync-results"
+    assert artifact.type == "markdown"
+    markdown = str(artifact.data)
+    assert f"Run: {run.id}" in markdown
+    assert f"Status: {'completed' if failure is None else 'failed'}" in markdown
+    assert "Software version:" in markdown and "Image digest:" in markdown
+    assert "| authors |" in markdown and "| synced |" in markdown
+    assert "release discovery" in markdown and "sync papers" in markdown
+    assert "Signature" not in markdown and "CLICKHOUSE_PASSWORD" not in markdown
+    if failure == "load":
+        assert f"| papers | {RELEASE} | {NEXT} | {RELEASE} | failed | 1 | 0 |" in markdown
+    elif failure == "edges":
+        assert "Rebuild failed; publication may be partial" in markdown
+    else:
+        assert "| Table | Rows inserted |" in markdown
+        assert "| citation_edges_out | 1 |" in markdown
+        assert "| citation_edges_in | 1 |" in markdown
+        assert "| papers | current | — |" in markdown
+        assert "| citations | incremental | 1234 |" in markdown
+    assert FlowRunContext.get() is None
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_status"),
+    [
+        (asyncio.CancelledError(), "interrupted"),
+        (BatchTimedOut("external work may remain"), "failed"),
+        (SharedCapacityError("foreign job"), "failed"),
+        (TerminationSignal(signal.SIGTERM), "interrupted"),
+    ],
+)
+async def test_interrupted_archive_artifact_keeps_real_partial_progress(
+    managed_cycle: Cycle,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: BaseException,
+    expected_status: str,
+) -> None:
+    from prefect.client.orchestration import get_client
+    from prefect.client.schemas.filters import (
+        ArtifactFilter,
+        ArtifactFilterFlowRunId,
+        ArtifactFilterKey,
+    )
+    from prefect.context import FlowRunContext
+
+    managed_cycle.command = managed_cycle.command.model_copy(
+        update={"enabled_archives": frozenset({"s2orc_v2"})}
+    )
+    original = managed_cycle.progress.finalize
+
+    async def finalize(
+        command: DownloadDataset | DownloadDiff, predecessor: HashedRef | None = None
+    ) -> HashedRef:
+        if command.dataset == "s2orc_v2" and command.release == TARGET:
+            raise failure
+        return await original(command, predecessor)
+
+    monkeypatch.setattr(managed_cycle.progress, "finalize", finalize)
+
+    @flow(persist_result=False)
+    async def parent() -> UUID:
+        # Exercise the production body and real artifacts while leaving the signal
+        # uncaught by a second Prefect engine, which would own a separate final state.
+        context = FlowRunContext.get()
+        assert context is not None and context.flow_run is not None
+        with pytest.raises(type(failure)) as raised:
+            await deployments.s2_sync.fn()
+        assert raised.value is failure
+        return context.flow_run.id
+
+    run_id = await parent()
+    async with get_client() as client:
+        [artifact] = await client.read_artifacts(
+            artifact_filter=ArtifactFilter(
+                flow_run_id=ArtifactFilterFlowRunId(any_=[run_id]),
+                key=ArtifactFilterKey(any_=["s2-sync-results"]),
+            )
+        )
+    markdown = str(artifact.data)
+    assert f"Status: {expected_status}" in markdown
+    assert f"| s2orc_v2 | {RELEASE} | {TARGET} | {NEXT} | {expected_status} | 1 | 0 |" in markdown
+    assert "| archive s2orc_v2 |" in markdown
+    assert "| unstarted |" not in markdown
+    assert "Prefect owns the final orchestration state" in markdown

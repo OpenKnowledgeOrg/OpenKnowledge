@@ -3,6 +3,8 @@
 The source schema mirrors one record as the provider delivers it, field for field. Nothing is
 renamed, cast or dropped, so a record that does not fit is news, not noise. Arrow lets unknown
 keys and nulls in required fields through, so a load refuses both itself, at every depth.
+A contract over a typed format such as Parquet describes the stored projection instead, and
+its load derives each column from the delivered ones.
 
 A load writes the source fields and three provenance columns:
 
@@ -18,6 +20,9 @@ and operation. A contract with an ``enriched`` field ranks a row holding it abov
 after release and deletion.
 
 A snapshot contract's table also has a ``removed`` column, which a load never sets.
+
+A source that delivers one archived dataset as several tables projects each table from it:
+the contract's ``archive`` names that dataset, and the contract's name stays its own.
 """
 
 from __future__ import annotations
@@ -57,11 +62,14 @@ class DatasetContract:
             at these paths in the raw data and fail on any; otherwise the stored empty no
             longer tells which one the source sent.
         updates: How the dataset follows its releases. ``diffs`` applies each release's
-            diff. ``snapshot`` loads every release whole and flags the keys a release no
-            longer lists in a ``removed`` column that loads never set.
+            diff. ``snapshot`` loads every release whole: a Parquet table into a copy that
+            replaces it, any other in place, flagging the keys a release no longer lists in a
+            ``removed`` column that loads never set.
         enriched: A nullable field that some records of a key may lack within one release
             while others hold it. A key may then repeat with that difference alone, as long
             as every record holding it agrees, and the table keeps a record holding it.
+        archive: The archived dataset the table is projected from, when it is not the one
+            of the contract's own name.
     """
 
     name: DatasetName
@@ -71,6 +79,7 @@ class DatasetContract:
     null_as_empty: frozenset[str] = frozenset()
     updates: UpdateMode = "diffs"
     enriched: str | None = None
+    archive: DatasetName | None = None
 
     def __post_init__(self) -> None:
         """Refuse a missing or nullable key, and field names that repeat or are taken."""
@@ -89,6 +98,11 @@ class DatasetContract:
             self.enriched in self.source.names and fields[self.enriched].nullable
         ):
             raise ValueError(f"{self.name}: enriched {self.enriched!r} must be a nullable field")
+
+    @property
+    def archived(self) -> DatasetName:
+        """The archived dataset the rows are read from."""
+        return self.archive or self.name
 
     @property
     def schema(self) -> pa.Schema:

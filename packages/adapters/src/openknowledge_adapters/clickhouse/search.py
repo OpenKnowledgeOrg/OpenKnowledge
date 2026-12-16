@@ -1,15 +1,8 @@
-"""The search source's side of ClickHouse: the latest ``papers`` and ``abstracts`` row per key.
+"""Read the latest paper, abstract and TLDR rows for each search document.
 
-The base query reads ``papers`` with ``FINAL``, which keeps one row per key and hides the
-tombstones, since a deleted paper has no document. It reads ``abstracts`` as the diff query reads
-both tables: the latest row per key by ``version``, tombstones included, because an abstract
-tombstone's version is part of its document's version, and the base and diff passes must give
-one table state one version. The diff query takes the keys that a release after ``from_release``
-touched in either table. Both read ``version``, ``source_release`` and ``is_deleted`` next to the
-fields a document needs, and pair the rows of the two tables by corpus ID in the query, whose
-rows stream in rather than load whole. A part's range is cut, as ``CorpusSlice`` says, from the
-smallest and largest key at the release, which ``bounds`` reads, so parts computed days apart
-tile the same keys whatever was loaded in between.
+Versions only rise when every read takes the latest rows; replacing merges discard older
+rows, so historical reads cannot be relied on. Release bounds only the corpus ID range
+and the diff's lower edge. Joins stay within that range and stream without a final sort.
 """
 
 from __future__ import annotations
@@ -23,7 +16,13 @@ from pydantic import ValidationError
 from openknowledge_adapters.clickhouse.client import ClickHouseClient
 from openknowledge_contracts.datasets import ReleaseId
 from openknowledge_core.ingestion.errors import TableRejected
-from openknowledge_core.search.models import AbstractRow, PaperRow, SourceRows
+from openknowledge_core.search.models import (
+    AbstractRow,
+    BestAbstractRow,
+    PaperRow,
+    SourceRows,
+    TldrRow,
+)
 
 PAPER_FIELDS = (
     "externalids",
@@ -41,15 +40,26 @@ PAPER_FIELDS = (
     "publicationtypes",
     "publicationdate",
     "journal_name",
+    "journal_volume",
+    "journal_pages",
 )
 _PAPER_COLUMNS = (
     "corpusid, version, source_release, is_deleted, externalids, url, title, authors, venue, "
     "publicationvenueid, year, referencecount, citationcount, influentialcitationcount, "
     "isopenaccess, arrayMap(f -> f.category, s2fieldsofstudy) AS s2fieldsofstudy, "
-    "publicationtypes, publicationdate, journal.name AS journal_name"
+    "publicationtypes, publicationdate, journal.name AS journal_name, "
+    "journal.volume AS journal_volume, journal.pages AS journal_pages"
 )
-_ABSTRACT_COLUMNS = "corpusid, version, source_release, is_deleted, abstract"
+_ABSTRACT_COLUMNS = "corpusid, version, source_release, is_deleted"
+_BEST_COLUMNS = "corpusid, abstract, source, work_id"
+_TLDR_COLUMNS = "corpusid, version, source_release, is_deleted, text"
 _RANGE = "corpusid BETWEEN {low:UInt64} AND {high:UInt64}"
+# A work several papers chose is likely some of theirs only, so its abstract stays out of
+# search until the matching settles who owns it.
+_UNSHARED = (
+    "NOT (source = 'openalex' AND corpusid IN "
+    f"(SELECT corpusid FROM paper_xwalk WHERE {_RANGE} AND shared_work))"
+)
 _AT = "source_release <= {release:Date}"
 _AFTER = "source_release > {from_release:Date}"
 _PROJECTION = ", ".join(
@@ -61,7 +71,13 @@ _PROJECTION = ", ".join(
         "a.version AS abstract_version",
         "a.source_release AS abstract_release",
         "a.is_deleted AS abstract_deleted",
-        "a.abstract AS abstract",
+        "b.abstract AS best_abstract",
+        "b.source AS best_source",
+        "b.work_id AS best_work_id",
+        "t.version AS tldr_version",
+        "t.source_release AS tldr_release",
+        "t.is_deleted AS tldr_deleted",
+        "t.text AS tldr",
     ]
 )
 # Unmatched abstracts come back null, and named tuples as objects, whatever the server's defaults.
@@ -74,32 +90,53 @@ BASE_QUERY = f"""
 SELECT p.corpusid AS corpusid, {_PROJECTION}
 FROM (
     SELECT {_PAPER_COLUMNS} FROM papers FINAL
-    WHERE {_RANGE} AND is_deleted = 0 AND {_AT}
+    WHERE {_RANGE} AND is_deleted = 0
 ) AS p
 LEFT JOIN (
     SELECT {_ABSTRACT_COLUMNS} FROM abstracts
-    WHERE {_RANGE} AND {_AT}
+    WHERE {_RANGE}
     {_LATEST}
 ) AS a ON a.corpusid = p.corpusid
+LEFT JOIN (
+    SELECT {_BEST_COLUMNS} FROM paper_abstract_best WHERE {_RANGE} AND {_UNSHARED}
+) AS b ON b.corpusid = p.corpusid
+LEFT JOIN (
+    SELECT {_TLDR_COLUMNS} FROM tldrs
+    WHERE {_RANGE}
+    {_LATEST}
+) AS t ON t.corpusid = p.corpusid
 {_SETTINGS}"""
 DIFF_QUERY = f"""
 WITH touched AS (
-    SELECT corpusid FROM papers WHERE {_RANGE} AND {_AFTER} AND {_AT}
+    SELECT corpusid FROM papers WHERE {_RANGE} AND {_AFTER}
     UNION DISTINCT
-    SELECT corpusid FROM abstracts WHERE {_RANGE} AND {_AFTER} AND {_AT}
+    SELECT corpusid FROM abstracts WHERE {_RANGE} AND {_AFTER}
+    UNION DISTINCT
+    SELECT corpusid FROM tldrs WHERE {_RANGE} AND {_AFTER}
+    UNION DISTINCT
+    SELECT corpusid FROM paper_abstract_best_invalidations WHERE {_RANGE} AND {_AFTER}
 )
-SELECT t.corpusid AS corpusid, {_PROJECTION}
-FROM touched AS t
+SELECT touched.corpusid AS corpusid, {_PROJECTION}
+FROM touched
 LEFT JOIN (
     SELECT {_PAPER_COLUMNS} FROM papers
-    WHERE {_RANGE} AND {_AT} AND corpusid IN (SELECT corpusid FROM touched)
+    WHERE {_RANGE} AND corpusid IN (SELECT corpusid FROM touched)
     {_LATEST}
-) AS p ON p.corpusid = t.corpusid
+) AS p ON p.corpusid = touched.corpusid
 LEFT JOIN (
     SELECT {_ABSTRACT_COLUMNS} FROM abstracts
-    WHERE {_RANGE} AND {_AT} AND corpusid IN (SELECT corpusid FROM touched)
+    WHERE {_RANGE} AND corpusid IN (SELECT corpusid FROM touched)
     {_LATEST}
-) AS a ON a.corpusid = t.corpusid
+) AS a ON a.corpusid = touched.corpusid
+LEFT JOIN (
+    SELECT {_BEST_COLUMNS} FROM paper_abstract_best
+    WHERE {_RANGE} AND corpusid IN (SELECT corpusid FROM touched) AND {_UNSHARED}
+) AS b ON b.corpusid = touched.corpusid
+LEFT JOIN (
+    SELECT {_TLDR_COLUMNS} FROM tldrs
+    WHERE {_RANGE} AND corpusid IN (SELECT corpusid FROM touched)
+    {_LATEST}
+) AS t ON t.corpusid = touched.corpusid
 {_SETTINGS}"""
 
 
@@ -112,12 +149,12 @@ class ClickHouseSearchSource:
         return int(rows[0]["low"]), int(rows[0]["high"])
 
     async def base(self, release: ReleaseId, low: int, high: int) -> AsyncGenerator[SourceRows]:
-        return self._rows(BASE_QUERY, low, high, release=release)
+        return self._rows(BASE_QUERY, low, high)
 
     async def diff(
         self, from_release: ReleaseId, release: ReleaseId, low: int, high: int
     ) -> AsyncGenerator[SourceRows]:
-        return self._rows(DIFF_QUERY, low, high, release=release, from_release=from_release)
+        return self._rows(DIFF_QUERY, low, high, from_release=from_release)
 
     async def _rows(
         self, query: str, low: int, high: int, **parameters: str
@@ -160,6 +197,24 @@ def source_rows(row: dict[str, Any]) -> SourceRows:
             version=row["abstract_version"],
             source_release=row["abstract_release"],
             is_deleted=row["abstract_deleted"],
-            abstract=row["abstract"],
         )
-    return SourceRows(corpusid=row["corpusid"], paper=paper, abstract=abstract)
+    best = None
+    if row["best_source"] is not None:
+        best = BestAbstractRow(
+            corpusid=row["corpusid"],
+            abstract=row["best_abstract"],
+            source=row["best_source"],
+            work_id=row["best_work_id"],
+        )
+    tldr = None
+    if row["tldr_version"] is not None:
+        tldr = TldrRow(
+            corpusid=row["corpusid"],
+            version=row["tldr_version"],
+            source_release=row["tldr_release"],
+            is_deleted=row["tldr_deleted"],
+            text=row["tldr"],
+        )
+    return SourceRows(
+        corpusid=row["corpusid"], paper=paper, abstract=abstract, tldr=tldr, best=best
+    )
