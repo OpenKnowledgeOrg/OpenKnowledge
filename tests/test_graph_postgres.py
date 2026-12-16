@@ -5,6 +5,7 @@ import os
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 import pytest
@@ -163,7 +164,10 @@ async def test_dispatch_retry_and_lost_delivery(engine: AsyncEngine) -> None:
     async with engine.begin() as conn:
         await conn.execute(text("UPDATE graph.jobs SET dispatch_due = clock_timestamp()"))
     assert await jobs.reconcile() == 0
-    assert await jobs.reconcile(missing=retry) == 1
+    assert await jobs.reconcile(missing=retry) == 0
+    lookup = await jobs.reserve_dispatch(for_lookup=True)
+    assert lookup and lookup.task_name == retry.task_name
+    assert await jobs.reconcile(missing=lookup) == 1
     replacement = await jobs.reserve_dispatch()
     assert replacement and replacement.task_name != first.task_name
     assert replacement.generation == first.generation + 1 and replacement.body == first.body
@@ -256,19 +260,109 @@ async def test_sweep_bounds_and_cancel_during_send(engine: AsyncEngine) -> None:
         await conn.execute(text("UPDATE graph.jobs SET lease_until = now() WHERE state='running'"))
 
     owners = {job.job_id: job.owner_id for job in batch}
+    names: list[str] = []
 
     class Queue:
-        sent = 0
-
         async def create_task(self, request: CreateTask, *, seconds: float) -> Receipt:
-            self.sent += 1
-            if self.sent == 1:
+            names.append(request.name)
+            if len(names) == 1:
                 job_id = Task.model_validate_json(request.body).job_id
                 assert await jobs.cancel(job_id, owners[job_id])
             return Receipt(name=request.name, outcome="created")
 
     client = Queue()
     assert await sweep_once(jobs, QUEUE, client) == 9
-    assert client.sent == 10
+    assert len(names) == 10
     assert await sweep_once(jobs, QUEUE, client) == 1
     assert await sweep_once(jobs, QUEUE, client) == 0
+    assert any(name.endswith(f"/graph-{batch[0].job_id.hex}-2") for name in names)
+
+
+async def test_only_confirmed_loss_replaces_an_acknowledged_task(engine: AsyncEngine) -> None:
+    jobs = PostgresRepository(engine)
+    batch = sorted((new_job() for _ in range(5)), key=lambda job: job.job_id)
+    for job in batch:
+        await jobs.insert(job)
+    sent: list[str] = []
+    checked: list[str] = []
+
+    class Queue:
+        async def create_task(self, request: CreateTask, *, seconds: float) -> Receipt:
+            sent.append(request.name)
+            return Receipt(name=request.name, outcome="created")
+
+    class Lookup:
+        async def presence(self, name: str, *, seconds: float) -> Literal["present", "missing"]:
+            assert 0 < seconds <= 2
+            checked.append(name)
+            if name == sent[0]:
+                return "present"
+            if name == sent[1]:
+                raise PermissionError
+            if name == sent[2]:
+                raise TimeoutError
+            if name == sent[3]:
+                assert await jobs.cancel(batch[3].job_id, batch[3].owner_id)
+            return "missing"
+
+    client, lookup = Queue(), Lookup()
+    assert await sweep_once(jobs, QUEUE, client) == 5
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE graph.jobs SET dispatch_due = now()"))
+    assert await sweep_once(jobs, QUEUE, client) == 0
+    for _ in range(4):
+        assert await sweep_once(jobs, QUEUE, client, lookup=lookup) == 0
+    assert await sweep_once(jobs, QUEUE, client, lookup=lookup) == 0
+    assert await sweep_once(jobs, QUEUE, client) == 1
+    assert checked == sent[:5]
+    assert len(sent) == 6 and sent[-1].endswith(f"/graph-{batch[4].job_id.hex}-2")
+    assert await jobs.claim(batch[3].job_id) == "terminal"
+
+
+async def test_lookup_failure_cannot_hold_back_sends(engine: AsyncEngine) -> None:
+    jobs = PostgresRepository(engine)
+    sent: list[str] = []
+
+    class Queue:
+        async def create_task(self, request: CreateTask, *, seconds: float) -> Receipt:
+            sent.append(request.name)
+            return Receipt(name=request.name, outcome="created")
+
+    class Lookup:
+        async def presence(self, name: str, *, seconds: float) -> Literal["present"]:
+            raise RuntimeError("lookup failed")
+
+    client = Queue()
+    await jobs.insert(new_job())
+    assert await sweep_once(jobs, QUEUE, client) == 1
+    await jobs.insert(new_job())
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE graph.jobs SET dispatch_due = now() WHERE dispatch_acked"))
+    with pytest.raises(RuntimeError):
+        await sweep_once(jobs, QUEUE, client, lookup=Lookup())
+    assert len(sent) == 2
+    assert await sweep_once(jobs, QUEUE, client) == 0
+    assert len(sent) == 2
+
+
+async def test_lookup_token_is_fenced_by_its_reservation(engine: AsyncEngine) -> None:
+    jobs = PostgresRepository(engine)
+    job = new_job()
+    await jobs.insert(job)
+    send = await jobs.reserve_dispatch()
+    assert send and await jobs.acknowledge(send)
+
+    async def lapse() -> None:
+        async with engine.begin() as conn:
+            await conn.execute(text("UPDATE graph.jobs SET dispatch_due = now()"))
+
+    await lapse()
+    old = await jobs.reserve_dispatch(for_lookup=True)
+    assert old and not await jobs.acknowledge(old)
+    await lapse()
+    assert await jobs.reconcile(missing=old) == 0
+    live = await jobs.reserve_dispatch(for_lookup=True)
+    assert live and live.task_name == old.task_name
+    assert await jobs.reconcile(missing=old) == 0
+    assert isinstance(await jobs.claim(job.job_id), Attempt)
+    assert await jobs.reconcile(missing=live) == 0

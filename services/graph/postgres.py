@@ -60,15 +60,15 @@ class PostgresRepository:
                 ),
             )
 
-    async def reserve_dispatch(self) -> Dispatch | None:
-        """Reserve one pending enqueue. On uncertain delivery let it retry under the same name."""
+    async def reserve_dispatch(self, *, for_lookup: bool = False) -> Dispatch | None:
+        """Reserve a pending enqueue or rotate one overdue acknowledgement behind its peers."""
         reservation_id = uuid4()
         async with self._engine.begin() as connection:
             pending = await connection.execute(
                 text("""
                     WITH due AS (
                         SELECT job_id FROM graph.jobs
-                        WHERE state = 'queued' AND NOT dispatch_acked AND attempts < 3
+                        WHERE state = 'queued' AND dispatch_acked = :acked AND attempts < 3
                           AND dispatch_due <= statement_timestamp()
                           AND expires_at > statement_timestamp()
                         ORDER BY dispatch_due, job_id LIMIT 1 FOR UPDATE SKIP LOCKED
@@ -79,7 +79,7 @@ class PostgresRepository:
                     FROM due WHERE j.job_id = due.job_id
                     RETURNING j.job_id, j.dispatch_generation
                 """),
-                {"reservation": reservation_id},
+                {"reservation": reservation_id, "acked": for_lookup},
             )
             row = pending.one_or_none()
             if row is None:
@@ -98,7 +98,8 @@ class PostgresRepository:
                     UPDATE graph.jobs SET dispatch_acked = true, reservation_id = NULL,
                                           dispatch_due = statement_timestamp() + interval '5 min'
                     WHERE job_id = :job_id AND dispatch_generation = :generation
-                      AND reservation_id = :reservation_id AND dispatch_due > statement_timestamp()
+                      AND NOT dispatch_acked AND reservation_id = :reservation_id
+                      AND dispatch_due > statement_timestamp()
                       AND expires_at > statement_timestamp()
                     RETURNING job_id
                 """),
@@ -122,7 +123,8 @@ class PostgresRepository:
                             OR (state = 'running' AND lease_until <= statement_timestamp())
                             OR (state = 'queued' AND dispatch_acked AND job_id = :missing_id
                                 AND dispatch_generation = :missing_generation
-                                AND dispatch_due <= statement_timestamp()))
+                                AND reservation_id = :missing_reservation
+                                AND dispatch_due > statement_timestamp()))
                         ORDER BY expires_at, job_id LIMIT 100 FOR UPDATE SKIP LOCKED
                     )
                     UPDATE graph.jobs AS j
@@ -137,6 +139,7 @@ class PostgresRepository:
                 {
                     "missing_id": missing.job_id if missing else None,
                     "missing_generation": missing.generation if missing else None,
+                    "missing_reservation": missing.reservation_id if missing else None,
                 },
             )
             return len(updated.all())

@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from services.graph.postgres import Dispatch, PostgresRepository
 
 CREATE_TIMEOUT = 5.0
+LOOKUP_TIMEOUT = 2.0
 
 
 class CreateTask(BaseModel, strict=True, frozen=True, extra="forbid"):
@@ -47,7 +48,35 @@ class QueueClient(Protocol):
         ...
 
 
-async def sweep_once(jobs: PostgresRepository, queue: GraphQueue, client: QueueClient) -> int:
+class TaskLookup(Protocol):
+    async def presence(
+        self, name: str, *, seconds: float
+    ) -> Literal["present", "missing", "unknown"]:
+        """Only report missing for confirmed absence of this exact task. Denials are unknown."""
+        ...
+
+
+async def _missing(
+    jobs: PostgresRepository, queue: GraphQueue, lookup: TaskLookup
+) -> Dispatch | None:
+    check = await jobs.reserve_dispatch(for_lookup=True)
+    if check is None:
+        return None
+    try:
+        async with asyncio.timeout(LOOKUP_TIMEOUT):
+            status = await lookup.presence(queue.request(check).name, seconds=LOOKUP_TIMEOUT)
+    except OSError:
+        return None
+    return check if status == "missing" else None
+
+
+async def sweep_once(
+    jobs: PostgresRepository,
+    queue: GraphQueue,
+    client: QueueClient,
+    *,
+    lookup: TaskLookup | None = None,
+) -> int:
     """Return the number of live acknowledgements. Failures leave reservations to expire."""
     acknowledged = 0
     # Stay inside the 30s reservation. A backlog alone never proves a task is missing.
@@ -64,4 +93,8 @@ async def sweep_once(jobs: PostgresRepository, queue: GraphQueue, client: QueueC
                 raise ValueError("unexpected graph task receipt")
             if await jobs.acknowledge(dispatch):
                 acknowledged += 1
+        # Optional and last, so a failing lookup cannot hold back pending sends.
+        # The replacement is sent by the next sweep.
+        if lookup is not None and (missing := await _missing(jobs, queue, lookup)):
+            await jobs.reconcile(missing=missing)
     return acknowledged

@@ -96,6 +96,7 @@ and body, then acknowledge creation or `ALREADY_EXISTS`. On uncertain delivery
 retry the same name. An acknowledgement can return false after a claim or a
 new reservation. Leave the newer state intact. Any generation can wake a job,
 but only the current lease holder can publish.
-Run `reconcile()` even when the queue stops retrying. After five minutes, confirm
-the exact task is missing before passing it to reconciliation. A backlog alone
-must never trigger a replacement.
+Run `sweep_once` even when the queue stops retrying. With a separate read-only
+lookup, each sweep checks one overdue acknowledgement after pending sends.
+Only a confirmed missing task with a live lookup reservation is replaced on
+the next sweep. Without lookup, acknowledged tasks can wait until expiry.
