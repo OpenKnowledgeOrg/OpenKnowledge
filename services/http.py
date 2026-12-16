@@ -1,6 +1,7 @@
 """Shared HTTP boundaries. Never relay an upstream body, URL or exception."""
 
 import asyncio
+import ssl
 from secrets import compare_digest
 from typing import Annotated
 
@@ -73,13 +74,18 @@ def api(name: str) -> FastAPI:
 
 
 async def fetch(
-    request: httpx.Request, *, seconds: int, internal: bool = False, auth: httpx.Auth | None = None
+    request: httpx.Request,
+    *,
+    seconds: int,
+    internal: bool = False,
+    auth: httpx.Auth | None = None,
+    tls: ssl.SSLContext | None = None,
 ) -> bytes:
     """One attempt with a wall-clock deadline and bounded, uncompressed input."""
     try:
         async with (
             asyncio.timeout(seconds),
-            httpx.AsyncClient(trust_env=False, timeout=seconds) as client,
+            httpx.AsyncClient(trust_env=False, timeout=seconds, verify=tls or True) as client,
         ):
             request.headers["Accept-Encoding"] = "identity"
             response = await client.send(request, stream=True, auth=auth)

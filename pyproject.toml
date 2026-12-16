@@ -29,8 +29,8 @@ openknowledge-pipelines = { workspace = true }
 [dependency-groups]
 services = [
     "openknowledge-contracts",
-    # Prefect 3.8.8 still uses Body(min_items=...), removed in FastAPI 0.155.
-    "fastapi>=0.139,<0.155",
+    # Prefect 3.8.8 sends null filter limits, rejected from FastAPI 0.151.
+    "fastapi>=0.139,<0.151",
     "httpx>=0.28,<1",
     "pydantic-settings>=2,<3",
     "pyjwt[crypto]>=2.10,<3",

@@ -13,7 +13,9 @@ uv run --locked --only-group services uvicorn services.search.main:create_app --
 
 - App only gets `OK_SEARCH_URL` (locally `http://127.0.0.1:8101`, HTTPS for WorkOS).
 - Search alone gets `OPENSEARCH_URL`, `OPENSEARCH_USERNAME` and `OPENSEARCH_PASSWORD` with
-  read-only access to the `papers` alias.
+  read-only access to the `papers` alias. For a private issuer, inject the versioned
+  CA certificate bundle as `OPENSEARCH_CA_PEM`. Only the store client uses these roots.
+  Hostname and certificate validation remain mandatory.
 - Portable mode defaults to `OK_SEARCH_AUTH=bearer`. Both services need the same random
   `OK_SEARCH_TOKEN` of at least 32 printable ASCII characters without spaces.
 - For [private Cloud Run](https://docs.cloud.google.com/run/docs/authenticating/service-to-service)
