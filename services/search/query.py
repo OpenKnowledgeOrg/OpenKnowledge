@@ -57,7 +57,7 @@ def _term(kind: Identifier, value: str, boost: int = 50) -> JsonValue:
     return {"term": {field: {"value": value, "case_insensitive": True, "boost": boost}}}
 
 
-# Keep the worst escaped JSON below the 2 MiB transport limit, even for 20 hits.
+# For valid publisher records, even 20 hits with fully escaped text fit below 2 MiB.
 # Fetch one extra code point for the API's excerpt and detail truncation flags.
 _PROJECT = """
 String prefix(String s, int n) {
@@ -74,6 +74,11 @@ String identifier(String s, int n) {
 }
 def d = params._source;
 def ids = d.externalids;
+def origin = d.abstract_source;
+// Only an absent v2 field can imply S2. Never turn malformed provenance into null.
+if (d.containsKey('abstract_source') && !(origin instanceof String && origin.length() <= 16)) {
+    origin = 'unknown';
+}
 def authors = null;
 if (d.authors != null) {
     authors = [];
@@ -86,7 +91,7 @@ return [
     'title': label(d.title, 2048), 'venue': label(d.venue, 512),
     'authors': authors, 'author_count': d.authors == null ? null : d.authors.size(),
     'abstract': prefix(d.abstract, params.abstract_limit),
-    'abstract_source': identifier(d.abstract_source, 16),
+    'abstract_source': origin,
     'tldr': prefix(d.tldr, params.tldr_limit),
     'year': d.year, 'citationcount': d.citationcount, 'referencecount': d.referencecount,
     'isopenaccess': d.isopenaccess, 'source_release': d.source_release,
