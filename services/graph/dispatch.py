@@ -1,0 +1,67 @@
+"""One explicitly invoked graph sweep. The queue owns the OIDC identity and audience."""
+
+import asyncio
+from typing import Literal, Protocol
+
+from pydantic import BaseModel, Field
+
+from services.graph.postgres import Dispatch, PostgresRepository
+
+CREATE_TIMEOUT = 5.0
+
+
+class CreateTask(BaseModel, strict=True, frozen=True, extra="forbid"):
+    parent: str
+    name: str
+    url: str
+    body: bytes
+    http_method: Literal["POST"] = "POST"
+    content_type: Literal["application/json"] = "application/json"
+    dispatch_deadline_seconds: Literal[1500] = 1500
+
+
+class GraphQueue(BaseModel, strict=True, frozen=True, extra="forbid"):
+    project_id: str = Field(pattern=r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
+    project_number: str = Field(pattern=r"^[1-9][0-9]{0,19}$")
+    region: str = Field(pattern=r"^[a-z]+-[a-z]+[0-9]+$")
+
+    def request(self, dispatch: Dispatch) -> CreateTask:
+        parent = f"projects/{self.project_id}/locations/{self.region}/queues/ok-graph"
+        host = f"ok-graph-{self.project_number}.{self.region}.run.app"
+        return CreateTask(
+            parent=parent,
+            name=f"{parent}/tasks/{dispatch.task_name}",
+            url=f"https://{host}/v1/tasks/graph",
+            body=dispatch.body,
+        )
+
+
+class Receipt(BaseModel, strict=True, frozen=True, extra="forbid"):
+    name: str
+    outcome: Literal["created", "already_exists"]
+
+
+class QueueClient(Protocol):
+    async def create_task(self, request: CreateTask, *, seconds: float) -> Receipt:
+        """One attempt. Only translate ALREADY_EXISTS for the requested task. Raise otherwise."""
+        ...
+
+
+async def sweep_once(jobs: PostgresRepository, queue: GraphQueue, client: QueueClient) -> int:
+    """Return the number of live acknowledgements. Failures leave reservations to expire."""
+    acknowledged = 0
+    # Stay inside the 30s reservation. A backlog alone never proves a task is missing.
+    async with asyncio.timeout(20):
+        await jobs.reconcile()
+        for _ in range(10):
+            dispatch = await jobs.reserve_dispatch()
+            if dispatch is None:
+                break
+            request = queue.request(dispatch)
+            async with asyncio.timeout(CREATE_TIMEOUT):
+                receipt = await client.create_task(request, seconds=CREATE_TIMEOUT)
+            if receipt.name != request.name:
+                raise ValueError("unexpected graph task receipt")
+            if await jobs.acknowledge(dispatch):
+                acknowledged += 1
+    return acknowledged

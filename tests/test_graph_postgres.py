@@ -12,11 +12,14 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+from services.graph import dispatch as sender
+from services.graph.dispatch import CreateTask, GraphQueue, Receipt, sweep_once
 from services.graph.main import Attempt, Repository, Task
 from services.graph.main_path import MainPath, main_path
 from services.graph.postgres import Job, PostgresRepository
 from tests.test_graph import graph
 
+QUEUE = GraphQueue(project_id="graph-test", project_number="123456789", region="europe-west4")
 SCHEMA = (Path(__file__).parents[1] / "services/graph/jobs.sql").read_text()
 
 
@@ -196,3 +199,76 @@ async def test_sweep_recovers_worker_loss_without_delivery(engine: AsyncEngine) 
             text("SELECT state, attempts, dispatch_generation FROM graph.jobs")
         )
         assert row.one() == ("failed", 3, 3)
+
+
+async def test_uncertain_enqueue_reuses_exact_task(
+    engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    jobs = PostgresRepository(engine)
+    job = new_job()
+    await jobs.insert(job)
+    requests: list[CreateTask] = []
+    monkeypatch.setattr(sender, "CREATE_TIMEOUT", 0.05)
+
+    class Queue:
+        async def create_task(self, request: CreateTask, *, seconds: float) -> Receipt:
+            assert seconds == 0.05
+            requests.append(request)
+            if len(requests) == 1:
+                await asyncio.Event().wait()  # Created, but the response never arrived.
+            name = "another-task" if len(requests) == 2 else request.name
+            return Receipt(name=name, outcome="already_exists")
+
+    client = Queue()
+    with pytest.raises(TimeoutError):
+        await sweep_once(jobs, QUEUE, client)
+    assert await sweep_once(jobs, QUEUE, client) == 0
+    parent = "projects/graph-test/locations/europe-west4/queues/ok-graph"
+    assert requests[0].model_dump() == {
+        "parent": parent,
+        "name": f"{parent}/tasks/graph-{job.job_id.hex}-1",
+        "url": "https://ok-graph-123456789.europe-west4.run.app/v1/tasks/graph",
+        "http_method": "POST",
+        "content_type": "application/json",
+        "body": f'{{"job_id":"{job.job_id}"}}'.encode(),
+        "dispatch_deadline_seconds": 1500,
+    }
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE graph.jobs SET dispatch_due = clock_timestamp()"))
+    with pytest.raises(ValueError, match="receipt"):
+        await sweep_once(jobs, QUEUE, client)
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE graph.jobs SET dispatch_due = clock_timestamp()"))
+    assert await sweep_once(jobs, QUEUE, client) == 1
+    assert requests == [requests[0]] * 3
+    async with engine.connect() as conn:
+        row = await conn.execute(text("SELECT dispatch_acked, attempts FROM graph.jobs"))
+        assert row.one() == (True, 0)
+
+
+async def test_sweep_bounds_and_cancel_during_send(engine: AsyncEngine) -> None:
+    jobs = PostgresRepository(engine)
+    batch = [new_job() for _ in range(11)]
+    for job in batch:
+        await jobs.insert(job)
+    assert isinstance(await jobs.claim(batch[0].job_id), Attempt)
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE graph.jobs SET lease_until = now() WHERE state='running'"))
+
+    owners = {job.job_id: job.owner_id for job in batch}
+
+    class Queue:
+        sent = 0
+
+        async def create_task(self, request: CreateTask, *, seconds: float) -> Receipt:
+            self.sent += 1
+            if self.sent == 1:
+                job_id = Task.model_validate_json(request.body).job_id
+                assert await jobs.cancel(job_id, owners[job_id])
+            return Receipt(name=request.name, outcome="created")
+
+    client = Queue()
+    assert await sweep_once(jobs, QUEUE, client) == 9
+    assert client.sent == 10
+    assert await sweep_once(jobs, QUEUE, client) == 1
+    assert await sweep_once(jobs, QUEUE, client) == 0
