@@ -110,18 +110,11 @@ def routes(config: Settings) -> APIRouter:
             raise Problem(503, "upstream_unavailable")
         hit = reply.hits.hits[0]
         source = hit.source
-        # Only known v2 records predate the need for an explicit abstract origin.
-        origin = (
-            paper.abstract_source
-            if source.abstract_source or source.contract_version == 2
-            else None
-        )
-        abstract = source.abstract if origin else None
+        abstract = source.abstract if paper.abstract_source else None
         return PaperLookup(
             data=PaperDetail(
-                **paper.model_dump(exclude={"abstract", "abstract_source", "tldr"}),
+                **paper.model_dump(exclude={"abstract", "tldr"}),
                 snapshot=hit.index,
-                abstract_source=origin,
                 abstract=excerpt(abstract, MAX_ABSTRACT),
                 abstract_truncated=len(abstract or "") > MAX_ABSTRACT,
                 tldr=excerpt(source.tldr, MAX_TLDR),
