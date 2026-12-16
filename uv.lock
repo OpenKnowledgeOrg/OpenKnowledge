@@ -34,7 +34,7 @@ members = [
 
 [manifest.dependency-groups]
 dev = [
-    { name = "fastapi", specifier = ">=0.139,<0.155" },
+    { name = "fastapi", specifier = ">=0.139,<0.151" },
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "import-linter", specifier = ">=2.15,<3" },
     { name = "openknowledge-contracts", editable = "packages/contracts" },
@@ -49,7 +49,7 @@ dev = [
     { name = "uvicorn", specifier = ">=0.30,<1" },
 ]
 services = [
-    { name = "fastapi", specifier = ">=0.139,<0.155" },
+    { name = "fastapi", specifier = ">=0.139,<0.151" },
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "openknowledge-contracts", editable = "packages/contracts" },
     { name = "pydantic-settings", specifier = ">=2,<3" },
@@ -961,7 +961,7 @@ wheels = [
 
 [[package]]
 name = "fastapi"
-version = "0.154.0"
+version = "0.150.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "annotated-doc" },
@@ -971,9 +971,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "typing-inspection" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ce/6d/13cd0ba9a4e335fb7ab907d7f622a0d26e88447309e39b2a0daf229d14ea/fastapi-0.154.0.tar.gz", hash = "sha256:8989cd9bf0a368d465b80eb696e880def8363be0ed2441518ef3c4f76b47c0cd", size = 492263, upload-time = "2026-10-20T15:47:50.396Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/35/ae/3c8fe5ea133a13dbdb0c84e586087aa811f311cb11b00efdb11c364793e6/fastapi-0.150.0.tar.gz", hash = "sha256:97583806e6de1b6fc299866bdb88730fa311ff640829af876c9e847f4c3a3b29", size = 483799, upload-time = "2026-10-19T22:39:44.108Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/eb/0f/6d0d53d043e532d1c39369bc8a2d1e6d80a9648483b4e6d605885a15fe98/fastapi-0.154.0-py3-none-any.whl", hash = "sha256:339a8fad10b98ecf9f15b5b1cfadc276d64556578f5fbfa475091901a45cbfd7", size = 146668, upload-time = "2026-10-20T15:47:48.852Z" },
+    { url = "https://files.pythonhosted.org/packages/14/41/7c472e281c147dae4f1dd4a85d9a1b7f6ce8b919e4053f14c83abb1488c7/fastapi-0.150.0-py3-none-any.whl", hash = "sha256:e566bc3f1347cfacf61f2f9ea1d7ab4576fbcff02eb9747c2807b8ced16d9e9a", size = 145281, upload-time = "2026-10-19T22:39:42.71Z" },
 ]
 
 [[package]]
