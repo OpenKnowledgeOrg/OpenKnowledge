@@ -66,7 +66,7 @@ def routes(config: Settings) -> APIRouter:
 
     router = APIRouter(dependencies=[Depends(authenticate)])
 
-    async def read(query: SearchRequest) -> tuple[Reply, SearchResponse]:
+    async def read(query: SearchRequest, *, detail: bool = False) -> tuple[Reply, SearchResponse]:
         if (
             not config.opensearch_url
             or not config.opensearch_username
@@ -76,7 +76,7 @@ def routes(config: Settings) -> APIRouter:
         if slots.locked():
             raise Problem(429, "rate_limited")
         async with slots:
-            interpretation, body = build_query(query)
+            interpretation, body = build_query(query, detail=detail)
             request = httpx.Request(
                 "POST",
                 f"{config.opensearch_url}{PAPERS.name}/_search",
@@ -100,7 +100,7 @@ def routes(config: Settings) -> APIRouter:
 
     @router.get("/papers/{paper_id}")
     async def detail(paper_id: CorpusId) -> PaperLookup:
-        reply, page = await read(SearchRequest(q=f"corpusid:{paper_id}", limit=1))
+        reply, page = await read(SearchRequest(q=f"corpusid:{paper_id}", limit=1), detail=True)
         if page.meta.total_relation != "eq" or page.meta.total != len(page.data):
             raise Problem(503, "upstream_unavailable")
         if not page.data:

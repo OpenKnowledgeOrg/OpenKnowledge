@@ -5,7 +5,7 @@ from urllib.parse import unquote
 
 from pydantic import JsonValue
 
-from openknowledge_contracts.api import Flow, Identifier, SearchRequest
+from openknowledge_contracts.api import MAX_ABSTRACT, MAX_TLDR, Flow, Identifier, SearchRequest
 from services.http import Problem
 
 _PREFIXES: dict[str, Identifier] = {
@@ -57,7 +57,48 @@ def _term(kind: Identifier, value: str, boost: int = 50) -> JsonValue:
     return {"term": {field: {"value": value, "case_insensitive": True, "boost": boost}}}
 
 
-def build_query(request: SearchRequest) -> tuple[Flow | Identifier, dict[str, JsonValue]]:
+# Keep the worst escaped JSON below the 2 MiB transport limit, even for 20 hits.
+# Fetch one extra code point for the API's excerpt and detail truncation flags.
+_PROJECT = """
+String prefix(String s, int n) {
+    if (s == null || s.length() <= n ||
+        (s.length() < 2*n && s.codePointCount(0, s.length()) <= n)) return s;
+    return s.substring(0, s.offsetByCodePoints(0, n));
+}
+String label(String s, int n) {
+    String part = prefix(s, n);
+    return part == s ? s : prefix(part, n-1) + '…';
+}
+String identifier(String s, int n) {
+    return s != null && s.length() <= n ? s : null;
+}
+def d = params._source;
+def ids = d.externalids;
+def authors = null;
+if (d.authors != null) {
+    authors = [];
+    for (int i = 0; i < 5 && i < d.authors.size(); ++i) {
+        authors.add(label(d.authors[i]?.name, 256));
+    }
+}
+return [
+    'corpusid': d.corpusid, 'contract_version': d.contract_version,
+    'title': label(d.title, 2048), 'venue': label(d.venue, 512),
+    'authors': authors, 'author_count': d.authors == null ? null : d.authors.size(),
+    'abstract': prefix(d.abstract, params.abstract_limit),
+    'abstract_source': identifier(d.abstract_source, 16),
+    'tldr': prefix(d.tldr, params.tldr_limit),
+    'year': d.year, 'citationcount': d.citationcount, 'referencecount': d.referencecount,
+    'isopenaccess': d.isopenaccess, 'source_release': d.source_release,
+    'externalids': ['DOI': identifier(ids?.DOI, 1024), 'ArXiv': identifier(ids?.ArXiv, 128),
+                    'PubMed': identifier(ids?.PubMed, 32)]
+];
+"""
+
+
+def build_query(
+    request: SearchRequest, *, detail: bool = False
+) -> tuple[Flow | Identifier, dict[str, JsonValue]]:
     q = request.q
     filters: list[JsonValue] = []
     for field, low, high in (
@@ -132,7 +173,8 @@ def build_query(request: SearchRequest) -> tuple[Flow | Identifier, dict[str, Js
             }
         }
 
-    # Limit large author lists in the store, before they cross the wire.
+    if detail and request.limit != 1:
+        raise ValueError("detail requires one hit")
     return exact[0] if exact else request.flow, {
         "query": query,
         "from": request.offset,
@@ -140,37 +182,15 @@ def build_query(request: SearchRequest) -> tuple[Flow | Identifier, dict[str, Js
         "timeout": "4s",
         "sort": [sort, {"corpusid": "asc"}],
         "track_total_hits": 1000,
-        "_source": {
-            "includes": [
-                "corpusid",
-                "contract_version",
-                "title",
-                "referencecount",
-                "abstract",
-                "abstract_source",
-                "tldr",
-                "venue",
-                "year",
-                "citationcount",
-                "isopenaccess",
-                "externalids.DOI",
-                "externalids.ArXiv",
-                "externalids.PubMed",
-                "source_release",
-            ]
-        },
+        "_source": False,
         "script_fields": {
-            "authors": {
+            "paper": {
                 "script": {
-                    "source": (
-                        "def a = params._source.authors; "
-                        "return a == null || a.size() <= 5 ? a : a.subList(0, 5)"
-                    )
-                }
-            },
-            "author_count": {
-                "script": {
-                    "source": ("def a = params._source.authors; return a == null ? null : a.size()")
+                    "source": _PROJECT,
+                    "params": {
+                        "abstract_limit": (MAX_ABSTRACT if detail else 600) + 1,
+                        "tldr_limit": (MAX_TLDR if detail else 400) + 1,
+                    },
                 }
             },
         },

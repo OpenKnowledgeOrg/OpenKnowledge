@@ -113,20 +113,19 @@ async def check_indexed_search(origin: str, index: str) -> None:
 async def test_search(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     store = FastAPI()
     received: list[dict[str, Any]] = []
-    hit: dict[str, Any] = {
-        "_index": "papers-v3-test",
-        "_source": {
-            "corpusid": "42",
-            "title": "Test paper",
-            "contract_version": 3,
-            "citationcount": 0,
-            "source_release": "2026-11-01",
-            "private": "withheld",
-            "abstract": "withheld without a known source",
-            "externalids": {"ArXiv": "2401.12345"},
-        },
-        "fields": {"authors": [{"name": "Test Author"}], "author_count": [1]},
+    source: dict[str, Any] = {
+        "corpusid": "42",
+        "title": "Test paper",
+        "contract_version": 3,
+        "citationcount": 0,
+        "source_release": "2026-11-01",
+        "private": "withheld",
+        "abstract": "withheld without a known source",
+        "externalids": {"ArXiv": "2401.12345"},
+        "authors": ["Test Author"],
+        "author_count": 1,
     }
+    hit = {"_index": "papers-v3-test", "fields": {"paper": [source]}}
     reply: dict[str, Any] = {
         "timed_out": False,
         "_shards": {"total": 1, "successful": 1, "failed": 0},
@@ -171,7 +170,7 @@ async def test_search(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCapture
             len(clauses) == 1 and clauses[0]["term"]["externalids.ArXiv"]["value"] == "2401.12345"
         )
 
-        hit["_source"].update(abstract_source="openalex", abstract="a" * 650)
+        source.update(abstract_source="openalex", abstract="a" * 650)
         result = await client.get(
             f"{path}?q=test+topic&flow=topic&year_from=2012&open_access=false"
             "&citation_min=5&sort=citations_desc"
