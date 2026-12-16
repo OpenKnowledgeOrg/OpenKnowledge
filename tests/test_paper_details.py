@@ -35,7 +35,7 @@ async def test_paper_details() -> None:
         "externalids": {"DOI": "10.1000/example"},
         "private": "withheld",
     }
-    hit = {"_source": source, "_index": "papers-v3-test"}
+    hit = {"fields": {"paper": [source]}, "_index": "papers-v3-test"}
     hits = [hit]
     reads = 0
 
