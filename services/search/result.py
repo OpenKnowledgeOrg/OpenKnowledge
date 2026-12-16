@@ -122,7 +122,9 @@ class Reply(BaseModel):
             raise Problem(503, "upstream_unavailable")
         hits, total = self.hits.hits, self.hits.total
         indices = {hit.index for hit in hits}
-        if len(hits) > request.limit or len(indices) > 1:
+        minimum = min(request.limit, max(total.value - request.offset, 0))
+        maximum = minimum if total.relation == "eq" else request.limit
+        if not minimum <= len(hits) <= maximum or len(indices) > 1:
             raise Problem(503, "upstream_unavailable")
         end = request.offset + len(hits)
         more = len(hits) == request.limit and (total.relation == "gte" or end < total.value)
