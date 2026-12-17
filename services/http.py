@@ -10,6 +10,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from pydantic import AfterValidator, BaseModel, HttpUrl, SecretStr, ValidationError
 from starlette.exceptions import HTTPException
+from starlette.requests import ClientDisconnect
 
 from services.observability import configure_logging, failure, observe
 
@@ -88,6 +89,8 @@ async def read_json[T: BaseModel](request: Request, model: type[T], *, limit: in
                     raise Problem(413, "payload_too_large")
                 body.extend(chunk)
         return model.model_validate_json(body)
+    except ClientDisconnect:
+        raise Problem(400, "client_disconnected") from None
     except TimeoutError:
         raise Problem(408, "request_timeout") from None
     except ValidationError:
