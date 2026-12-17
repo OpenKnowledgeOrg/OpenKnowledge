@@ -1,19 +1,33 @@
 """Private dispatch only. A durable job store and queue are required before rollout."""
 
 import asyncio
-from collections.abc import Awaitable, Callable
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Annotated, Literal, Protocol, Self
 
 from fastapi import FastAPI, Request, Response
 from pydantic import UUID4, BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from services.graph.main_path import Digest, GraphInput, MainPath, main_path
+from services.graph.main_path import Digest, GraphInput, MainPath
 from services.http import Origin, Problem, api, read_json
 from services.service_auth import GOOGLE_KEYS, require_google_caller
 from services.signing import SigningKeys
 
 DEADLINE = 10.0
+# Isolated mode ignores PYTHON* variables, the user site and the working directory.
+# -B restores the image's PYTHONDONTWRITEBYTECODE.
+CHILD = (
+    sys.executable,
+    "-I",
+    "-B",
+    "-c",
+    "import sys; sys.path.insert(0, sys.argv[1]); "
+    "from services.graph.main_path import serve; serve()",
+    str(Path(__file__).resolve().parents[2]),
+)
 
 
 class Settings(BaseSettings):
@@ -61,9 +75,33 @@ class Repository(Protocol):
         ...
 
 
-async def _run(
-    repository: Repository, job_id: UUID4, compute: Callable[[GraphInput], Awaitable[MainPath]]
-) -> None:
+async def compute_in_child(graph: GraphInput) -> MainPath:
+    """Kill timed-out work and reap it before releasing the only worker slot."""
+    data = graph.model_dump_json().encode()
+    # Own the child before the first await. On cancellation kill it before joining
+    # the pipe reader, then close the pipes even if the executor never started.
+    with (
+        subprocess.Popen(  # noqa: ASYNC220
+            CHILD,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env={},
+        ) as process,
+        ThreadPoolExecutor(max_workers=1) as reader,
+    ):
+        try:
+            loop = asyncio.get_running_loop()
+            output, _ = await loop.run_in_executor(reader, process.communicate, data)
+        except BaseException:
+            process.kill()
+            raise
+    if process.returncode != 0:
+        raise RuntimeError(f"graph computation exited with {process.returncode}")
+    return MainPath.model_validate_json(output)
+
+
+async def _run(repository: Repository, job_id: UUID4) -> None:
     attempt = await repository.claim(job_id)
     if attempt == "unknown":
         raise Problem(404, "not_found")
@@ -73,7 +111,7 @@ async def _run(
         return
     if attempt.graph.fingerprint() != attempt.input_sha256:
         raise Problem(503, "input_mismatch")
-    result = await compute(attempt.graph)
+    result = await compute_in_child(attempt.graph)
     if not await repository.publish(job_id, attempt.attempt_id, result):
         raise Problem(503, "lease_lost")
 
@@ -83,18 +121,6 @@ def create_app(*, repository: Repository | None = None) -> FastAPI:
     config = Settings()
     keys = SigningKeys(GOOGLE_KEYS)
     slot = asyncio.Lock()
-    pending: set[asyncio.Task[MainPath]] = set()
-
-    def finished(task: asyncio.Task[MainPath]) -> None:
-        pending.discard(task)
-        if not task.cancelled():
-            task.exception()  # Retrieve late errors even if the request was cancelled.
-
-    async def compute(graph: GraphInput) -> MainPath:
-        task = asyncio.create_task(asyncio.to_thread(main_path, graph))
-        pending.add(task)
-        task.add_done_callback(finished)
-        return await asyncio.shield(task)
 
     @app.post("/v1/tasks/graph", status_code=204)
     async def dispatch(request: Request) -> Response:
@@ -103,15 +129,14 @@ def create_app(*, repository: Repository | None = None) -> FastAPI:
         )
         if repository is None:
             raise Problem(503, "graph_unavailable")
-        # A cancelled request releases the lock before its CPU thread stops.
-        if slot.locked() or pending:
+        if slot.locked():
             raise Problem(429, "rate_limited")
         try:
             async with asyncio.timeout(DEADLINE), slot:
                 if request.query_params:
                     raise Problem(400, "invalid_parameter")
                 task = await read_json(request, Task, limit=128)
-                await _run(repository, task.job_id, compute)
+                await _run(repository, task.job_id)
         except TimeoutError:
             raise Problem(504, "upstream_timeout") from None
         return Response(status_code=204)

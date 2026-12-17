@@ -80,10 +80,12 @@ origin and `OK_GRAPH_CALLER_IDS` to a JSON array containing the dispatcher's num
 service account ID as a string. Missing credentials deny all requests.
 
 The worker checks a pinned raw graph and computes forward SPC for at most 4,096 papers
-and 20,000 citations. Keep the queue paused. The default factory has no durable
-repository and returns 503 after authentication. Before enabling dispatch, connect a
-verified input manifest and transactional lease/result store, then confirm the signed
-token reaches the container intact. Never accept an unsigned forwarded identity.
+and 20,000 citations in a child process with an empty environment. On cancellation
+or a 10-second timeout, it kills and reaps the child before accepting another job.
+Keep the queue paused. The default factory has no durable repository and returns
+503 after authentication. Before enabling dispatch, connect a verified input
+manifest and transactional lease/result store, then confirm the signed token reaches
+the container intact. Never accept an unsigned forwarded identity.
 
 For a local rehearsal, apply `services/graph/jobs.sql` once in a fresh `graph` schema
 and inject `PostgresRepository` with an async SQLAlchemy engine. Each bounded task
