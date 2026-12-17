@@ -8,7 +8,7 @@ from typing import Annotated
 import httpx
 from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
-from pydantic import AfterValidator, HttpUrl, SecretStr
+from pydantic import AfterValidator, BaseModel, HttpUrl, SecretStr, ValidationError
 from starlette.exceptions import HTTPException
 
 from services.observability import configure_logging, failure, observe
@@ -71,6 +71,27 @@ def api(name: str) -> FastAPI:
         return failure(request, 400, "invalid_parameter")
 
     return app
+
+
+async def read_json[T: BaseModel](request: Request, model: type[T], *, limit: int) -> T:
+    """Read only after authentication. Count streamed bytes even without Content-Length."""
+    if (
+        request.headers.get("content-type", "").partition(";")[0].strip().lower()
+        != "application/json"
+    ):
+        raise Problem(400, "invalid_parameter")
+    body = bytearray()
+    try:
+        async with asyncio.timeout(3):
+            async for chunk in request.stream():
+                if len(body) + len(chunk) > limit:
+                    raise Problem(413, "payload_too_large")
+                body.extend(chunk)
+        return model.model_validate_json(body)
+    except TimeoutError:
+        raise Problem(408, "request_timeout") from None
+    except ValidationError:
+        raise Problem(400, "invalid_parameter") from None
 
 
 async def fetch(
