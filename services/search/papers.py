@@ -19,7 +19,7 @@ from openknowledge_contracts.api import (
     SearchResponse,
 )
 from openknowledge_contracts.search.papers import PAPERS
-from services.http import Origin, Problem, fetch
+from services.http import Origin, Problem, fetch, read_json
 from services.search.query import build_query
 from services.search.result import Reply, excerpt
 from services.service_auth import CallerSettings, require_caller
@@ -94,7 +94,9 @@ def routes(config: Settings) -> APIRouter:
                 raise Problem(503, "upstream_unavailable") from None
 
     @router.post("/papers")
-    async def papers(query: SearchRequest) -> SearchResponse:
+    async def papers(request: Request) -> SearchResponse:
+        # Allow 500 escaped Unicode characters plus the filters.
+        query = await read_json(request, SearchRequest, limit=8192)
         _, page = await read(query)
         return page
 
