@@ -4,6 +4,7 @@ import json
 import secrets
 import ssl
 import time
+from collections.abc import AsyncIterator
 
 import certifi
 import httpx
@@ -54,6 +55,32 @@ async def test_service_credentials_cannot_mix(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setenv("OK_SEARCH_AUTH", "bearer")
     with pytest.raises(ValidationError, match="cloud_run"):
         create_app()
+
+
+async def test_search_authenticates_before_reading_and_bounds_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    token = secrets.token_urlsafe()
+    monkeypatch.setenv("OK_SEARCH_TOKEN", token)
+    chunks = 0
+
+    async def body() -> AsyncIterator[bytes]:
+        nonlocal chunks
+        for size in (4096, 4097, 1):
+            chunks += 1
+            yield b" " * size
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(create_app()), base_url="http://test"
+    ) as client:
+        headers = {"Content-Type": "application/json"}
+        denied = await client.post("/v1/papers", headers=headers, content=body())
+        assert denied.status_code == 403 and chunks == 0
+        headers["Authorization"] = f"Bearer {token}"
+        large = await client.post("/v1/papers", headers=headers, content=body())
+        assert large.status_code == 413 and chunks == 2
+        invalid = await client.post("/v1/papers", headers=headers, content=b"{}")
+        assert invalid.status_code == 400
 
 
 async def test_private_invocation(monkeypatch: pytest.MonkeyPatch) -> None:
