@@ -19,11 +19,11 @@ GRANT SELECT (job_id, expires_at, input_json, input_sha256, state, attempts, att
       UPDATE (state, attempts, attempt_id, lease_until, result_json)
     ON graph.jobs TO graph_worker;
 
--- Send and recover. No owner, input or result columns.
+-- Send and recover. No owner, input or result columns. Only dispatch binds a destination.
 GRANT SELECT (job_id, expires_at, state, attempts, lease_until, dispatch_generation,
-              reservation_id, dispatch_acked, dispatch_due),
+              reservation_id, destination, dispatch_acked, dispatch_due),
       UPDATE (state, attempt_id, lease_until, dispatch_generation, reservation_id,
-              dispatch_acked, dispatch_due)
+              destination, dispatch_acked, dispatch_due)
     ON graph.jobs TO graph_dispatch;
 
 -- All three services must clear leases. Column grants alone cannot limit why.

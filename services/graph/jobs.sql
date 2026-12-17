@@ -12,6 +12,10 @@ CREATE TABLE graph.jobs (
     -- A queued row starts with pending delivery. A reservation never spends a compute attempt.
     dispatch_generation bigint NOT NULL DEFAULT 1 CHECK (dispatch_generation BETWEEN 1 AND 3),
     reservation_id uuid,
+    -- Bound by the first reservation, before any send. Later queue settings never adopt it.
+    destination text CHECK (
+        destination ~ '^[a-z][a-z0-9-]{4,28}[a-z0-9]/[1-9][0-9]{0,19}/[a-z]+-[a-z]+[0-9]+/ok-graph$'
+    ),
     dispatch_acked boolean NOT NULL DEFAULT false,
     dispatch_due timestamptz NOT NULL DEFAULT statement_timestamp(),
     attempts smallint NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 3),
@@ -20,7 +24,8 @@ CREATE TABLE graph.jobs (
     result_json text,
     CHECK ((state = 'running') = (attempt_id IS NOT NULL)),
     CHECK ((state = 'running') = (lease_until IS NOT NULL)),
-    CHECK ((state = 'succeeded') = (result_json IS NOT NULL))
+    CHECK ((state = 'succeeded') = (result_json IS NOT NULL)),
+    CHECK (destination IS NOT NULL OR (reservation_id IS NULL AND NOT dispatch_acked))
 );
 
 CREATE INDEX pending_dispatch ON graph.jobs (dispatch_due, job_id)
@@ -42,6 +47,7 @@ CREATE TRIGGER guard_job_transition BEFORE UPDATE ON graph.jobs
     FOR EACH ROW WHEN (
         OLD.state NOT IN ('queued', 'running')
         OR NEW.dispatch_generation < OLD.dispatch_generation
+        OR NEW.destination IS DISTINCT FROM coalesce(OLD.destination, NEW.destination)
         OR NEW.attempts < OLD.attempts
         OR (NEW.state = 'running' AND (
             NEW.lease_until > least(NEW.expires_at, statement_timestamp() + interval '30s')

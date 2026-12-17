@@ -95,6 +95,9 @@ For the role rehearsal, use separate NOLOGIN roles `graph_owner`, `graph_app`,
 its matching role. The app still enforces ownership. Workers can read job inputs
 and are trusted to compute correct results for live claims. Verify actual IAM
 memberships and shared database permissions before rollout.
+The first reservation binds a job to the configured queue project, number and
+region. Sweeps with other settings never send or probe it. It completes through
+its bound queue or expires.
 Set statement and lock timeouts below the worker deadline. The dispatcher and
 periodic runner still need wiring. Reserve a dispatch, send its stable task name
 and body, then acknowledge creation or `ALREADY_EXISTS`. On uncertain delivery
@@ -107,3 +110,6 @@ Only confirmed loss with a live lookup reservation queues a replacement for
 the next sweep. Lost deliveries and expired leases share a limit of three
 distinct task names per job. A further loss fails the job, even if no worker
 claimed it. Without lookup, acknowledged tasks can wait until expiry.
+`services/graph/tasks.py` holds the unwired Cloud Tasks REST client. Supply an
+OAuth access token. A lookup reports a task missing only after its queue reads back,
+which needs `cloudtasks.tasks.get` and `cloudtasks.queues.get` on `ok-graph`.

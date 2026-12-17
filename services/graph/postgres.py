@@ -22,6 +22,7 @@ class Dispatch(BaseModel, strict=True, frozen=True, extra="forbid"):
     job_id: UUID4
     generation: PositiveInt
     reservation_id: UUID4
+    destination: str
 
     @property
     def task_name(self) -> str:
@@ -60,8 +61,13 @@ class PostgresRepository:
                 ),
             )
 
-    async def reserve_dispatch(self, *, for_lookup: bool = False) -> Dispatch | None:
-        """Reserve a pending enqueue or rotate one overdue acknowledgement behind its peers."""
+    async def reserve_dispatch(
+        self, destination: str, *, for_lookup: bool = False
+    ) -> Dispatch | None:
+        """Reserve a pending enqueue or rotate one overdue acknowledgement behind its peers.
+
+        The first reservation binds the job to `destination`. Jobs bound elsewhere are skipped.
+        """
         reservation_id = uuid4()
         async with self._engine.begin() as connection:
             pending = await connection.execute(
@@ -69,23 +75,27 @@ class PostgresRepository:
                     WITH due AS (
                         SELECT job_id FROM graph.jobs
                         WHERE state = 'queued' AND dispatch_acked = :acked AND attempts < 3
+                          AND (destination IS NULL OR destination = :destination)
                           AND dispatch_due <= statement_timestamp()
                           AND expires_at > statement_timestamp()
                         ORDER BY dispatch_due, job_id LIMIT 1 FOR UPDATE SKIP LOCKED
                     )
                     UPDATE graph.jobs AS j
-                    SET reservation_id = :reservation,
+                    SET reservation_id = :reservation, destination = :destination,
                         dispatch_due = statement_timestamp() + interval '30s'
                     FROM due WHERE j.job_id = due.job_id
-                    RETURNING j.job_id, j.dispatch_generation
+                    RETURNING j.job_id, j.dispatch_generation, j.destination
                 """),
-                {"reservation": reservation_id, "acked": for_lookup},
+                {"reservation": reservation_id, "acked": for_lookup, "destination": destination},
             )
             row = pending.one_or_none()
             if row is None:
                 return None
             return Dispatch(
-                job_id=row.job_id, generation=row.dispatch_generation, reservation_id=reservation_id
+                job_id=row.job_id,
+                generation=row.dispatch_generation,
+                reservation_id=reservation_id,
+                destination=row.destination,
             )
 
     async def acknowledge(self, dispatch: Dispatch) -> bool:
@@ -98,6 +108,7 @@ class PostgresRepository:
                     UPDATE graph.jobs SET dispatch_acked = true, reservation_id = NULL,
                                           dispatch_due = statement_timestamp() + interval '5 min'
                     WHERE job_id = :job_id AND dispatch_generation = :generation
+                      AND destination = :destination
                       AND NOT dispatch_acked AND reservation_id = :reservation_id
                       AND dispatch_due > statement_timestamp()
                       AND expires_at > statement_timestamp()
@@ -123,6 +134,7 @@ class PostgresRepository:
                             OR (state = 'running' AND lease_until <= statement_timestamp())
                             OR (state = 'queued' AND dispatch_acked AND job_id = :missing_id
                                 AND dispatch_generation = :missing_generation
+                                AND destination = :missing_destination
                                 AND reservation_id = :missing_reservation
                                 AND dispatch_due > statement_timestamp()))
                         ORDER BY expires_at, job_id LIMIT 100 FOR UPDATE SKIP LOCKED
@@ -138,6 +150,7 @@ class PostgresRepository:
                 """),
                 {
                     "missing_id": missing.job_id if missing else None,
+                    "missing_destination": missing.destination if missing else None,
                     "missing_generation": missing.generation if missing else None,
                     "missing_reservation": missing.reservation_id if missing else None,
                 },

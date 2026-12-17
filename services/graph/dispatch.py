@@ -26,7 +26,13 @@ class GraphQueue(BaseModel, strict=True, frozen=True, extra="forbid"):
     project_number: str = Field(pattern=r"^[1-9][0-9]{0,19}$")
     region: str = Field(pattern=r"^[a-z]+-[a-z]+[0-9]+$")
 
+    @property
+    def destination(self) -> str:
+        return f"{self.project_id}/{self.project_number}/{self.region}/ok-graph"
+
     def request(self, dispatch: Dispatch) -> CreateTask:
+        if dispatch.destination != self.destination:
+            raise ValueError("graph dispatch belongs to another queue")
         parent = f"projects/{self.project_id}/locations/{self.region}/queues/ok-graph"
         host = f"ok-graph-{self.project_number}.{self.region}.run.app"
         return CreateTask(
@@ -59,7 +65,7 @@ class TaskLookup(Protocol):
 async def _missing(
     jobs: PostgresRepository, queue: GraphQueue, lookup: TaskLookup
 ) -> Dispatch | None:
-    check = await jobs.reserve_dispatch(for_lookup=True)
+    check = await jobs.reserve_dispatch(queue.destination, for_lookup=True)
     if check is None:
         return None
     try:
@@ -83,7 +89,7 @@ async def sweep_once(
     async with asyncio.timeout(20):
         await jobs.reconcile()
         for _ in range(10):
-            dispatch = await jobs.reserve_dispatch()
+            dispatch = await jobs.reserve_dispatch(queue.destination)
             if dispatch is None:
                 break
             request = queue.request(dispatch)
