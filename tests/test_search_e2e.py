@@ -78,6 +78,13 @@ def search(ports: dict[str, str], query: dict[str, Any]) -> list[dict[str, Any]]
     return response.json()["hits"]["hits"]
 
 
+def paper_ids(ports: dict[str, str], q: str) -> list[str]:
+    _, body = build_query(SearchRequest(q=q))
+    url = f"http://127.0.0.1:{ports['OPENSEARCH_PORT']}/{INDEX}/_search"
+    response = httpx.post(url, json=body).raise_for_status()
+    return [hit.paper().id for hit in Reply.model_validate_json(response.content).hits.hits]
+
+
 def version_of(release: str) -> int:
     """The table's ``version`` of a live row loaded at ``release``."""
     return (date.fromisoformat(release) - date(1970, 1, 1)).days * 2
@@ -106,6 +113,7 @@ def test_a_base_pass_then_a_diff_pass_keep_the_index_current(ports: dict[str, st
         f"http://127.0.0.1:{ports['OPENSEARCH_PORT']}/_alias/papers"
     ).json().keys() == {physical}
     asyncio.run(check_indexed_search(f"http://127.0.0.1:{ports['OPENSEARCH_PORT']}", physical))
+    assert paper_ids(ports, "https://arxiv.org/abs/2609.00001v7") == ["101"]
     hits = search(ports, {"match_phrase": {"title": "A Synthetic Paper"}})
     assert [hit["_source"]["corpusid"] for hit in hits] == ["101"]
     hits = search(ports, {"match": {"title": "papers"}})  # stemmed, so it finds each "Paper"
@@ -129,7 +137,8 @@ def test_a_base_pass_then_a_diff_pass_keep_the_index_current(ports: dict[str, st
     index_settings = httpx.get(f"http://127.0.0.1:{ports['OPENSEARCH_PORT']}/{INDEX}/_settings")
     assert "refresh_interval" not in index_settings.json()[physical]["settings"]["index"]
 
-    retitled = {**json.loads(papers[4]), "title": "A Retitled Paper"}
+    title = "A Retitled Paper on Deep Learning Methods for Medical Image Analysis"
+    retitled = {**json.loads(papers[4]), "title": title}
     assert retitled["corpusid"] == 104
     archive_diff(ports, BASE, NEXT, [json.dumps(retitled)], ['{"corpusid": 103}'], dataset="papers")
     ran(ports, "load-diff", "--from-release", BASE, "--release", NEXT, "--dataset", "papers")
@@ -144,7 +153,9 @@ def test_a_base_pass_then_a_diff_pass_keep_the_index_current(ports: dict[str, st
     assert document(ports, "103") is None
     found = document(ports, "104")
     assert found is not None
-    assert (found["_source"]["title"], found["_version"]) == ("A Retitled Paper", version_of(NEXT))
+    assert (found["_source"]["title"], found["_version"]) == (title, version_of(NEXT))
+    # One changed word is fine, but unrelated titles sharing "paper" must not match.
+    assert paper_ids(ports, title.replace("Medical", "Clinical")) == ["104"]
     assert all(document(ports, key) is not None for key in ("101", "102", "18446744073709551615"))
 
 

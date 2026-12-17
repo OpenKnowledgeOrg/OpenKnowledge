@@ -2,7 +2,15 @@ import pytest
 
 from openknowledge_contracts.api import SearchRequest
 from services.http import Problem
+from services.search.query import identifier
 from services.search.result import Hit, Reply
+
+
+def test_arxiv_revision_is_only_removed_for_article_lookups() -> None:
+    for q in ("https://arxiv.org/abs/1706.03762v7", "1706.03762v7", "10.48550/arXiv.1706.03762v7"):
+        assert identifier(q) == ("ArXiv", "1706.03762")
+    assert identifier("arxiv:hep-th/9901001v12") == ("ArXiv", "hep-th/9901001")
+    assert identifier("doi:10.1234/examplev7") == ("DOI", "10.1234/examplev7")
 
 
 def test_only_v2_can_imply_the_abstract_source() -> None:
