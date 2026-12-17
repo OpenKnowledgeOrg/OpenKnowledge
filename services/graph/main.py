@@ -5,11 +5,11 @@ from collections.abc import Awaitable, Callable
 from typing import Annotated, Literal, Protocol, Self
 
 from fastapi import FastAPI, Request, Response
-from pydantic import UUID4, BaseModel, Field, ValidationError, model_validator
+from pydantic import UUID4, BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from services.graph.main_path import Digest, GraphInput, MainPath, main_path
-from services.http import Origin, Problem, api
+from services.http import Origin, Problem, api, read_json
 from services.service_auth import GOOGLE_KEYS, require_google_caller
 from services.signing import SigningKeys
 
@@ -61,23 +61,6 @@ class Repository(Protocol):
         ...
 
 
-async def _task(request: Request) -> Task:
-    if (
-        request.query_params
-        or request.headers.get("content-type", "").split(";")[0] != "application/json"
-    ):
-        raise Problem(400, "invalid_parameter")
-    body = bytearray()
-    async for chunk in request.stream():
-        if len(body) + len(chunk) > 128:
-            raise Problem(413, "payload_too_large")
-        body.extend(chunk)
-    try:
-        return Task.model_validate_json(body)
-    except ValidationError:
-        raise Problem(400, "invalid_parameter") from None
-
-
 async def _run(
     repository: Repository, job_id: UUID4, compute: Callable[[GraphInput], Awaitable[MainPath]]
 ) -> None:
@@ -125,7 +108,9 @@ def create_app(*, repository: Repository | None = None) -> FastAPI:
             raise Problem(429, "rate_limited")
         try:
             async with asyncio.timeout(DEADLINE), slot:
-                task = await _task(request)
+                if request.query_params:
+                    raise Problem(400, "invalid_parameter")
+                task = await read_json(request, Task, limit=128)
                 await _run(repository, task.job_id, compute)
         except TimeoutError:
             raise Problem(504, "upstream_timeout") from None
