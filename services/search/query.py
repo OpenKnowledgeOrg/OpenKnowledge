@@ -27,10 +27,18 @@ _CITATION_PRIOR = (
 )
 
 
+def _arxiv_id(value: str) -> str:
+    # The index stores the article identifier, not the revision in the citation.
+    match = re.fullmatch(r"([0-9]{4}\.[0-9]{4,5}|[a-z.-]+/[0-9]{7})v[1-9][0-9]*", value, re.I)
+    return match[1] if match else value
+
+
 def identifier(q: str) -> tuple[Identifier, str] | None:
     # The inspector links should round-trip as exact lookups, without fetching the URLs.
-    if match := re.fullmatch(r"https?://arxiv\.org/abs/([^?#\s]+?)/?", q, re.I):
-        return "ArXiv", match[1]
+    if match := re.fullmatch(r"https?://arxiv\.org/abs/([^?#\s]+?)/?(?:[?#]\S*)?", q, re.I):
+        return "ArXiv", _arxiv_id(match[1])
+    if (article := _arxiv_id(q)) != q:
+        return "ArXiv", article
     if match := re.fullmatch(r"https?://pubmed\.ncbi\.nlm\.nih\.gov/([0-9]+)/?", q, re.I):
         return "PubMed", match[1]
     prefix, _, value = q.partition(":")
@@ -45,11 +53,11 @@ def identifier(q: str) -> tuple[Identifier, str] | None:
     if kind == "DOI":
         value = unquote(value)
         if match := re.fullmatch(r"10\.48550/arxiv\.(\S+)", value.strip(), re.I):
-            return "ArXiv", match[1]
+            return "ArXiv", _arxiv_id(match[1])
     value = value.strip()
     if not value or not value.isprintable():
         raise Problem(400, "invalid_identifier")
-    return kind, value
+    return kind, _arxiv_id(value) if kind == "ArXiv" else value
 
 
 def _term(kind: Identifier, value: str, boost: int = 50) -> JsonValue:
@@ -121,12 +129,13 @@ def build_query(
         filters.append({"term": {"isopenaccess": request.open_access}})
 
     exact = identifier(q)
-    clauses: list[JsonValue]
+    required: dict[str, JsonValue] = {"minimum_should_match": 1}
+    clauses: list[JsonValue] = []
     if exact:
-        clauses = [_term(*exact)]
+        clauses.append(_term(*exact))
     else:
         if request.flow == "topic":
-            clauses = [
+            clauses.append(
                 {
                     "multi_match": {
                         "query": q,
@@ -135,28 +144,26 @@ def build_query(
                         "minimum_should_match": "1",
                     }
                 }
-            ]
+            )
         else:
-            clauses = [
-                {
-                    "multi_match": {
-                        "query": q,
-                        "type": "best_fields",
-                        "fields": [
-                            "title^5",
-                            "title.exact^5",
-                            "tldr^2",
-                            "abstract",
-                            "authors.name^3",
-                        ],
-                        "fuzziness": "AUTO",
-                        "prefix_length": 1,
-                        "max_expansions": 25,
-                        "minimum_should_match": "1",
-                    }
-                },
-                {"match_phrase": {"title": {"query": q, "boost": 8}}},
-            ]
+            # Five fields at 25 expansions per term approach 1,024 clauses at eight
+            # words. Count punctuation-separated words too, as an analyzer estimate.
+            match: dict[str, JsonValue] = {
+                "query": q,
+                "type": "best_fields",
+                "fields": ["title^5", "title.exact^5", "tldr^2", "abstract", "authors.name^3"],
+            }
+            if len(re.findall(r"[^\W_]+", q)) >= 8:
+                # Require all but one term in a field. The phrase can boost the
+                # match, but scoring it independently times out on common words.
+                match["minimum_should_match"] = "-1"
+                required = {"must": [{"multi_match": match}]}
+            else:
+                match.update(
+                    fuzziness="AUTO", prefix_length=1, max_expansions=25, minimum_should_match="1"
+                )
+                clauses.append({"multi_match": match})
+            clauses.append({"match_phrase": {"title": {"query": q, "boost": 8}}})
         if not any(c.isspace() for c in q):
             for kind in dict.fromkeys(_PREFIXES.values()):
                 if kind not in ("DOI", "corpusid"):
@@ -164,7 +171,7 @@ def build_query(
             if q.isascii() and q.isdigit():
                 clauses.append(_term("corpusid", q))
 
-    query: JsonValue = {"bool": {"should": clauses, "minimum_should_match": 1, "filter": filters}}
+    query: JsonValue = {"bool": {**required, "should": clauses, "filter": filters}}
     sort: JsonValue = {"_score": "desc"}
     if request.sort != "relevance":
         field = "year" if request.sort == "year_desc" else "citationcount"
