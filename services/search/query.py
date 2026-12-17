@@ -29,7 +29,9 @@ _CITATION_PRIOR = (
 
 def _arxiv_id(value: str) -> str:
     # The index stores the article identifier, not the revision in the citation.
-    match = re.fullmatch(r"([0-9]{4}\.[0-9]{4,5}|[a-z.-]+/[0-9]{7})v[1-9][0-9]*", value, re.I)
+    match = re.fullmatch(
+        r"([0-9]{4}\.[0-9]{4,5}|[A-Za-z][A-Za-z.-]{0,31}/[0-9]{7})[vV][1-9][0-9]*", value
+    )
     return match[1] if match else value
 
 
