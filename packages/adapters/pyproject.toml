@@ -14,7 +14,7 @@ openalex = ["httpx>=0.28,<1"]
 # pyarrow is imported directly, in the range openknowledge-contracts requires.
 clickhouse = ["httpx>=0.28,<1", "pyarrow>=26,<27"]
 batch = ["gcloud-aio-auth>=5.4.4,<6", "aiohttp>=3.12,<4"]
-opensearch = ["opensearch-py[async]>=3,<4"]
+opensearch = ["opensearch-py[async]>=3.2.0,<4"]
 # The text encoder of embedding runs. Both extras pin the same torch: the GPU image takes CUDA
 # wheels, checks and tests the CPU ones, so they compute with the same version.
 # from_pretrained(dtype=...) needs transformers 5; older ones would load float32.
