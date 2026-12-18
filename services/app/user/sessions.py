@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from hashlib import sha256
 from secrets import compare_digest, token_urlsafe
 from time import monotonic
 from typing import Annotated
@@ -33,6 +34,11 @@ _DEV_USER = Identity(issuer="loopback", subject="development")
 class _Pending(BaseModel):
     state: SecretStr
     verifier: SecretStr
+    expires: float
+
+
+class _Handoff(BaseModel):
+    redirect: SecretStr
     expires: float
 
 
@@ -91,6 +97,7 @@ class Sessions:
         self.access = Access(lookup or self._status)
         self.pending: dict[str, _Pending] = {}
         self.sessions: dict[str, _Session] = {}
+        self.handoffs: dict[str, _Handoff] = {}
 
     async def _status(self, identity: Identity) -> Status | None:
         if self.config.ok_app_mode == "dev" and identity == _DEV_USER:
@@ -105,7 +112,7 @@ class Sessions:
 
     def _prune(self) -> None:
         now = monotonic()
-        for records in (self.pending, self.sessions):
+        for records in (self.pending, self.sessions, self.handoffs):
             for key in [k for k, v in records.items() if v.expires <= now]:
                 del records[key]
 
@@ -228,15 +235,22 @@ class Sessions:
         async def logout(request: Request, response: Response) -> LogoutResponse:
             origin = _origin(request, self.config)
             key = request.cookies.get(self.cookie, "")
+            csrf = request.headers.get("x-csrf-token", "")
+            if not key or not csrf or request.headers.get("origin") != origin:
+                raise Problem(403, "access_denied")
+            # A retry must present both original secrets. Never cache either one.
+            proof = sha256(f"{key}:{csrf}".encode()).hexdigest()
             record = self.sessions.get(key)
-            if (
-                not record
-                or request.headers.get("origin") != origin
-                or not compare_digest(
-                    request.headers.get("x-csrf-token", "").encode(),
-                    record.csrf.get_secret_value().encode(),
-                )
-            ):
+            if record is None:
+                handoff = self.handoffs.get(proof)
+                if not handoff or handoff.expires <= monotonic():
+                    raise Problem(403, "access_denied")
+                await read_json(request, LogoutRequest, limit=64)
+                if self.handoffs.get(proof) is not handoff or handoff.expires <= monotonic():
+                    raise Problem(403, "access_denied")
+                response.delete_cookie(self.cookie, secure=True, httponly=True)
+                return LogoutResponse(redirect_url=handoff.redirect.get_secret_value())
+            if not compare_digest(csrf.encode(), record.csrf.get_secret_value().encode()):
                 raise Problem(403, "access_denied")
             await read_json(request, LogoutRequest, limit=64)
             # Another request may have ended the session while we read the body.
@@ -247,12 +261,20 @@ class Sessions:
             redirect = "/"
             if self.provider and record.grant:
                 redirect = self.provider.logout_url(record.grant)
+                # A lost response or cancelled revoke cannot restore local access.
+                if len(self.handoffs) >= _MAX_SESSIONS:
+                    del self.handoffs[next(iter(self.handoffs))]
+                self.handoffs[proof] = _Handoff(
+                    redirect=SecretStr(redirect), expires=monotonic() + 60
+                )
                 try:
                     async with _deadline():
                         await self.provider.revoke(record.grant)
                 except Problem:
                     # The browser can still end the hosted session after local sign-out.
                     request.state.error = "provider_revoke_unavailable"
+                else:
+                    self.handoffs.pop(proof, None)
             return LogoutResponse(redirect_url=redirect)
 
         return router
