@@ -21,6 +21,10 @@ def test_the_image_pins_the_run_config_weights() -> None:
 def test_the_image_uses_the_same_base_and_uv_as_the_pipelines_image() -> None:
     gpu = DOCKERFILE.read_text()
     base = (DOCKERFILE.parent / "Dockerfile").read_text()
-    for pattern in (r"^ARG PYTHON_IMAGE=\S+$", r"^FROM ghcr.io/astral-sh/uv\S+ AS uv$"):
-        assert re.search(pattern, gpu, re.M)
-        assert re.search(pattern, gpu, re.M)[0] == re.search(pattern, base, re.M)[0]  # pyright: ignore[reportOptionalSubscript]
+    for pattern in (
+        r"^ARG PYTHON_IMAGE=python-base$",
+        r"^FROM python:\S+ AS python-base$",
+        r"^FROM ghcr.io/astral-sh/uv\S+ AS uv$",
+    ):
+        pin = re.search(pattern, base, re.M)
+        assert pin and re.findall(pattern, gpu, re.M) == [pin[0]]
