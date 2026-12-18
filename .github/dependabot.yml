@@ -39,6 +39,6 @@ updates:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
     groups:
-      # Coordinate these versions with the other repository before merging.
+      # Coordinate with Infra. For ClickHouse, also update CLICKHOUSE_IMAGE in .github/workflows/checks.yml.
       coordinated-services:
         patterns: ["clickhouse/*", "opensearchproject/*", "prefecthq/prefect"]
