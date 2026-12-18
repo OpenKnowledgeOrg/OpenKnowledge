@@ -9,6 +9,7 @@ import httpx
 from pydantic import BaseModel, ValidationError
 
 from services.graph.dispatch import CreateTask, Receipt
+from services.graph.dispatch import TaskError as TaskError
 
 API = "https://cloudtasks.googleapis.com/v2/"
 LIMIT = 64 * 1024
@@ -25,15 +26,6 @@ class AccessToken(Protocol):
     async def bearer(self, *, seconds: float) -> str:
         """Return an OAuth access token for Cloud Tasks, or raise."""
         ...
-
-
-class TaskError(Exception):
-    """A rejected call. Carries the HTTP status and Google status code, never the body."""
-
-    def __init__(self, status: int, code: str) -> None:
-        super().__init__(f"cloud tasks {status} {code}")
-        self.status = status
-        self.code = code
 
 
 class _Named(BaseModel, frozen=True):
