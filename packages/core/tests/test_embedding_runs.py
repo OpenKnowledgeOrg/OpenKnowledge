@@ -468,6 +468,8 @@ async def test_report_validation_and_cleanup_of_a_whole_run() -> None:
     await submission(store, jobs).embed(embed("all"))
     await run_tasks(store, jobs.submitted[0])
 
+    # Batch checks the vectors. The control VM must not pull shard data back for validation.
+    store.reads.clear()
     report = await RunReport(store, jobs, clock).report(
         ReportRun(bucket=BUCKET, run=RUN, shards="all", name="pilot", jobs=("jobs/emb-1",))
     )
@@ -495,6 +497,7 @@ async def test_report_validation_and_cleanup_of_a_whole_run() -> None:
         ValidateRun(bucket=BUCKET, run=RUN, shards="all", name="after")
     )
     assert again.passed, again.failures
+    assert not any(path.endswith(".parquet") for path in store.reads)
 
 
 async def test_the_task_check_finds_provenance_that_disagrees(tmp_path: Path) -> None:
