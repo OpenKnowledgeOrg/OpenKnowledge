@@ -324,8 +324,22 @@ async def test_authkit_boundary(
                 "https://api.workos.com/user_management/sessions/logout?"
             )
             assert "__Host-ok_session" not in c.cookies
-            c.cookies.set("__Host-ok_session", session)
+            # Replay the original request as if the browser never received the response.
+            c.cookies.set("__Host-ok_session", session, domain="app.example")
             assert (await c.get(PAPERS)).status_code == 403
+            headers = {"Origin": origin, "X-CSRF-Token": csrf}
+            bad = await c.post(LOGOUT, json={}, headers={**headers, "X-CSRF-Token": "wrong"})
+            assert bad.status_code == 403
+            retry = await c.post(LOGOUT, json={}, headers=headers)
+            if revoke_failure:
+                assert retry.status_code == 200 and retry.json() == response.json()
+                assert "__Host-ok_session" not in c.cookies
+                c.cookies.set("__Host-ok_session", session, domain="app.example")
+                assert not (await c.get(SESSION)).json()["authenticated"]
+                monkeypatch.setattr("services.app.user.sessions.monotonic", lambda: float("inf"))
+                assert (await c.post(LOGOUT, json={}, headers=headers)).status_code == 403
+            else:
+                assert retry.status_code == 403
             c.cookies.clear()
         logs = caplog.text
         assert denied.headers["x-request-id"] in logs and "provider_revoke_unavailable" in logs
