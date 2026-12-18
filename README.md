@@ -46,7 +46,7 @@ pipelines that prepare it live in this repository; see the
 | `packages/core` | Domain logic, free of frameworks and clients |
 | `packages/adapters` | Connections to storage, databases, search and data sources |
 | `pipelines` | Prefect flows and the `okp` command line |
-| `services` | [Web API and private paper search](services/README.md) |
+| `services` | [Web API, private search and graph worker](services/README.md) |
 | `migrations/clickhouse` | Database schema migrations |
 | `docs` | Detailed documentation |
 

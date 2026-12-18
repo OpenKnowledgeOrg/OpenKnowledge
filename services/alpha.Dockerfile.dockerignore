@@ -8,3 +8,4 @@
 !services/*.py
 !services/search/**/*.py
 !services/app/**/*.py
+!services/graph/**/*.py

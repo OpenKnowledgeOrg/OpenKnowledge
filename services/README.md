@@ -71,3 +71,39 @@ request the app rechecks account access and the active WorkOS session within the
 browser to hosted logout even if server revocation fails. Shared transactional storage for
 sessions, refresh rotation and pending logins is required before scaling out. Account
 persistence, libraries and history require separate storage.
+
+## Private graph worker
+
+Build with `--target graph`. Only an authenticated dispatcher may post a UUID4
+`job_id` as JSON to `/v1/tasks/graph`. Set `OK_GRAPH_AUDIENCE` to the HTTPS Cloud Run
+origin and `OK_GRAPH_CALLER_IDS` to a JSON array containing the dispatcher's numeric
+service account ID as a string. Missing credentials deny all requests.
+
+The worker checks a pinned raw graph and computes forward SPC for at most 4,096 papers
+and 20,000 citations. Keep the queue paused. The default factory has no durable
+repository and returns 503 after authentication. Before enabling dispatch, connect a
+verified input manifest and transactional lease/result store, then confirm the signed
+token reaches the container intact. Never accept an unsigned forwarded identity.
+
+For a local rehearsal, apply `services/graph/jobs.sql` once in a fresh `graph` schema
+and inject `PostgresRepository` with an async SQLAlchemy engine. Each bounded task
+gets a 30-second lease and at most three claims. Run the database tests with
+`OK_GRAPH_TEST_SOCKET` pointing to a disposable PostgreSQL socket directory.
+For the role rehearsal, use separate NOLOGIN roles `graph_owner`, `graph_app`,
+`graph_worker` and `graph_dispatch`. As `graph_owner`, create the schema and apply
+`jobs.sql` then `grants.sql` in one transaction. Grant each runtime login only
+its matching role. The app still enforces ownership. Workers can read job inputs
+and are trusted to compute correct results for live claims. Verify actual IAM
+memberships and shared database permissions before rollout.
+Set statement and lock timeouts below the worker deadline. The dispatcher and
+periodic runner still need wiring. Reserve a dispatch, send its stable task name
+and body, then acknowledge creation or `ALREADY_EXISTS`. On uncertain delivery
+retry the same name. An acknowledgement can return false after a claim or a
+new reservation. Leave the newer state intact. Any generation can wake a job,
+but only the current lease holder can publish.
+Run `sweep_once` even when the queue stops retrying. With a separate read-only
+lookup, each sweep checks one overdue acknowledgement after pending sends.
+Only confirmed loss with a live lookup reservation queues a replacement for
+the next sweep. Lost deliveries and expired leases share a limit of three
+distinct task names per job. A further loss fails the job, even if no worker
+claimed it. Without lookup, acknowledged tasks can wait until expiry.
