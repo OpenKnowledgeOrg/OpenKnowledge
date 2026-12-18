@@ -1,6 +1,6 @@
 """Resolve verified groups for an alias-complete subgraph from one immutable build."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
 from typing import Literal, NamedTuple
 from uuid import UUID
@@ -25,11 +25,15 @@ class CitationSnapshot(BaseModel):
 
 
 class Membership(NamedTuple):
+    """Detector row with listing count per version and version count per work."""
+
     corpusid: int
     record_keep: int
     work_group: int
     build_id: int
     tier: str
+    n_listings: int
+    n_versions: int
 
 
 class Citation(NamedTuple):
@@ -56,7 +60,11 @@ class CitationCount(NamedTuple):
 
 
 class Groups:
-    """Only verified memberships belong here. Unlisted papers are singletons."""
+    """Supply complete verified works, including aliases outside the subgraph.
+
+    The detector uses the lowest listing ID as the work ID, even for a hidden alias.
+    The reader must check coverage since a wholly omitted work looks like singletons.
+    """
 
     def __init__(
         self, build_id: int, rows: Iterable[Membership], *, snapshot: CitationSnapshot
@@ -74,15 +82,19 @@ class Groups:
             self._rows[row.corpusid] = row
             self._versions[row.record_keep].add(row.corpusid)
             self._works[row.work_group].add(row.corpusid)
+        versions = Counter(r.work_group for r in self._rows.values() if r.corpusid == r.record_keep)
         for row in self._rows.values():
             keep = self._rows.get(row.record_keep)
             if (
                 keep is None
                 or keep.record_keep != row.record_keep
                 or keep.work_group != row.work_group
-                or row.work_group not in self._works[row.work_group]
+                or row.n_listings != len(self._versions[row.record_keep])
+                or row.n_versions != versions[row.work_group]
             ):
                 raise ValueError("Incomplete or inconsistent group membership")
+        if any(work != min(members) for work, members in self._works.items()):
+            raise ValueError("Work group must be the lowest member corpus ID")
 
     def node(self, paper: int, layer: Layer) -> int:
         row = self._rows.get(paper)

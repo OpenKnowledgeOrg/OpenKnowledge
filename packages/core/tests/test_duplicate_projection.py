@@ -13,9 +13,9 @@ from openknowledge_core.duplicates.projection import (
 
 # A preprint with two listings and a journal version.
 ROWS = [
-    Membership(10, 10, 10, 1, "sure"),
-    Membership(11, 10, 10, 1, "sure"),
-    Membership(20, 20, 10, 1, "sure"),
+    Membership(10, 10, 10, 1, "sure", 2, 2),
+    Membership(11, 10, 10, 1, "sure", 2, 2),
+    Membership(20, 20, 10, 1, "sure", 1, 2),
 ]
 PIN = CitationSnapshot(
     release="2026-12-01",
@@ -45,7 +45,7 @@ def test_both_directions_keep_original_citations_after_regrouping() -> None:
     work = groups.project(reversed(raw), "work")
     assert work.edges == {(30, 10): (bare, context, journal), (10, 40): (outgoing,)}
     assert work.internal == {10: (history,)}
-    split = Groups(2, [r._replace(build_id=2) for r in ROWS[:2]], snapshot=PIN)
+    split = Groups(2, [r._replace(build_id=2, n_versions=1) for r in ROWS[:2]], snapshot=PIN)
     assert split.project(raw, "work") == versions
 
 
@@ -54,8 +54,9 @@ def test_alias_fill_and_notice_do_not_cross_versions() -> None:
     assert groups.field(10, {11: "draft", 20: "journal"}) == FieldValue("draft", 11, ())
     assert groups.field(11, {10: "A", 11: "B"}) == FieldValue("A", 10, ((11, "B"),))
     assert groups.field(10, {20: "journal"}) is None
-    extra = Membership(12, 10, 10, 1, "sure")
-    expanded = Groups(1, [*ROWS, extra], snapshot=PIN)
+    aliases = [r._replace(n_listings=3) for r in ROWS[:2]]
+    extra = aliases[0]._replace(corpusid=12)
+    expanded = Groups(1, [*aliases, extra, ROWS[2]], snapshot=PIN)
     assert expanded.field(10, {11: "A", 12: "B"}) is None
     assert groups.retraction(11, {20}) == (False, True)
     assert groups.retraction(20, {20}) == (True, True)
@@ -65,13 +66,20 @@ def test_citation_count_is_attributed_to_one_listing_of_the_requested_version() 
     groups = Groups(1, ROWS, snapshot=PIN)
     assert groups.citation_count(10, {10: 4, 11: 7, 20: 30}) == CitationCount(7, 11)
     assert groups.citation_count(10, {11: None, 20: 30}) is None
-    changed = Groups(1, [r._replace(record_keep=11) for r in ROWS[:2]], snapshot=PIN)
+    changed = Groups(1, [r._replace(record_keep=11, n_versions=1) for r in ROWS[:2]], snapshot=PIN)
     assert changed.citation_count(10, {10: 0, 11: 0}) == CitationCount(0, 11)
 
 
 def test_reject_mixed_duplicate_or_partial_memberships() -> None:
     with pytest.raises(ValueError, match="Unverified"):
         Groups(1, [*ROWS[:2], ROWS[2]._replace(tier="high")], snapshot=PIN)
-    for rows in (ROWS + ROWS[:1], ROWS[1:], [ROWS[0]._replace(build_id=2)]):
+    for rows in (
+        ROWS + ROWS[:1],
+        ROWS[1:],
+        [ROWS[0]._replace(build_id=2), *ROWS[1:]],
+        [ROWS[0], ROWS[2]],  # Missing alias, both keepers present.
+        ROWS[:2],  # Missing an entire version.
+        [r._replace(work_group=11) for r in ROWS],
+    ):
         with pytest.raises(ValueError):
             Groups(1, rows, snapshot=PIN)
