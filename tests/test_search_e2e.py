@@ -17,6 +17,7 @@ from openknowledge_pipelines.index_deployment import search_index
 from services.search.query import build_query
 from services.search.result import Reply
 from tests import test_load_e2e as load_e2e
+from tests.test_alpha_search import check_indexed_search
 from tests.test_load_e2e import BUCKET, FIXTURE, archive, archive_diff, ran
 
 # The same compose stack, started once more for this module, and the same skip without Docker.
@@ -111,6 +112,7 @@ def test_a_base_pass_then_a_diff_pass_keep_the_index_current(ports: dict[str, st
     assert httpx.get(
         f"http://127.0.0.1:{ports['OPENSEARCH_PORT']}/_alias/papers"
     ).json().keys() == {physical}
+    asyncio.run(check_indexed_search(f"http://127.0.0.1:{ports['OPENSEARCH_PORT']}", physical))
     assert paper_ids(ports, "https://arxiv.org/abs/2609.00001v7") == ["101"]
     hits = search(ports, {"match_phrase": {"title": "A Synthetic Paper"}})
     assert [hit["_source"]["corpusid"] for hit in hits] == ["101"]

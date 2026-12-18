@@ -1,0 +1,51 @@
+from typing import Annotated, Self
+
+from pydantic import Field, model_validator
+
+from openknowledge_contracts.api import LoginMode
+from services.http import Origin, Token
+from services.service_auth import CallerSettings
+
+
+class Settings(CallerSettings):
+    ok_app_mode: LoginMode = "disabled"
+    ok_app_origin: Origin | None = None
+    ok_search_url: Origin | None = None
+    workos_client_id: str | None = Field(default=None, pattern=r"^client_[A-Za-z0-9]+$")
+    workos_issuer: str | None = Field(
+        default=None, pattern=r"^https://[a-zA-Z0-9.-]+(/[a-zA-Z0-9_/-]*)?$"
+    )
+    workos_api_key: Token | None = None
+    ok_allowed_users: frozenset[Annotated[str, Field(pattern=r"^user_[a-zA-Z0-9]+$")]] = frozenset()
+
+    @model_validator(mode="after")
+    def deployment(self) -> Self:
+        if self.ok_search_auth == "cloud_run" and self.ok_search_audience != self.ok_search_url:
+            raise ValueError("Cloud Run search URL must match its audience")
+        if self.ok_app_mode == "workos":
+            if not (
+                self.ok_app_origin
+                and self.ok_app_origin.scheme == "https"
+                and self.workos_client_id
+                and self.workos_issuer
+                and self.workos_api_key
+            ):
+                raise ValueError(
+                    "WorkOS requires an HTTPS app origin, client ID, issuer and API key"
+                )
+            if self.ok_search_url and self.ok_search_url.scheme != "https":
+                raise ValueError("WorkOS mode requires HTTPS search")
+        if self.ok_app_mode == "dev":
+            if (
+                self.ok_app_origin
+                or self.workos_client_id
+                or self.workos_issuer
+                or self.workos_api_key
+                or self.ok_allowed_users
+                or self.ok_search_auth != "bearer"
+                or (self.ok_search_url and self.ok_search_url.host not in {"127.0.0.1", "[::1]"})
+            ):
+                raise ValueError(
+                    "dev requires isolated loopback settings and no provider credentials"
+                )
+        return self

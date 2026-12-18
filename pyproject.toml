@@ -255,3 +255,8 @@ source_modules = [
     "openknowledge_adapters",
 ]
 forbidden_modules = ["services"]
+
+[[tool.importlinter.contracts]]
+name = "Services communicate through their external interfaces"
+type = "independence"
+modules = ["services.app", "services.search"]
