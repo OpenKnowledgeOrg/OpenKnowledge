@@ -27,7 +27,7 @@ openknowledge-adapters = { workspace = true }
 openknowledge-pipelines = { workspace = true }
 
 [dependency-groups]
-graph = ["asyncpg>=0.32,<1", "sqlalchemy[asyncio]>=2.1,<3"]
+graph = ["asyncpg>=0.32,<1", "sqlalchemy[asyncio]>=2.1.10,<3"]
 services = [
     "openknowledge-contracts",
     # Prefect 3.8.8 sends null filter limits, rejected from FastAPI 0.151.
