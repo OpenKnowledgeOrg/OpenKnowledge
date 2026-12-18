@@ -21,10 +21,11 @@ from openknowledge_contracts.api import (
 from services.app.settings import Settings
 from services.app.user.identity import Access, AccountLookup, Identity, Status
 from services.app.user.workos import Grant, WorkOS
-from services.http import Problem
+from services.http import Problem, read_json
 
 _LIFETIME = 8 * 3600
 _MAX_PENDING = 512
+_MAX_SESSIONS = 1024
 _STATE_COOKIE = "__Host-ok_login"
 _DEV_USER = Identity(issuer="loopback", subject="development")
 
@@ -147,7 +148,7 @@ class Sessions:
                 await self.provider.require_active(grant)
             await self.access.require_active(grant.identity if grant else _DEV_USER)
         self._prune()
-        if len(self.sessions) >= 1024:
+        if len(self.sessions) >= _MAX_SESSIONS:
             raise Problem(429, "rate_limited")
         self.sessions.pop(request.cookies.get(self.cookie, ""), None)
         key = token_urlsafe()
@@ -224,22 +225,22 @@ class Sessions:
                 return await self._start(request, grant)
 
         @router.post("/auth/logout")
-        async def logout(
-            request: Request, body: LogoutRequest, response: Response
-        ) -> LogoutResponse:
+        async def logout(request: Request, response: Response) -> LogoutResponse:
             origin = _origin(request, self.config)
             key = request.cookies.get(self.cookie, "")
             record = self.sessions.get(key)
             if (
                 not record
                 or request.headers.get("origin") != origin
-                or request.headers.get("content-type", "").split(";")[0].strip()
-                != "application/json"
                 or not compare_digest(
                     request.headers.get("x-csrf-token", "").encode(),
                     record.csrf.get_secret_value().encode(),
                 )
             ):
+                raise Problem(403, "access_denied")
+            await read_json(request, LogoutRequest, limit=64)
+            # Another request may have ended the session while we read the body.
+            if self.sessions.get(key) is not record:
                 raise Problem(403, "access_denied")
             del self.sessions[key]
             response.delete_cookie(self.cookie, secure=bool(self.provider), httponly=True)

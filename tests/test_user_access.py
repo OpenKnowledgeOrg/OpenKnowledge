@@ -3,6 +3,7 @@
 import json
 import secrets
 from base64 import urlsafe_b64encode
+from collections.abc import AsyncIterator
 from hashlib import sha256
 from time import time
 from urllib.parse import parse_qs, urlsplit
@@ -99,6 +100,58 @@ async def test_explicit_dev_login(monkeypatch: pytest.MonkeyPatch) -> None:
         create_app()
 
 
+async def test_logout_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OK_APP_MODE", "dev")
+    origin = "http://127.0.0.1:8110"
+    headers = {"Origin": origin, "Content-Type": "application/json"}
+    chunks = 0
+
+    async def body() -> AsyncIterator[bytes]:
+        nonlocal chunks
+        for chunk in (b"{", b" " * 65536, b"}"):
+            chunks += 1
+            yield chunk
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app()), base_url=origin
+    ) as c:
+        anonymous = await c.post(LOGOUT, headers=headers, content=body())
+        assert anonymous.status_code == 403 and chunks == 0
+        await c.get(LOGIN, headers={"Sec-Fetch-Site": "same-origin"})
+        token = (await c.get(SESSION)).json()["csrf_token"]
+        denied = await c.post(LOGOUT, headers=headers, content=body())
+        assert denied.status_code == 403 and chunks == 0
+        headers["X-CSRF-Token"] = token
+        large = await c.post(LOGOUT, headers=headers, content=body())
+        assert large.status_code == 413 and chunks == 2
+
+        async def overlapping() -> AsyncIterator[bytes]:
+            yield b"{"
+            assert (await c.post(LOGOUT, headers=headers, json={})).status_code == 200
+            yield b"}"
+
+        late = await c.post(LOGOUT, headers=headers, content=overlapping())
+        assert late.status_code == 403
+        assert not (await c.get(SESSION)).json()["authenticated"]
+
+
+async def test_session_capacity_and_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OK_APP_MODE", "dev")
+    monkeypatch.setattr("services.app.user.sessions._MAX_SESSIONS", 1)
+    now = 0.0
+    monkeypatch.setattr("services.app.user.sessions.monotonic", lambda: now)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app()), base_url="http://127.0.0.1:8110"
+    ) as c:
+        headers = {"Sec-Fetch-Site": "same-origin"}
+        assert (await c.get(LOGIN, headers=headers)).status_code == 303
+        assert (await c.get(LOGIN, headers=headers)).status_code == 429
+        assert (await c.get(SESSION)).json()["authenticated"]
+        now = 8 * 3600
+        assert (await c.get(PAPERS)).status_code == 403
+        assert (await c.get(LOGIN, headers=headers)).status_code == 303
+
+
 async def test_authkit_boundary(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -124,6 +177,8 @@ async def test_authkit_boundary(
     refreshes = 0
     sessions_unavailable = False
     client_id = "client_Test"
+    actor = False
+    impersonated = False
 
     async def workos(self: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
         nonlocal revoked, refreshes
@@ -143,15 +198,18 @@ async def test_authkit_boundary(
                 assert body["grant_type"] == "refresh_token" and body["refresh_token"] == secret
                 refreshes += 1
             now = int(time())
+            claims: dict[str, object] = dict(
+                iss=issuer,
+                sub=ident.subject,
+                sid="session_Test",
+                client_id=client_id,
+                exp=now + (600 if refreshes > 1 else 300 if refreshes else 6),
+                iat=now,
+            )
+            if actor:
+                claims["act"] = {"sub": "user_Other"}
             token = jwt.encode(
-                dict(
-                    iss=issuer,
-                    sub=ident.subject,
-                    sid="session_Test",
-                    client_id=client_id,
-                    exp=now + (600 if refreshes > 1 else 300 if refreshes else 6),
-                    iat=now,
-                ),
+                claims,
                 key,
                 algorithm="RS256",
                 headers={"kid": "test"},
@@ -169,7 +227,14 @@ async def test_authkit_boundary(
             if sessions_unavailable:
                 return httpx.Response(503, stream=httpx.ByteStream(b""))
             payload = {
-                "data": [dict(id="session_Test", user_id=ident.subject, status="active")]
+                "data": [
+                    dict(
+                        id="session_Test",
+                        user_id=ident.subject,
+                        status="active",
+                        impersonator={"id": "user_Admin"} if impersonated else None,
+                    )
+                ]
                 if active
                 else []
             }
@@ -211,6 +276,12 @@ async def test_authkit_boundary(
         client_id = "client_Other"
         assert (await c.get(CALLBACK, params=await login())).status_code == 403
         client_id = "client_Test"
+        actor = True
+        assert (await c.get(CALLBACK, params=await login())).status_code == 403
+        actor = False
+        impersonated = True
+        assert (await c.get(CALLBACK, params=await login())).status_code == 403
+        impersonated = False
         params = await login()
         response = await c.get(CALLBACK, params=params)
         assert response.status_code == 303
