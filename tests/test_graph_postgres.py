@@ -126,7 +126,7 @@ async def test_expired_inputs_cannot_be_extended(engine: AsyncEngine) -> None:
     with pytest.raises(IntegrityError, match="immutable"):
         async with engine.begin() as conn:
             await conn.execute(text("UPDATE graph.jobs SET expires_at = now() + interval '1h'"))
-    assert await jobs.reserve_dispatch() is None
+    assert await jobs.reserve_dispatch(QUEUE.destination) is None
     assert await jobs.reconcile() == 1
     assert await jobs.claim(job.job_id) == "terminal"
     async with engine.connect() as conn:
@@ -153,7 +153,9 @@ async def test_dispatch_retry_and_lost_delivery(engine: AsyncEngine) -> None:
     job = new_job()
     await jobs.insert(job)
     await engine.dispose()
-    reservations = await asyncio.gather(jobs.reserve_dispatch(), jobs.reserve_dispatch())
+    reservations = await asyncio.gather(
+        jobs.reserve_dispatch(QUEUE.destination), jobs.reserve_dispatch(QUEUE.destination)
+    )
     (first,) = (r for r in reservations if r is not None)
     assert Task.model_validate_json(first.body).job_id == job.job_id
 
@@ -161,11 +163,14 @@ async def test_dispatch_retry_and_lost_delivery(engine: AsyncEngine) -> None:
     async with engine.begin() as conn:
         await conn.execute(text("UPDATE graph.jobs SET dispatch_due = clock_timestamp()"))
     assert await jobs.reconcile() == 0
-    retry = await jobs.reserve_dispatch()
+    retry = await jobs.reserve_dispatch(QUEUE.destination)
     assert retry and retry.task_name == first.task_name and retry.body == first.body
     assert not await jobs.acknowledge(first)
+    moved = QUEUE.model_copy(update={"region": "us-east1"}).destination
+    assert moved != QUEUE.destination
+    assert not await jobs.acknowledge(retry.model_copy(update={"destination": moved}))
     assert await jobs.acknowledge(retry)
-    assert await jobs.reserve_dispatch() is None
+    assert await jobs.reserve_dispatch(QUEUE.destination) is None
     assert await jobs.reconcile() == 0
 
     # A backlog alone must not duplicate tasks. Confirm loss for this generation.
@@ -173,10 +178,11 @@ async def test_dispatch_retry_and_lost_delivery(engine: AsyncEngine) -> None:
         await conn.execute(text("UPDATE graph.jobs SET dispatch_due = clock_timestamp()"))
     assert await jobs.reconcile() == 0
     assert await jobs.reconcile(missing=retry) == 0
-    lookup = await jobs.reserve_dispatch(for_lookup=True)
+    lookup = await jobs.reserve_dispatch(QUEUE.destination, for_lookup=True)
     assert lookup and lookup.task_name == retry.task_name
+    assert await jobs.reconcile(missing=lookup.model_copy(update={"destination": moved})) == 0
     assert await jobs.reconcile(missing=lookup) == 1
-    replacement = await jobs.reserve_dispatch()
+    replacement = await jobs.reserve_dispatch(QUEUE.destination)
     assert replacement and replacement.task_name != first.task_name
     assert replacement.generation == first.generation + 1 and replacement.body == first.body
     assert not await jobs.acknowledge(retry)
@@ -187,7 +193,7 @@ async def test_dispatch_retry_and_lost_delivery(engine: AsyncEngine) -> None:
     assert await jobs.cancel(job.job_id, job.owner_id)
     assert not await jobs.acknowledge(replacement)
     assert await jobs.reconcile() == 0
-    assert await jobs.reserve_dispatch() is None
+    assert await jobs.reserve_dispatch(QUEUE.destination) is None
 
 
 async def test_sweep_recovers_worker_loss_without_delivery(engine: AsyncEngine) -> None:
@@ -195,7 +201,7 @@ async def test_sweep_recovers_worker_loss_without_delivery(engine: AsyncEngine) 
     job = new_job()
     await jobs.insert(job)
     for generation in (1, 2, 3):
-        dispatch = await jobs.reserve_dispatch()
+        dispatch = await jobs.reserve_dispatch(QUEUE.destination)
         assert dispatch and dispatch.generation == generation
         attempt = await jobs.claim(job.job_id)
         assert isinstance(attempt, Attempt)
@@ -205,7 +211,7 @@ async def test_sweep_recovers_worker_loss_without_delivery(engine: AsyncEngine) 
             await conn.execute(text("UPDATE graph.jobs SET lease_until = clock_timestamp()"))
         assert sum(await asyncio.gather(jobs.reconcile(), jobs.reconcile())) == 1
         assert not await jobs.publish(job.job_id, attempt.attempt_id, main_path(job.graph))
-    assert await jobs.reserve_dispatch() is None
+    assert await jobs.reserve_dispatch(QUEUE.destination) is None
     async with engine.connect() as conn:
         row = await conn.execute(
             text("SELECT state, attempts, dispatch_generation FROM graph.jobs")
@@ -334,14 +340,14 @@ async def test_repeated_missing_tasks_exhaust_delivery_budget(engine: AsyncEngin
     jobs = PostgresRepository(engine)
     await jobs.insert(new_job())
     for generation in (1, 2, 3):
-        dispatch = await jobs.reserve_dispatch()
+        dispatch = await jobs.reserve_dispatch(QUEUE.destination)
         assert dispatch and dispatch.generation == generation
         assert await jobs.acknowledge(dispatch)
         async with engine.begin() as conn:
             await conn.execute(text("UPDATE graph.jobs SET dispatch_due = now()"))
-        lookup = await jobs.reserve_dispatch(for_lookup=True)
+        lookup = await jobs.reserve_dispatch(QUEUE.destination, for_lookup=True)
         assert lookup and await jobs.reconcile(missing=lookup) == 1
-    assert await jobs.reserve_dispatch() is None
+    assert await jobs.reserve_dispatch(QUEUE.destination) is None
     async with engine.connect() as conn:
         row = await conn.execute(text("SELECT state, attempts FROM graph.jobs"))
         assert row.one() == ("failed", 0)
@@ -377,7 +383,7 @@ async def test_lookup_token_is_fenced_by_its_reservation(engine: AsyncEngine) ->
     jobs = PostgresRepository(engine)
     job = new_job()
     await jobs.insert(job)
-    send = await jobs.reserve_dispatch()
+    send = await jobs.reserve_dispatch(QUEUE.destination)
     assert send and await jobs.acknowledge(send)
 
     async def lapse() -> None:
@@ -385,11 +391,11 @@ async def test_lookup_token_is_fenced_by_its_reservation(engine: AsyncEngine) ->
             await conn.execute(text("UPDATE graph.jobs SET dispatch_due = now()"))
 
     await lapse()
-    old = await jobs.reserve_dispatch(for_lookup=True)
+    old = await jobs.reserve_dispatch(QUEUE.destination, for_lookup=True)
     assert old and not await jobs.acknowledge(old)
     await lapse()
     assert await jobs.reconcile(missing=old) == 0
-    live = await jobs.reserve_dispatch(for_lookup=True)
+    live = await jobs.reserve_dispatch(QUEUE.destination, for_lookup=True)
     assert live and live.task_name == old.task_name
     assert await jobs.reconcile(missing=old) == 0
     assert isinstance(await jobs.claim(job.job_id), Attempt)

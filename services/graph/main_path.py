@@ -1,5 +1,6 @@
 """DevTool's forward search path count (SPC) with exact ties on a frozen raw graph."""
 
+import sys
 from hashlib import sha256
 from typing import Annotated, Literal, Self
 
@@ -140,3 +141,9 @@ def main_path(graph: GraphInput) -> MainPath:
         components=tuple(groups[i] for i in sorted(selected)),
         citations=tuple(sorted(filter(included, graph.citations), key=lambda e: e.citation_id)),
     )
+
+
+def serve() -> None:
+    """Child process entry point: one graph as JSON on stdin, its main path as JSON on stdout."""
+    graph = GraphInput.model_validate_json(sys.stdin.buffer.read())
+    sys.stdout.buffer.write(main_path(graph).model_dump_json().encode())

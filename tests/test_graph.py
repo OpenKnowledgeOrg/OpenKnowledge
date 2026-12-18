@@ -2,9 +2,12 @@
 
 import asyncio
 import json
-import threading
+import os
+import signal
+import subprocess
+import sys
 import time
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 import httpx
@@ -175,39 +178,93 @@ async def test_replay_and_fencing(identity: dict[str, str]) -> None:
         assert jobs.result == main_path(original.graph)
 
 
-async def test_abandoned_computation_keeps_the_slot(
+SPIN = "import time\nend = time.time() + 20\nwhile time.time() < end: pass"
+
+
+def spawned(monkeypatch: pytest.MonkeyPatch, *, busy: int = 0) -> list[subprocess.Popen[bytes]]:
+    """Record started processes. The first `busy` ones spin for up to 20 seconds instead."""
+    started: list[subprocess.Popen[bytes]] = []
+
+    class Spawn(subprocess.Popen[bytes]):
+        def __init__(self, args: Any, *rest: Any, **kwargs: Any) -> None:  # noqa: ANN401
+            if len(started) < busy:
+                args = (sys.executable, "-I", "-c", SPIN)
+            super().__init__(args, *rest, **kwargs)
+            started.append(self)
+
+    monkeypatch.setattr(subprocess, "Popen", Spawn)
+    return started
+
+
+def reaped(process: subprocess.Popen[bytes]) -> bool:
+    try:
+        os.kill(process.pid, 0)  # A zombie still answers.
+    except ProcessLookupError:
+        return process.returncode == -signal.SIGKILL
+    return False
+
+
+async def test_timeout_kills_the_computation_and_frees_the_slot(
     identity: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    started, finish = threading.Event(), threading.Event()
+    started = spawned(monkeypatch, busy=1)
+    first, second = Jobs(), Jobs()
+    jobs = {job.job_id: job for job in (first, second)}
 
-    def gated(data: GraphInput) -> MainPath:
-        started.set()
-        assert finish.wait(5)
-        return main_path(data)
+    class Store:
+        async def claim(self, job_id: UUID) -> Attempt | Literal["unknown", "terminal"]:
+            return await jobs[job_id].claim(job_id)
 
-    monkeypatch.setattr(worker, "main_path", gated)
-    monkeypatch.setattr(worker, "DEADLINE", 0.05)
-    jobs = Jobs()
-    payload = {"job_id": str(jobs.job_id)}
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(create_app(repository=jobs)),
-        base_url=AUDIENCE,
-        headers={"Authorization": identity["task"]},
-    ) as client:
-        try:
-            assert (await client.post(ROUTE, json=payload)).status_code == 504
-            assert await asyncio.to_thread(started.wait, 2)
-            # The first thread still runs, so no second computation may start.
-            assert (await client.post(ROUTE, json=payload)).status_code == 429
-            assert (jobs.claims, jobs.result) == (1, None)
-        finally:
-            finish.set()
-        monkeypatch.setattr(worker, "DEADLINE", 2.0)
-        response = await client.post(ROUTE, json=payload)
-        for _ in range(100):
-            if response.status_code != 429:
-                break
-            await asyncio.sleep(0.01)
-            response = await client.post(ROUTE, json=payload)
+        async def publish(self, job_id: UUID, attempt_id: UUID, result: MainPath) -> bool:
+            return await jobs[job_id].publish(job_id, attempt_id, result)
+
+    monkeypatch.setattr(worker, "DEADLINE", 0.5)
+    async with (
+        asyncio.timeout(10),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(create_app(repository=Store())),
+            base_url=AUDIENCE,
+            headers={"Authorization": identity["task"]},
+        ) as client,
+    ):
+        response = await client.post(ROUTE, json={"job_id": str(first.job_id)})
+        assert response.status_code == 504
+        assert reaped(started[0])
+        monkeypatch.setattr(worker, "DEADLINE", 10.0)
+        response = await client.post(ROUTE, json={"job_id": str(second.job_id)})
         assert response.status_code == 204
-    assert jobs.claims == 2 and jobs.result == main_path(jobs.attempt.graph)
+    assert (first.claims, first.result) == (1, None)
+    assert second.claims == 1 and second.result == main_path(second.attempt.graph)
+    assert started[1].returncode == 0
+
+
+async def test_cancellation_failure_and_shutdown_reap_the_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = spawned(monkeypatch, busy=4)
+    async with asyncio.timeout(10):
+        for pause in (0.0, 0.5):
+            task = asyncio.create_task(worker.compute_in_child(graph((1, 2))))
+            await asyncio.sleep(pause)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        def refuse(*args: object) -> None:
+            raise RuntimeError("executor unavailable")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio.get_running_loop(), "run_in_executor", refuse)
+            with pytest.raises(RuntimeError, match="executor unavailable"):
+                await worker.compute_in_child(graph((1, 2)))
+
+        async def abandon() -> None:
+            asyncio.get_running_loop().create_task(worker.compute_in_child(graph((1, 2))))
+            await asyncio.sleep(0.5)
+
+        # Loop shutdown cancels the computation too.
+        await asyncio.to_thread(asyncio.run, abandon())
+    assert len(started) == 4 and all(map(reaped, started))
+    for process in started:
+        assert process.stdin is not None and process.stdin.closed
+        assert process.stdout is not None and process.stdout.closed
