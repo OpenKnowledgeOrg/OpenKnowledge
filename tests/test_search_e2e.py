@@ -11,8 +11,11 @@ import httpx
 import pytest
 from click.testing import CliRunner
 
+from openknowledge_contracts.api import MAX_ABSTRACT, MAX_PAGE, SearchRequest
 from openknowledge_pipelines import cli
 from openknowledge_pipelines.index_deployment import search_index
+from services.search.query import build_query
+from services.search.result import Reply
 from tests import test_load_e2e as load_e2e
 from tests.test_load_e2e import BUCKET, FIXTURE, archive, archive_diff, ran
 
@@ -74,6 +77,13 @@ def search(ports: dict[str, str], query: dict[str, Any]) -> list[dict[str, Any]]
     return response.json()["hits"]["hits"]
 
 
+def paper_ids(ports: dict[str, str], q: str) -> list[str]:
+    _, body = build_query(SearchRequest(q=q))
+    url = f"http://127.0.0.1:{ports['OPENSEARCH_PORT']}/{INDEX}/_search"
+    response = httpx.post(url, json=body).raise_for_status()
+    return [hit.paper().id for hit in Reply.model_validate_json(response.content).hits.hits]
+
+
 def version_of(release: str) -> int:
     """The table's ``version`` of a live row loaded at ``release``."""
     return (date.fromisoformat(release) - date(1970, 1, 1)).days * 2
@@ -101,6 +111,7 @@ def test_a_base_pass_then_a_diff_pass_keep_the_index_current(ports: dict[str, st
     assert httpx.get(
         f"http://127.0.0.1:{ports['OPENSEARCH_PORT']}/_alias/papers"
     ).json().keys() == {physical}
+    assert paper_ids(ports, "https://arxiv.org/abs/2609.00001v7") == ["101"]
     hits = search(ports, {"match_phrase": {"title": "A Synthetic Paper"}})
     assert [hit["_source"]["corpusid"] for hit in hits] == ["101"]
     hits = search(ports, {"match": {"title": "papers"}})  # stemmed, so it finds each "Paper"
@@ -124,7 +135,8 @@ def test_a_base_pass_then_a_diff_pass_keep_the_index_current(ports: dict[str, st
     index_settings = httpx.get(f"http://127.0.0.1:{ports['OPENSEARCH_PORT']}/{INDEX}/_settings")
     assert "refresh_interval" not in index_settings.json()[physical]["settings"]["index"]
 
-    retitled = {**json.loads(papers[4]), "title": "A Retitled Paper"}
+    title = "A Retitled Paper on Deep Learning Methods for Medical Image Analysis"
+    retitled = {**json.loads(papers[4]), "title": title}
     assert retitled["corpusid"] == 104
     archive_diff(ports, BASE, NEXT, [json.dumps(retitled)], ['{"corpusid": 103}'], dataset="papers")
     ran(ports, "load-diff", "--from-release", BASE, "--release", NEXT, "--dataset", "papers")
@@ -139,5 +151,63 @@ def test_a_base_pass_then_a_diff_pass_keep_the_index_current(ports: dict[str, st
     assert document(ports, "103") is None
     found = document(ports, "104")
     assert found is not None
-    assert (found["_source"]["title"], found["_version"]) == ("A Retitled Paper", version_of(NEXT))
+    assert (found["_source"]["title"], found["_version"]) == (title, version_of(NEXT))
+    # One changed word is fine, but unrelated titles sharing "paper" must not match.
+    assert paper_ids(ports, title.replace("Medical", "Clinical")) == ["104"]
     assert all(document(ports, key) is not None for key in ("101", "102", "18446744073709551615"))
+
+
+def test_store_bounds_paper_text_before_transport(ports: dict[str, str]) -> None:
+    url = f"http://127.0.0.1:{ports['OPENSEARCH_PORT']}/oversize-papers"
+    mapping = {
+        "dynamic": False,
+        "properties": {"corpusid": {"type": "keyword"}, "title": {"type": "text"}},
+    }
+    httpx.put(url, json={"mappings": mapping}).raise_for_status()
+    abstract = "🧬" * 530_000
+    document = {
+        "contract_version": 2,
+        "title": "sample " + "\x01" * 2100,
+        "venue": "\x02" * 600,
+        "abstract": "\x03" * 2000,
+        "tldr": "\x04" * 500,
+        "authors": [{"name": "A" * 300}] * 7,
+        "externalids": {"DOI": "x" * 2000},
+    }
+    variants = {
+        42: {"abstract": abstract},
+        43: {"abstract_source": "x" * 17},
+        44: {"abstract_source": 1},
+    }
+    rows: list[str] = []
+    for cid in range(42, 42 + MAX_PAGE):
+        row = {**document, "corpusid": str(cid), **variants.get(cid, {})}
+        rows.extend(('{"index":{}}', json.dumps(row, ensure_ascii=False)))
+    bulk = httpx.post(
+        f"{url}/_bulk?refresh=true",
+        content="\n".join(rows) + "\n",
+        headers={"Content-Type": "application/x-ndjson"},
+    )
+    assert not bulk.raise_for_status().json()["errors"]
+    for detail, limit in ((False, 600), (True, MAX_ABSTRACT)):
+        request = (
+            SearchRequest(q="corpusid:42", limit=1)
+            if detail
+            else SearchRequest(q="sample", flow="topic", limit=MAX_PAGE)
+        )
+        kind, body = build_query(request, detail=detail)
+        payload = httpx.post(f"{url}/_search", json=body).raise_for_status().content
+        assert len(payload) < 2 * 1024 * 1024
+        reply = Reply.model_validate_json(payload, strict=True)
+        assert reply.hits.hits[0].source.abstract == abstract[: limit + 1]
+        page = reply.page(request, kind)
+        assert len(page.data) == request.limit
+        assert len(page.model_dump_json().encode()) < 2 * 1024 * 1024
+        if not detail:
+            assert page.data[1].abstract is None and page.data[2].abstract is None
+        paper = page.data[0]
+        assert paper.abstract == abstract[:599] + "…"
+        assert paper.title == "sample " + "\x01" * 2040 + "…"
+        assert paper.venue == "\x02" * 511 + "…"
+        assert paper.author_count == 7 and paper.authors == ["A" * 255 + "…"] * 5
+        assert paper.ids.doi is None

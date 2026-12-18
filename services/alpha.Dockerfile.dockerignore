@@ -1,0 +1,9 @@
+**
+!.python-version
+!pyproject.toml
+!uv.lock
+!packages/*/pyproject.toml
+!packages/contracts/src/**/*.py
+!pipelines/pyproject.toml
+!services/*.py
+!services/search/**/*.py
