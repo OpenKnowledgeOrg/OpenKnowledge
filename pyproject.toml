@@ -68,7 +68,7 @@ pydocstyle.convention = "google"
 "**/tests/**" = ["D"]
 
 [tool.pyright]
-include = ["packages", "pipelines", "services", "tests", "conftest.py"]
+include = ["packages", "pipelines", "services", "tests", "conftest.py", "examples/measure_fulltext.py"]
 exclude = ["**/__pycache__", "**/.venv"]
 typeCheckingMode = "strict"
 pythonVersion = "3.12"

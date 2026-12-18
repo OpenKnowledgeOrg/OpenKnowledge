@@ -16,7 +16,8 @@ async def test_lookup_retains_lineage_and_restricts_even_reported_ccby() -> None
     paper = {**FULLTEXT, "openaccessinfo": {"license": "CCBY", "status": "GREEN"}}
     await completed(command, store, gz((json.dumps(paper) + "\n").encode()))
     result = await lookup(
-        ArchiveConsumer(store, SOURCES["semantic-scholar"]).stream(command),
+        ArchiveConsumer(store, SOURCES["semantic-scholar"]),
+        command,
         LookupRequest(corpusid=12),
     )
     assert result.status == "found" and result.metadata is not None
@@ -37,12 +38,14 @@ async def test_lookup_distinguishes_budget_from_stream_absence() -> None:
     store = TrackedStore()
     await completed(command, store, gz((json.dumps(FULLTEXT) + "\n").encode()) * 2)
     limited = await lookup(
-        ArchiveConsumer(store, SOURCES["semantic-scholar"]).stream(command),
+        ArchiveConsumer(store, SOURCES["semantic-scholar"]),
+        command,
         LookupRequest(corpusid=99, max_records=1),
     )
     assert limited.status == "scan-limit-reached" and limited.scanned == 1
     absent = await lookup(
-        ArchiveConsumer(store, SOURCES["semantic-scholar"]).stream(command),
+        ArchiveConsumer(store, SOURCES["semantic-scholar"]),
+        command,
         LookupRequest(corpusid=99),
     )
     assert absent.status == "absent-in-stream" and absent.scanned == 2
@@ -69,20 +72,15 @@ def test_invalid_lookup_identifiers(corpusid: object) -> None:
         LookupRequest.model_validate({"corpusid": corpusid})
 
 
-async def test_upstream_prefix_exhaustion_is_only_absence_in_supplied_stream() -> None:
-    command = ConsumeBase(dataset="s2orc_v2", release="2026-10-13", bucket="raw", max_records=1)
+async def test_lookup_respects_the_read_base_limit() -> None:
+    command = ConsumeBase(dataset="s2orc_v2", release="2026-10-13", bucket="raw")
     store = TrackedStore()
-    other = {**FULLTEXT, "corpusid": 99}
-    data = (json.dumps(FULLTEXT) + "\n" + json.dumps(other) + "\n").encode()
-    await completed(command, store, gz(data))
-    result = await lookup(
-        ArchiveConsumer(store, SOURCES["semantic-scholar"]).stream(command),
-        LookupRequest(corpusid=99),
-    )
-    assert result.status == "absent-in-stream" and result.scanned == 1
+    rows = [{**FULLTEXT, "corpusid": n} for n in range(11)]
+    await completed(command, store, gz("".join(json.dumps(r) + "\n" for r in rows).encode()))
+    consumer = ArchiveConsumer(store, SOURCES["semantic-scholar"])
+    request = LookupRequest(corpusid=10)
+    result = await lookup(consumer, command, request)
+    assert result.status == "scan-limit-reached" and result.scanned == 10
     whole = command.model_copy(update={"max_records": None})
-    found = await lookup(
-        ArchiveConsumer(store, SOURCES["semantic-scholar"]).stream(whole),
-        LookupRequest(corpusid=99),
-    )
-    assert found.metadata is not None and found.metadata.source.line == 2
+    found = await lookup(consumer, whole, request)
+    assert found.metadata is not None and found.metadata.source.line == 11

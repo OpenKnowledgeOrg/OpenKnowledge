@@ -1,12 +1,17 @@
 """Restricted metadata from an explicitly scoped archive stream, without exposing text."""
 
-from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictInt
 
-from openknowledge_core.ingestion.consumers import ArchivePaper, FulltextPaper, SourceLineage
+from openknowledge_core.ingestion.consumers import (
+    ArchiveConsumer,
+    ArchivePaper,
+    ConsumeBase,
+    FulltextPaper,
+    SourceLineage,
+)
 
 CorpusId = Annotated[StrictInt, Field(ge=0, le=2**64 - 1)]
 
@@ -62,14 +67,12 @@ def metadata(row: ArchivePaper) -> FulltextMetadata:
     )
 
 
-async def lookup(rows: AsyncGenerator[ArchivePaper], request: LookupRequest) -> LookupResult:
-    """Close the supplied stream on success, failure or cancellation.
-
-    Absence describes only the supplied stream (possibly a base prefix), never the
-    current corpus. Later diffs and deletes are unsupported. First match wins;
-    this is not a base/diff materializer. No byte offsets are produced: ordinary
-    gzip requires decoding from a valid member start.
-    """
+async def lookup(
+    consumer: ArchiveConsumer, command: ConsumeBase, request: LookupRequest
+) -> LookupResult:
+    """Honor both record limits. Absence applies only to the fully read historic base."""
+    limit = min(command.max_records or request.max_records, request.max_records)
+    rows = consumer.stream(command)
     scanned = 0
     async with aclosing(rows):
         async for row in rows:
@@ -77,6 +80,6 @@ async def lookup(rows: AsyncGenerator[ArchivePaper], request: LookupRequest) -> 
             item = metadata(row)
             if item.corpusid == request.corpusid:
                 return LookupResult(status="found", scanned=scanned, metadata=item)
-            if scanned >= request.max_records:
+            if scanned >= limit:
                 return LookupResult(status="scan-limit-reached", scanned=scanned)
     return LookupResult(status="absent-in-stream", scanned=scanned)

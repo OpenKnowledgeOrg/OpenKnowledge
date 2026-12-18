@@ -27,8 +27,9 @@ The SHA256 covers accepted decoded JSONL bytes only, not a whole source object.
 Local files have no verified release, generation or completion provenance.
 Core archive metadata separately preserves `SourceLineage` and explicitly reports
 `completion-pinned-prefix`: whole-shard integrity requires full shard consumption.
-Core `absent-in-stream` only describes the supplied stream, which may itself be
-bounded by `ConsumeBase`; it never establishes absence from an archive or corpus.
+Core lookup stops at the smaller of the base limit (default 10 records) and
+the request limit (default 100). Reaching either returns `scan-limit-reached`
+unless a match was found. Only exhausting the base proves `absent-in-stream`.
 First matching ID wins. Sources are historic bases only; later diffs and deletes
 are unsupported, so results must not be presented as latest/current-state results.
 
