@@ -20,7 +20,7 @@ dependencies = [
 okp = "openknowledge_pipelines.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=9,<10", "pytest-asyncio>=1.4,<2"]
+dev = ["pytest>=9.2.0,<10", "pytest-asyncio>=1.4,<2"]
 
 [build-system]
 requires = ["uv_build>=0.9,<0.14"]
