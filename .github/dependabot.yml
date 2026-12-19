@@ -5,6 +5,12 @@ updates:
     schedule:
       interval: "cron"
       cronjob: "11 3 * * *"
+    ignore:
+      # Upgrade Prefect with its server image and the matching FastAPI range.
+      - dependency-name: "prefect"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "fastapi"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
     groups:
       uv-minor-and-patch:
         update-types: ["minor", "patch"]
