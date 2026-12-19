@@ -2268,7 +2268,7 @@ requires-dist = [
     { name = "nvidia-ml-py", marker = "extra == 'encoder-gpu'", specifier = ">=12,<14" },
     { name = "openknowledge-contracts", editable = "packages/contracts" },
     { name = "openknowledge-core", editable = "packages/core" },
-    { name = "opensearch-py", extras = ["async"], marker = "extra == 'opensearch'", specifier = ">=3,<4" },
+    { name = "opensearch-py", extras = ["async"], marker = "extra == 'opensearch'", specifier = ">=3.2.0,<4" },
     { name = "pyarrow", marker = "extra == 'clickhouse'", specifier = ">=26,<27" },
     { name = "pydantic", specifier = ">=2.11,<3" },
     { name = "torch", marker = "extra == 'encoder-cpu'", specifier = "==2.14.1", index = "https://download.pytorch.org/whl/cpu", conflict = { package = "openknowledge-adapters", extra = "encoder-cpu" } },
