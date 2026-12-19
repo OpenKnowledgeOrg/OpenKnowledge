@@ -42,7 +42,7 @@ dev = [
     { include-group = "graph" },
     "openknowledge-pipelines",
     "import-linter>=2.17,<3",
-    "pyarrow-stubs>=20.0.0.20261214,<21",
+    "pyarrow-stubs>=26.0.1.20261216,<27",
     "pyright[nodejs]>=1.1.414,<1.2",
     "pytest>=9.2.0,<10",
     "pytest-asyncio>=1.5.0,<2",
