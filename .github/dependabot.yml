@@ -44,14 +44,8 @@ updates:
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
-      # Production pins these in OpenKnowledgeInfra. Move minor versions here after Infra deploys them.
+      # These match the images OpenKnowledgeInfra deploys. Copy its pins here after it deploys new ones,
+      # and for ClickHouse also update CLICKHOUSE_IMAGE in .github/workflows/checks.yml.
       - dependency-name: "clickhouse/*"
-        update-types: ["version-update:semver-minor"]
       - dependency-name: "opensearchproject/*"
-        update-types: ["version-update:semver-minor"]
       - dependency-name: "prefecthq/prefect"
-        update-types: ["version-update:semver-minor"]
-    groups:
-      # Coordinate with Infra. For ClickHouse, also update CLICKHOUSE_IMAGE in .github/workflows/checks.yml.
-      coordinated-services:
-        patterns: ["clickhouse/*", "opensearchproject/*", "prefecthq/prefect"]
