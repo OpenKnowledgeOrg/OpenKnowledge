@@ -48,6 +48,15 @@ class Receipt(BaseModel, strict=True, frozen=True, extra="forbid"):
     outcome: Literal["created", "already_exists"]
 
 
+class TaskError(Exception):
+    """A rejected call. Carries the HTTP status and Google status code, never the body."""
+
+    def __init__(self, status: int, code: str) -> None:
+        super().__init__(f"cloud tasks {status} {code}")
+        self.status = status
+        self.code = code
+
+
 class QueueClient(Protocol):
     async def create_task(self, request: CreateTask, *, seconds: float) -> Receipt:
         """One attempt. Only translate ALREADY_EXISTS for the requested task. Raise otherwise."""
@@ -83,24 +92,47 @@ async def sweep_once(
     *,
     lookup: TaskLookup | None = None,
 ) -> int:
-    """Return the number of live acknowledgements. Failures leave reservations to expire."""
-    acknowledged = 0
-    # Stay inside the 30s reservation. A backlog alone never proves a task is missing.
-    async with asyncio.timeout(20):
-        await jobs.reconcile()
-        for _ in range(10):
-            dispatch = await jobs.reserve_dispatch(queue.destination)
-            if dispatch is None:
-                break
-            request = queue.request(dispatch)
-            async with asyncio.timeout(CREATE_TIMEOUT):
-                receipt = await client.create_task(request, seconds=CREATE_TIMEOUT)
-            if receipt.name != request.name:
-                raise ValueError("unexpected graph task receipt")
-            if await jobs.acknowledge(dispatch):
-                acknowledged += 1
-        # Optional and last, so a failing lookup cannot hold back pending sends.
-        # The replacement is sent by the next sweep.
-        if lookup is not None and (missing := await _missing(jobs, queue, lookup)):
-            await jobs.reconcile(missing=missing)
+    """Return the number of live acknowledgements. Failures leave reservations to expire.
+
+    Continue past transient create failures, up to three in a row. Surface the first
+    after the sweep. Stop immediately on configuration errors or unexpected replies.
+    """
+    acknowledged, failed = 0, 0
+    failure: Exception | None = None
+    try:
+        # Stay inside the 30s reservation. A backlog alone never proves a task is missing.
+        async with asyncio.timeout(20):
+            await jobs.reconcile()
+            for _ in range(10):
+                dispatch = await jobs.reserve_dispatch(queue.destination)
+                if dispatch is None:
+                    break
+                request = queue.request(dispatch)
+                try:
+                    async with asyncio.timeout(CREATE_TIMEOUT):
+                        receipt = await client.create_task(request, seconds=CREATE_TIMEOUT)
+                except (TimeoutError, TaskError) as error:
+                    if isinstance(error, TaskError) and error.status not in (500, 502, 503, 504):
+                        raise
+                    # The reservation moves this job behind its peers. A later sweep resends it.
+                    failure = failure or error
+                    failed += 1
+                    if failed == 3:
+                        break
+                    continue
+                if receipt.name != request.name:
+                    raise ValueError("unexpected graph task receipt")
+                failed = 0
+                if await jobs.acknowledge(dispatch):
+                    acknowledged += 1
+            # Optional and last, so a failing lookup cannot hold back pending sends.
+            # The replacement is sent by the next sweep.
+            if lookup is not None and (missing := await _missing(jobs, queue, lookup)):
+                await jobs.reconcile(missing=missing)
+    except Exception as error:
+        if failure is None:
+            raise
+        raise error from failure
+    if failure is not None:
+        raise failure
     return acknowledged

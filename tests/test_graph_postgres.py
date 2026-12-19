@@ -264,6 +264,35 @@ async def test_uncertain_enqueue_reuses_exact_task(
         assert row.one() == (True, 0)
 
 
+@pytest.mark.parametrize(("status", "sent", "acked"), [(403, 1, 0), (503, 5, 1)])
+async def test_sweep_transient_failure(
+    engine: AsyncEngine, status: int, sent: int, acked: int
+) -> None:
+    jobs = PostgresRepository(engine)
+    for _ in range(6):
+        await jobs.insert(new_job())
+    names: list[str] = []
+
+    class Queue:
+        async def create_task(self, request: CreateTask, *, seconds: float) -> Receipt:
+            names.append(request.name)
+            if len(names) == 2:
+                return Receipt(name=request.name, outcome="created")
+            raise sender.TaskError(status, "FAILED")
+
+    with pytest.raises(sender.TaskError) as exc:
+        await sweep_once(jobs, QUEUE, Queue())
+    assert exc.value.status == status
+    assert len(set(names)) == len(names) == sent
+    async with engine.connect() as conn:
+        result = await conn.execute(
+            text(
+                "SELECT count(destination), count(*) FILTER (WHERE dispatch_acked) FROM graph.jobs"
+            )
+        )
+        assert result.one() == (sent, acked)
+
+
 async def test_sweep_bounds_and_cancel_during_send(engine: AsyncEngine) -> None:
     jobs = PostgresRepository(engine)
     batch = [new_job() for _ in range(11)]
