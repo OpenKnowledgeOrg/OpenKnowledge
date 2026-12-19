@@ -4,7 +4,7 @@
 services:
   clickhouse:
     pull_policy: never
-    image: clickhouse/clickhouse-server:26.8.22.13@sha256:110d3d1f8e1ed7e451a6b5d85a16761e948ad43bc2d9ddf10b155964a8b2b40c
+    image: clickhouse/clickhouse-server:26.8.66.20@sha256:c787699094569e879f7cb8e51145b75096785f7782eaca24aa88ddba19cb1fda
     environment:
       OPENKNOWLEDGE_PASSWORD: openknowledge
       GCS_HMAC_KEY_ID: fake
@@ -50,7 +50,7 @@ services:
       retries: 60
 
   prefect:
-    image: prefecthq/prefect:3.8.8-python3.12@sha256:57e02b3f63d663e02b06d4127362ea48d92d4b361fbd96c8ba8f01e5702755f4
+    image: prefecthq/prefect:3.8.9.dev7-python3.12@sha256:35884208e1b3fd9b149d0a62c3e254184f54a671101b0fd98b6341b2b13cdcc0
     pull_policy: never
     command: prefect server start --host 0.0.0.0
     environment:
@@ -73,7 +73,7 @@ services:
 
   opensearch:
     pull_policy: never
-    image: opensearchproject/opensearch:3.9.0@sha256:adfa61f85025d06b4aeb562e7e74fde7e31c437039c93c3862c17e9acebd6c7c
+    image: opensearchproject/opensearch:3.9.0@sha256:3bf4fe26aeb9f7b03c0ebcb1302bb24e855ee6b89fd926d26a71a83ef6f7e076
     environment:
       discovery.type: single-node
       DISABLE_SECURITY_PLUGIN: "true"
