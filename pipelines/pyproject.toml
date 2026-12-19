@@ -23,5 +23,5 @@ okp = "openknowledge_pipelines.cli:main"
 dev = ["pytest>=9.2.0,<10", "pytest-asyncio>=1.4,<2"]
 
 [build-system]
-requires = ["uv_build>=0.9,<0.14"]
+requires = ["uv_build>=0.13.16,<0.14"]
 build-backend = "uv_build"
