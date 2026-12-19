@@ -98,6 +98,10 @@ jobs:
             module: openknowledge_adapters.batch
             tests: packages/adapters/tests/batch
           - package: openknowledge-adapters
+            extra: duckdb
+            module: openknowledge_adapters.duckdb
+            tests: packages/adapters/tests/duckdb
+          - package: openknowledge-adapters
             extra: opensearch
             module: openknowledge_adapters.opensearch
             tests: packages/adapters/tests/opensearch

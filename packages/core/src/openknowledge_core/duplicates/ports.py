@@ -1,4 +1,4 @@
-"""Ports for duplicate input export and version-aware citation traversal."""
+"""Ports for duplicate input export, detection, and version-aware citation traversal."""
 
 from __future__ import annotations
 
@@ -6,8 +6,15 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal, Protocol
 
-from openknowledge_core.duplicates.models import ExportDataset, KeyRange
+from openknowledge_core.duplicates.commands import DetectResult
+from openknowledge_core.duplicates.models import (
+    DetectJob,
+    DetectOptions,
+    ExportDataset,
+    KeyRange,
+)
 from openknowledge_core.duplicates.projection import Citation, CitationSnapshot
+from openknowledge_core.ingestion.models import JobOutcome
 from openknowledge_core.ingestion.ports import ExportGuardSource, PartStore
 
 
@@ -23,6 +30,22 @@ class ExportSource(ExportGuardSource, Protocol):
 
 class ExportStore(PartStore, Protocol):
     pass
+
+
+class DuplicateDetector(Protocol):
+    """Run local DuckDB duplicate detection on a verified input directory."""
+
+    async def detect(self, options: DetectOptions) -> DetectResult: ...
+
+
+class DetectJobs(Protocol):
+    """Submit and inspect Cloud Batch duplicate-detection jobs."""
+
+    async def submit_detect(self, job: DetectJob) -> str: ...
+
+    async def active_detect_jobs(self, export_id: str) -> list[str]: ...
+
+    async def wait(self, name: str) -> JobOutcome: ...
 
 
 type Direction = Literal["out", "in", "both"]

@@ -70,6 +70,29 @@ class DuplicatesExportSettings(ClickHouseSettings):
     """Per part query, enforced by the server."""
 
 
+class DetectBatchSettings(CommonSettings):
+    """Cloud Batch job settings for duplicate detection."""
+
+    batch_project: str
+    batch_region: str
+    batch_network: str
+    detect_batch_service_account: str
+    detect_batch_subnetwork: str
+    """A subnet with NAT: tasks run without external IPs."""
+    detect_batch_image_repository: str
+    """The pipelines image's repository; each job names its digest."""
+    detect_batch_machine_type: str = "n2-highmem-16"
+    """128 GB RAM default for full-corpus DuckDB detection."""
+    detect_batch_provisioning_model: Literal["SPOT", "STANDARD"] = "SPOT"
+    detect_batch_max_run_seconds: PositiveInt = 12 * 60 * 60
+    detect_batch_max_retries: int = Field(3, ge=0, le=10)
+    """Retries after a preemption only; any other failure ends the task."""
+    detect_batch_boot_disk_gb: PositiveInt = 100
+    detect_batch_scratch_disk_gb: PositiveInt = 500
+    """Attached pd-balanced scratch disk for staged Parquet inputs, DuckDB spill, and outputs."""
+    detect_batch_scratch_mount_path: str = "/mnt/disks/scratch"
+
+
 class EmbedExportSettings(ClickHouseSettings):
     """``okp embeddings plan`` and ``export``: ClickHouse to the run's bucket."""
 

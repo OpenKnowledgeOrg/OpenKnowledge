@@ -132,13 +132,15 @@ forbidden_modules = [
     "aiohttp",
     "google",
     "gcloud",
+    "duckdb",
+    "google_crc32c",
 ]
 
 [[tool.importlinter.contracts]]
 name = "Flows import no vendor client"
 type = "forbidden"
 source_modules = ["openknowledge_pipelines.flows"]
-forbidden_modules = ["httpx", "aiohttp", "google", "gcloud"]
+forbidden_modules = ["httpx", "aiohttp", "google", "gcloud", "duckdb", "google_crc32c"]
 
 [[tool.importlinter.contracts]]
 name = "The Semantic Scholar adapter imports only its own extra"
@@ -148,9 +150,12 @@ forbidden_modules = [
     "google",
     "gcloud",
     "aiohttp",
+    "duckdb",
+    "google_crc32c",
     "openknowledge_adapters.gcs",
     "openknowledge_adapters.clickhouse",
     "openknowledge_adapters.batch",
+    "openknowledge_adapters.duckdb",
     "openknowledge_adapters.opensearch",
 ]
 
@@ -162,9 +167,12 @@ forbidden_modules = [
     "google",
     "gcloud",
     "aiohttp",
+    "duckdb",
+    "google_crc32c",
     "openknowledge_adapters.gcs",
     "openknowledge_adapters.clickhouse",
     "openknowledge_adapters.batch",
+    "openknowledge_adapters.duckdb",
     "openknowledge_adapters.opensearch",
 ]
 
@@ -175,9 +183,12 @@ source_modules = ["openknowledge_adapters.gcs"]
 forbidden_modules = [
     "httpx",
     "google",
+    "duckdb",
+    "google_crc32c",
     "openknowledge_adapters.semantic_scholar",
     "openknowledge_adapters.clickhouse",
     "openknowledge_adapters.batch",
+    "openknowledge_adapters.duckdb",
     "openknowledge_adapters.opensearch",
 ]
 
@@ -189,9 +200,12 @@ forbidden_modules = [
     "google",
     "gcloud",
     "aiohttp",
+    "duckdb",
+    "google_crc32c",
     "openknowledge_adapters.gcs",
     "openknowledge_adapters.semantic_scholar",
     "openknowledge_adapters.batch",
+    "openknowledge_adapters.duckdb",
     "openknowledge_adapters.opensearch",
 ]
 
@@ -202,9 +216,12 @@ source_modules = ["openknowledge_adapters.batch"]
 forbidden_modules = [
     "httpx",
     "google",
+    "duckdb",
+    "google_crc32c",
     "openknowledge_adapters.gcs",
     "openknowledge_adapters.semantic_scholar",
     "openknowledge_adapters.clickhouse",
+    "openknowledge_adapters.duckdb",
     "openknowledge_adapters.opensearch",
 ]
 
@@ -216,10 +233,13 @@ forbidden_modules = [
     "httpx",
     "google",
     "gcloud",
+    "duckdb",
+    "google_crc32c",
     "openknowledge_adapters.gcs",
     "openknowledge_adapters.semantic_scholar",
     "openknowledge_adapters.clickhouse",
     "openknowledge_adapters.batch",
+    "openknowledge_adapters.duckdb",
 ]
 
 [[tool.importlinter.contracts]]
@@ -231,12 +251,33 @@ forbidden_modules = [
     "aiohttp",
     "google",
     "gcloud",
+    "duckdb",
+    "google_crc32c",
+    "openknowledge_adapters.semantic_scholar",
+    "openknowledge_adapters.openalex",
+    "openknowledge_adapters.gcs",
+    "openknowledge_adapters.clickhouse",
+    "openknowledge_adapters.batch",
+    "openknowledge_adapters.duckdb",
+    "openknowledge_adapters.opensearch",
+]
+
+[[tool.importlinter.contracts]]
+name = "The DuckDB adapter imports only its own extra"
+type = "forbidden"
+source_modules = ["openknowledge_adapters.duckdb"]
+forbidden_modules = [
+    "httpx",
+    "aiohttp",
+    "google",
+    "gcloud",
     "openknowledge_adapters.semantic_scholar",
     "openknowledge_adapters.openalex",
     "openknowledge_adapters.gcs",
     "openknowledge_adapters.clickhouse",
     "openknowledge_adapters.batch",
     "openknowledge_adapters.opensearch",
+    "openknowledge_adapters.encoders",
 ]
 
 [[tool.importlinter.contracts]]

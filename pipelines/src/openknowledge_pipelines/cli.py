@@ -16,6 +16,13 @@ import click
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from openknowledge_contracts.manifests import BucketName
+from openknowledge_core.duplicates import (
+    DEFAULT_RULE_VERSION,
+    DEFAULT_SAMPLE_SEED,
+    DetectBatch,
+    DetectDuplicates,
+    DetectJob,
+)
 from openknowledge_core.embedding_runs import (
     RUNS,
     CleanupInputs,
@@ -54,6 +61,7 @@ from openknowledge_pipelines.settings import (
     BatchSettings,
     ClickHouseSettings,
     CommonSettings,
+    DetectBatchSettings,
     EmbedBatchSettings,
     EmbedExportSettings,
     LoadSettings,
@@ -985,6 +993,328 @@ def cleanup_inputs(run_id: str, bucket: str, validation: str) -> None:
             return await service.cleanup(command)
 
     _run(run)
+
+
+@main.group()
+def duplicates() -> None:
+    """Duplicate detection over exported corpus Parquet tables."""
+
+
+DETECT_RULES = {
+    **OPTION_RULES,
+    "export_id": "--export-id must be an 8-digit YYYYMMDD export id",
+    "manifest_sha256": "--manifest-sha256 must be 64 hexadecimal digits",
+    "rule_version": "--rule-version must be letters, digits, dots, hyphens or underscores",
+    "output_tag": "--output-tag must be lowercase letters, digits and hyphens",
+    "max_papers_parts": "--max-papers-parts must be a whole number above 0",
+    "threads": "--threads must be a whole number above 0",
+    "image_digest": "--image-digest must look like sha256: followed by 64 hex digits",
+}
+
+
+@duplicates.command(
+    "detect",
+    help="Run DuckDB duplicate detection on a local staged export directory, without Prefect.",
+)
+@click.option(
+    "--input-dir",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    required=True,
+    help="Local directory holding manifest.json and dataset Parquet subdirectories.",
+)
+@click.option(
+    "--output-dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=None,
+    help="Output directory for Parquet tables, counts.json and blind samples.",
+)
+@click.option(
+    "--check-sample",
+    is_flag=True,
+    default=False,
+    help="Verify and score a bounded sample in memory with disk spill disabled; write no files.",
+)
+@click.option("--build-id", type=int, default=None, help="Assert manifest export_id (YYYYMMDD).")
+@click.option(
+    "--manifest-sha256",
+    default=None,
+    help="Pin manifest.json SHA-256 and verify every part's CRC32C.",
+)
+@click.option(
+    "--rule-version",
+    default=DEFAULT_RULE_VERSION,
+    show_default=True,
+    help="Rule version bound to samples and outputs.",
+)
+@click.option(
+    "--prior-items",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    multiple=True,
+    help="Prior blind items JSON to exclude from the hide sample (repeatable).",
+)
+@click.option(
+    "--release-exclusions",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Release exclusions file; requires a new or empty --output-dir.",
+)
+@click.option("--memory-limit", default=None, help="Optional DuckDB memory_limit (e.g. '96GB').")
+@click.option(
+    "--python-memory-budget",
+    default=None,
+    help="Python working-set budget, capped at 90% of RAM minus DuckDB's limit.",
+)
+@click.option("--threads", type=int, default=None, help="Optional DuckDB thread count.")
+@click.option(
+    "--temp-dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=None,
+    help="Scratch parent directory for DuckDB temp spill.",
+)
+@click.option(
+    "--prev-groups",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Previous build paper_groups.parquet for sticky keep.",
+)
+@click.option(
+    "--sample-seed",
+    type=int,
+    default=DEFAULT_SAMPLE_SEED,
+    show_default=True,
+    help="Seed for blind samples.",
+)
+@click.option(
+    "--judgments",
+    nargs=2,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Two independent blind judge JSONL files (qid, label).",
+)
+@click.option(
+    "--human-answers",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Blind human review answers JSONL (pid, label).",
+)
+@click.option(
+    "--max-papers-parts",
+    type=int,
+    default=None,
+    help="Subset test mode: read only the first N paper parts and overlapping companion parts.",
+)
+def duplicates_detect(
+    input_dir: Path,
+    output_dir: Path | None,
+    check_sample: bool,
+    build_id: int | None,
+    manifest_sha256: str | None,
+    rule_version: str,
+    prior_items: tuple[Path, ...],
+    release_exclusions: Path | None,
+    memory_limit: str | None,
+    python_memory_budget: str | None,
+    threads: int | None,
+    temp_dir: Path | None,
+    prev_groups: Path | None,
+    sample_seed: int,
+    judgments: tuple[Path, Path] | None,
+    human_answers: Path | None,
+    max_papers_parts: int | None,
+) -> None:
+    command = _command(
+        DetectDuplicates,
+        DETECT_RULES,
+        input_dir=input_dir,
+        output_dir=output_dir,
+        check_sample=check_sample,
+        build_id=build_id,
+        manifest_sha256=manifest_sha256,
+        rule_version=rule_version,
+        prior_items=prior_items,
+        release_exclusions=release_exclusions,
+        memory_limit=memory_limit,
+        python_memory_budget=python_memory_budget,
+        threads=threads,
+        temp_dir=temp_dir,
+        prev_groups=prev_groups,
+        sample_seed=sample_seed,
+        judgments=judgments,
+        human_answers=human_answers,
+        max_papers_parts=max_papers_parts,
+    )
+    detector = bootstrap.open_duplicate_detector()
+    _run(lambda: detector.detect(command.to_options()), admission_required=False)
+
+
+@duplicates.command(
+    "detect-batch",
+    help=(
+        "Batch worker command: read duplicates/input/<export-id>/ from GCS, run DuckDB "
+        "detection, and upload outputs to duplicates/output/<export-id>/."
+    ),
+)
+@click.option("--export-id", required=True, help="YYYYMMDD export id under duplicates/input/.")
+@click.option(
+    "--bucket",
+    required=True,
+    envvar="OKP_DUPLICATES_BUCKET",
+    help="Curated bucket holding duplicates/input/ and duplicates/output/.",
+)
+@click.option(
+    "--rule-version",
+    default=DEFAULT_RULE_VERSION,
+    show_default=True,
+    help="Rule version bound to samples and outputs.",
+)
+@click.option(
+    "--sample-seed",
+    type=int,
+    default=DEFAULT_SAMPLE_SEED,
+    show_default=True,
+    help="Seed for blind samples.",
+)
+@click.option(
+    "--manifest-sha256",
+    default=None,
+    help="Optional SHA-256 pin for duplicates/input/<export-id>/manifest.json.",
+)
+@click.option(
+    "--max-papers-parts",
+    type=int,
+    default=None,
+    help="Subset test mode: download and score only the first N paper parts.",
+)
+@click.option(
+    "--sample-only",
+    is_flag=True,
+    default=False,
+    help="Run bounded in-memory check-sample mode and upload only counts.json telemetry.",
+)
+@click.option(
+    "--output-tag",
+    default=None,
+    help="Optional sub-folder under duplicates/output/<export-id>/ (e.g. subset-2parts).",
+)
+@click.option("--memory-limit", default=None, help="Optional DuckDB memory_limit (e.g. '96GB').")
+@click.option("--python-memory-budget", default=None, help="Optional Python working-set budget.")
+@click.option("--threads", type=int, default=None, help="Optional DuckDB thread count.")
+@click.option(
+    "--work-dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=None,
+    help="Parent directory on the scratch disk for downloaded inputs and local outputs.",
+)
+@click.option(
+    "--temp-dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=None,
+    help="Scratch parent directory for DuckDB temp spill.",
+)
+def duplicates_detect_batch(
+    export_id: str,
+    bucket: str,
+    rule_version: str,
+    sample_seed: int,
+    manifest_sha256: str | None,
+    max_papers_parts: int | None,
+    sample_only: bool,
+    output_tag: str | None,
+    memory_limit: str | None,
+    python_memory_budget: str | None,
+    threads: int | None,
+    work_dir: Path | None,
+    temp_dir: Path | None,
+) -> None:
+    command = _command(
+        DetectBatch,
+        DETECT_RULES,
+        export_id=export_id,
+        bucket=bucket,
+        rule_version=rule_version,
+        sample_seed=sample_seed,
+        manifest_sha256=manifest_sha256,
+        max_papers_parts=max_papers_parts,
+        sample_only=sample_only,
+        output_tag=output_tag,
+        memory_limit=memory_limit,
+        python_memory_budget=python_memory_budget,
+        threads=threads,
+        work_dir=work_dir,
+        temp_dir=temp_dir,
+    )
+    settings = _settings(CommonSettings)
+
+    async def run() -> BaseModel:
+        async with bootstrap.open_duplicate_batch_detection(settings) as service:
+            return await service.run(command)
+
+    _run(run, admission_required=not _detect_batch_worker())
+
+
+def _detect_batch_worker() -> bool:
+    try:
+        operation = os.environ["OKP_BATCH_OPERATION_ID"]
+        index = int(os.environ["BATCH_TASK_INDEX"])
+        return UUID(operation).hex == operation and index >= 0
+    except (KeyError, ValueError):
+        return False
+
+
+@duplicates.command(
+    "detect-spec",
+    help="Print the Cloud Batch job id and spec JSON for duplicate detection without submitting.",
+)
+@click.option("--export-id", required=True, help="YYYYMMDD export id under duplicates/input/.")
+@click.option(
+    "--bucket",
+    required=True,
+    envvar="OKP_DUPLICATES_BUCKET",
+    help="Curated bucket holding duplicates/input/ and duplicates/output/.",
+)
+@click.option("--image-digest", required=True, help="Pinned pipelines image sha256 digest.")
+@click.option("--rule-version", default=DEFAULT_RULE_VERSION, show_default=True)
+@click.option("--sample-seed", type=int, default=DEFAULT_SAMPLE_SEED, show_default=True)
+@click.option("--manifest-sha256", default=None)
+@click.option("--max-papers-parts", type=int, default=None)
+@click.option("--sample-only", is_flag=True, default=False)
+@click.option("--output-tag", default=None)
+@click.option("--memory-limit", default=None)
+@click.option("--python-memory-budget", default=None)
+@click.option("--threads", type=int, default=None)
+def duplicates_detect_spec(
+    export_id: str,
+    bucket: str,
+    image_digest: str,
+    rule_version: str,
+    sample_seed: int,
+    manifest_sha256: str | None,
+    max_papers_parts: int | None,
+    sample_only: bool,
+    output_tag: str | None,
+    memory_limit: str | None,
+    python_memory_budget: str | None,
+    threads: int | None,
+) -> None:
+    job = _command(
+        DetectJob,
+        DETECT_RULES,
+        export_id=export_id,
+        bucket=bucket,
+        image_digest=image_digest,
+        rule_version=rule_version,
+        sample_seed=sample_seed,
+        manifest_sha256=manifest_sha256,
+        max_papers_parts=max_papers_parts,
+        sample_only=sample_only,
+        output_tag=output_tag,
+        memory_limit=memory_limit,
+        python_memory_budget=python_memory_budget,
+        threads=threads,
+    )
+    settings = _settings(DetectBatchSettings)
+    job_id, spec = bootstrap.build_detect_spec(settings, job)
+    click.echo(json.dumps({"job_id": job_id, "spec": spec}, indent=2))
 
 
 @main.group("admission")
