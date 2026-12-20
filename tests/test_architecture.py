@@ -27,6 +27,7 @@ ALLOWED_ADAPTERS = {
     "gcs",
     "clickhouse",
     "batch",
+    "duckdb",
     "opensearch",
     "encoders",
 }
@@ -36,6 +37,7 @@ ALLOWED_EXTRAS = {
     "gcs",
     "clickhouse",
     "batch",
+    "duckdb",
     "opensearch",
     "encoder-gpu",
     "encoder-cpu",
@@ -157,6 +159,7 @@ def providers(name: str, modules: dict[str, set[str]]) -> set[str]:
         ("openknowledge_adapters", "gcs", "gcs"),
         ("openknowledge_adapters", "clickhouse", "clickhouse"),
         ("openknowledge_adapters", "batch", "batch"),
+        ("openknowledge_adapters", "duckdb", "duckdb"),
         ("openknowledge_adapters", "opensearch", "opensearch"),
         ("openknowledge_adapters", "encoders", "encoder-cpu"),
         ("openknowledge_pipelines", None, None),

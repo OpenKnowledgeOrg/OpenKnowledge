@@ -1,0 +1,462 @@
+"""Local same-record audit. Only completed, build-specific reviews can enable hiding."""
+
+from __future__ import annotations
+
+import hashlib
+import heapq
+import json
+import math
+import random
+import re
+from collections import defaultdict
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from openknowledge_core.duplicates.rules import norm_title
+
+LABELS = {"same_record", "version", "companion", "different", "unsure", "uncertain"}
+MIN_LOWER95 = 0.98
+
+type PaperRecord = dict[str, Any]
+type ScoredPair = dict[str, Any]
+type StagedLookup = Callable[[list[int], dict[str, set[str]]], dict[int, PaperRecord]]
+type JudgeFormatter = Callable[[PaperRecord], dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class GateConfig:
+    """Inputs and bindings for the local same-record hiding gate."""
+
+    output_dir: Path
+    build_id: int
+    rule_version: str
+    sample_seed: int
+    manifest_sha256: str | None = None
+    prior_items: tuple[Path, ...] = ()
+    release_exclusions: Path | None = None
+    judgments: tuple[Path, Path] | None = None
+    human_answers: Path | None = None
+
+
+def wilson(k: int, n: int, z: float = 1.959963984540054) -> list[float]:
+    if n == 0:
+        return [0.0, 0.0]
+    p = k / n
+    d = 1 + z * z / n
+    c = (p + z * z / (2 * n)) / d
+    h = z * math.sqrt((p * (1 - p) + z * z / (4 * n)) / n) / d
+    return [max(0.0, c - h), min(1.0, c + h)]
+
+
+def read_labels(path: Path | None, expected: set[str], *, human: bool = False) -> dict[str, str]:
+    labels: dict[str, str] = {}
+    if path is None:
+        return labels
+    with path.open(encoding="utf-8") as fh:
+        for i, line in enumerate(fh, 1):
+            try:
+                row = json.loads(line)
+                key = row["pid" if human else "qid"]
+                label = row["label"]
+                if not isinstance(key, str) or not isinstance(label, str):
+                    raise TypeError("review ID and label must be strings")
+                if key not in expected or label not in LABELS:
+                    raise ValueError("unknown review ID or label")
+                if key in labels and not human:
+                    raise ValueError("duplicate judgment")
+                # The human review server appends corrections. Only the latest counts.
+                labels[key] = label
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(f"{path}:{i}: invalid review ({exc})") from exc
+    return labels
+
+
+def review_paper(rec: Mapping[str, Any]) -> dict[str, Any]:
+    fields = (
+        "corpusid",
+        "title",
+        "year",
+        "venue",
+        "journal_name",
+        "journal_volume",
+        "journal_pages",
+        "doi",
+        "arxiv",
+        "pmid",
+        "id_types",
+        "citationcount",
+    )
+    authors: Sequence[str] = rec["authors"]
+    return {
+        **{k: rec[k] for k in fields},
+        "authors8": list(authors[:8]),
+        "n_authors": len(authors),
+        "publicationtypes": rec["pubtypes"],
+        "publicationdate": rec["pubdate"],
+    }
+
+
+def _prior_families(
+    papers: Mapping[int, PaperRecord],
+    pairs: Sequence[ScoredPair],
+    config: GateConfig,
+    lookup: StagedLookup | None = None,
+) -> tuple[dict[int, str], str | None]:
+    """Withhold exposed candidates from the hiding audit, never infer a merge.
+
+    ``lookup(ids, keys)`` returns the identifiers of staged listings with those ids
+    or sharing those keys (``tn`` for explicit titles), so listings without
+    candidate pairs still link a family.
+    """
+    blocked: dict[int, str] = {}
+    output = config.output_dir / "human_items.json"
+    path = config.release_exclusions
+    for source in (*config.prior_items, path):
+        if source and output.exists() and output.samefile(source):
+            raise ValueError("Review output would overwrite prior history")
+    for prior in config.prior_items:
+        try:
+            for item in json.loads(prior.read_bytes()):
+                for side in ("paper_a", "paper_b"):
+                    blocked[int(item[side]["corpusid"])] = "prior_items"
+        except (TypeError, KeyError, ValueError) as exc:
+            raise ValueError(f"Invalid prior items file: {prior}") from exc
+
+    # Only explicit historical titles count. Propagating a newly encountered
+    # title like "Editorial" would join unrelated publication families.
+    columns = {
+        "work": "work_id",
+        "doi": "doi",
+        "arxiv": "arxiv",
+        "pmid": "pmid",
+        "mag": "mag",
+    }
+    digest: str | None = None
+    keys: defaultdict[str, set[str]] = defaultdict(set)
+    titles: set[str] = set()
+    if path is not None:
+        lines: set[str] = set()
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            kind, _, value = line.partition(":")
+            value = value.strip()
+            if kind == "corpusid" and value.isascii() and value.isdecimal() and int(value) > 0:
+                blocked.setdefault(int(value), "identifier")
+            elif (kind in columns or kind == "title") and value and value != "0":
+                # Staged values are normalized, so another spelling would silently miss.
+                if (
+                    (kind in ("doi", "arxiv") and value != value.lower())
+                    or (kind == "doi" and re.match(r"(https?://)?(dx\.)?doi\.org/", value))
+                    or (kind == "arxiv" and re.search(r"v[0-9]+$", value))
+                    or (
+                        kind == "work"
+                        and not (value.isascii() and value.isdecimal() and value == str(int(value)))
+                    )
+                    or (kind == "title" and value != norm_title(value))
+                ):
+                    raise ValueError(f"Non-canonical release exclusion key: {kind}")
+                keys[columns.get(kind, kind)].add(value)
+            else:
+                raise ValueError("Invalid release exclusion key")
+            lines.add(f"{kind}:{value}")
+        if not lines:
+            raise ValueError("Empty release exclusions")
+        canonical = "".join(line + "\n" for line in sorted(lines))
+        digest = hashlib.sha256(canonical.encode()).hexdigest()
+        titles = keys.pop("title", set())
+        for cid, paper in papers.items():
+            if any(paper.get(k) and str(paper[k]) in values for k, values in keys.items()):
+                blocked.setdefault(cid, "identifier")
+            elif paper.get("tn") in titles:
+                blocked.setdefault(cid, "title")
+
+    # A version edge may lead to a new DOI. Scan for identifier matches only
+    # when a newly blocked listing adds another lookup key.
+    # Listings outside the candidates can still bridge identifiers, so ``lookup``
+    # resolves the explicit keys, seeds and new keys against every staged listing.
+    outside: dict[int, PaperRecord] = {}
+    if lookup is not None and (keys or titles):
+        for cid, rec in lookup([], {**keys, "tn": titles}).items():
+            if cid not in papers:
+                outside[cid] = rec
+                blocked.setdefault(cid, "identifier")
+    pending = set(blocked)
+    fresh: defaultdict[str, set[str]] = defaultdict(set)
+    while pending:
+        added: set[int] = set()
+        changed = False
+        if path is not None:
+            if lookup is not None and (missing := pending - papers.keys() - outside.keys()):
+                outside.update(lookup(sorted(missing), {}))
+            for cid in pending:
+                if rec := papers.get(cid) or outside.get(cid):
+                    for k in columns.values():
+                        v = rec.get(k)
+                        if v and v != "0" and str(v) not in keys[k]:
+                            keys[k].add(str(v))
+                            fresh[k].add(str(v))
+                            changed = True
+            if changed:
+                for cid, paper in papers.items():
+                    if cid not in blocked and any(
+                        paper.get(k) and str(paper[k]) in values for k, values in keys.items()
+                    ):
+                        added.add(cid)
+            if lookup is not None and any(fresh.values()):
+                for cid, rec in lookup([], dict(fresh)).items():
+                    if cid not in blocked and cid not in papers:
+                        outside[cid] = rec
+                        added.add(cid)
+            fresh = defaultdict(set)
+        for p in pairs:
+            if p["hide_candidate"] or p.get("cls") in (
+                "dup_high",
+                "dup_medium",
+                "id_translated",
+                "version",
+            ):
+                a, b = int(p["cid_a"]), int(p["cid_b"])
+                if a in pending and b not in blocked:
+                    added.add(b)
+                if b in pending and a not in blocked:
+                    added.add(a)
+        blocked.update(dict.fromkeys(added, "related"))
+        pending = added
+    return blocked, digest
+
+
+def final_audit(
+    papers: Mapping[int, PaperRecord],
+    rows: Sequence[Mapping[str, Any]],
+    config: GateConfig,
+) -> dict[str, Any]:
+    """Sample actual hidden-to-kept decisions, never feed these votes back into the draw."""
+    seed = f"final-v1/{config.manifest_sha256}/{config.rule_version}/{config.sample_seed}"
+    digest = hashlib.sha256(seed.encode())
+
+    def decisions() -> Iterable[tuple[bytes, int, int]]:
+        for row in rows:
+            if row["is_hidden"]:
+                a, b = int(row["corpusid"]), int(row["record_keep"])
+                digest.update(f"{a}/{b};".encode())
+                rank = hashlib.sha256(f"{seed}/{a}/{b}".encode()).digest()
+                yield rank, a, b
+
+    sample = heapq.nsmallest(300, decisions())
+    items: list[dict[str, Any]] = []
+    for rank, a, b in sample:
+        pid = hashlib.sha256(digest.digest() + rank).hexdigest()[:24]
+        if rank[-1] & 1:
+            a, b = b, a
+        items.append(
+            {
+                "idx": len(items) + 1,
+                "pid": pid,
+                "bucket": "final",
+                "reveal": None,
+                "paper_a": review_paper(papers[a]),
+                "paper_b": review_paper(papers[b]),
+            }
+        )
+    (config.output_dir / "final_items.json").write_text(json.dumps(items), encoding="utf-8")
+    return {
+        "decision_sha256": digest.hexdigest(),
+        "sampled": len(items),
+        "independent_review_required": bool(items),
+    }
+
+
+def oversized_cluster(members: Iterable[int], papers: Mapping[int, PaperRecord]) -> bool:
+    member_list = list(members)
+    if len(member_list) <= 5:
+        return False
+    dois = {papers[c]["doi"] for c in member_list}
+    return len(member_list) > 20 or len(dois) != 1 or "" in dois
+
+
+def _release_components(
+    ids: Sequence[str],
+    sample: Mapping[str, tuple[ScoredPair, PaperRecord, PaperRecord]],
+    papers: Mapping[int, PaperRecord],
+) -> list[set[str]]:
+    """Count overlapping sampled pairs once. Unseen bridges may still exist."""
+    components: list[tuple[set[int], set[tuple[str, Any]], set[str]]] = []
+    for q in ids:  # At most 300 pairs per rule.
+        _, a, b = sample[q]
+        members: set[int] = {int(a["corpusid"]), int(b["corpusid"])}
+        keys: set[tuple[str, Any]] = {
+            (k, rec[k])
+            for rec in (a, b)
+            for k in ("work_id", "doi", "arxiv", "pmid", "mag")
+            if rec[k] and rec[k] != "0"
+        }
+        reviews: set[str] = {q}
+        separate: list[tuple[set[int], set[tuple[str, Any]], set[str]]] = []
+        for other, identifiers, group in components:
+            if members & other or keys & identifiers:
+                members.update(other)
+                keys.update(identifiers)
+                reviews.update(group)
+            else:
+                separate.append((other, identifiers, group))
+        components = [*separate, (members, keys, reviews)]
+    return [group for members, _, group in components if not oversized_cluster(members, papers)]
+
+
+def apply_gate(
+    papers: Mapping[int, PaperRecord],
+    pairs: Sequence[ScoredPair],
+    config: GateConfig,
+    judge_record: JudgeFormatter,
+    lookup: StagedLookup | None = None,
+) -> dict[str, Any]:
+    """Sample before closure. A human verdict corroborates a pair, never adds a trial."""
+    blocked, exclusions_sha = _prior_families(papers, pairs, config, lookup)
+    excluded: dict[str, int] = {
+        "prior_items": 0,
+        "identifier": 0,
+        "title": 0,
+        "related": 0,
+    }
+    strata: defaultdict[int, list[ScoredPair]] = defaultdict(list)
+    for p in pairs:
+        if p["hide_candidate"]:
+            p["tier"] = "likely"
+            cid_a, cid_b = int(p["cid_a"]), int(p["cid_b"])
+            if cid_a in blocked or cid_b in blocked:
+                reasons = (blocked.get(cid_a), blocked.get(cid_b))
+                excluded[next(k for k in excluded if k in reasons)] += 1
+                continue
+            strata[int(p["primary_pass"])].append(p)
+
+    rng = random.Random(config.sample_seed)
+    sample: dict[str, tuple[ScoredPair, PaperRecord, PaperRecord]] = {}
+    by_pass: defaultdict[int, list[str]] = defaultdict(list)
+    context: tuple[Any, ...] = (config.build_id, config.rule_version, config.sample_seed)
+    manifest = config.manifest_sha256
+    if manifest:
+        context += (manifest,)
+    if exclusions_sha:
+        context += (exclusions_sha,)
+    fingerprints: dict[int, str] = {}
+    for ps, pool in sorted(strata.items()):
+        pool.sort(key=lambda p: (p["cid_a"], p["cid_b"]))
+        digest = hashlib.sha256(str((context, ps)).encode())
+        for p in pool:
+            digest.update(f"{p['cid_a']}-{p['cid_b']};".encode())
+        fingerprints[ps] = digest.hexdigest()
+        if manifest:
+            rng = random.Random(fingerprints[ps])
+        for p in rng.sample(pool, min(len(pool), 300)):
+            a, b = papers[int(p["cid_a"])], papers[int(p["cid_b"])]
+            if rng.getrandbits(1):
+                a, b = b, a
+            key = digest.copy()
+            key.update(json.dumps([a, b], sort_keys=True).encode())
+            qid = key.hexdigest()[:24]
+            sample[qid] = (p, a, b)
+            by_pass[ps].append(qid)
+
+    order = list(sample)
+    rng.shuffle(order)
+    human_ids = order
+    first, second = config.judgments or (None, None)
+    if first and second and first.samefile(second):
+        raise ValueError("two independent judge files are required")
+    left = read_labels(first, set(sample))
+    right = read_labels(second, set(sample))
+    judged = {
+        q: left[q] if left[q] == right[q] else "uncertain" for q in left.keys() & right.keys()
+    }
+    human = read_labels(config.human_answers, set(human_ids), human=True)
+    strata_report: dict[str, dict[str, Any]] = {}
+    report: dict[str, Any] = {
+        "excluded_prior_pairs": sum(excluded.values()),
+        "excluded_by_reason": excluded,
+        "release_exclusions_sha256": exclusions_sha,
+        "sample_seed": config.sample_seed,
+        "human_required": len(human_ids),
+        "human_answered": len(human),
+        "strata": strata_report,
+    }
+    rejected: set[int] = set()
+    for ps, ids in by_pass.items():
+        answered = sum(q in judged for q in ids)
+        # Any judge or the latest human answer can reject a pair before the other labels arrive.
+        misses = {
+            q
+            for q in ids
+            if any(q in labels and labels[q] != "same_record" for labels in (left, right, human))
+        }
+        for q in misses:
+            p = sample[q][0]
+            rejected.update((int(p["cid_a"]), int(p["cid_b"])))
+        correct = sum(q in judged and q not in misses for q in ids)
+        lower = wilson(correct, answered)[0]
+        reviewed = sum(q in human for q in ids)
+        human_matches = sum(human.get(q) == "same_record" for q in ids)
+        human_lower = wilson(human_matches, reviewed)[0]
+        # Neither model agreement nor a different pass can fill in missing human decisions.
+        passed = (
+            bool(manifest)
+            and reviewed == answered == len(ids)
+            and min(lower, human_lower) >= MIN_LOWER95
+        )
+        row: dict[str, Any] = {
+            "pool_sha256": fingerprints[ps],
+            "candidates": len(strata[ps]),
+            "sampled": len(ids),
+            "sample_large_enough": wilson(len(ids), len(ids))[0] >= MIN_LOWER95,
+            "judged": answered,
+            "disagreements": sum(q in judged and left[q] != right[q] for q in ids),
+            "human_reviewed": reviewed,
+            "human_lower95": human_lower,
+            "human_non_matches": reviewed - human_matches,
+            "same_record": correct,
+            "lower95": lower,
+            "passed": passed,
+        }
+        strata_report[f"P{ps}"] = row
+        if exclusions_sha:
+            components = _release_components(ids, sample, papers)
+            clean = (judged.keys() & human.keys()) - misses
+            n = len(components)
+            bound = wilson(sum(group <= clean for group in components), n)[0]
+            row.update(
+                eligible_components=n,
+                component_lower95=bound,
+                sample_large_enough=wilson(n, n)[0] >= MIN_LOWER95,
+                passed=passed and bound >= MIN_LOWER95,
+            )
+    for ps, pool in strata.items():
+        if strata_report[f"P{ps}"]["passed"]:
+            for p in pool:
+                # Avoid re-merging a rejected pair via a third listing.
+                if int(p["cid_a"]) not in rejected and int(p["cid_b"]) not in rejected:
+                    p["tier"] = "sure"
+
+    with (config.output_dir / "hide_sample.jsonl").open("w", encoding="utf-8") as out:
+        for q in order:
+            _, a, b = sample[q]
+            print(
+                json.dumps({"qid": q, "a": judge_record(a), "b": judge_record(b)}),
+                file=out,
+            )
+    items: list[dict[str, Any]] = []
+    for i, q in enumerate(human_ids, 1):
+        p, a, b = sample[q]
+        items.append(
+            {
+                "idx": i,
+                "pid": q,
+                "bucket": f"P{p['primary_pass']}:dup_high",
+                "paper_a": review_paper(a),
+                "paper_b": review_paper(b),
+                "reveal": None,
+            }
+        )
+    (config.output_dir / "human_items.json").write_text(json.dumps(items), encoding="utf-8")
+    return report

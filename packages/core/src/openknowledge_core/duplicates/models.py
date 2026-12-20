@@ -1,20 +1,46 @@
-"""What the duplicate detection reads: live rows of a few tables, as Parquet in GCS."""
+"""What the duplicate detection reads and produces: live exports and Batch detection jobs."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Annotated, NamedTuple
+from uuid import UUID, uuid4
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, NonNegativeInt, StringConstraints
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    NonNegativeFloat,
+    NonNegativeInt,
+    PositiveInt,
+    StringConstraints,
+)
 
 from openknowledge_contracts.datasets import ReleaseId
-from openknowledge_contracts.manifests import Crc32cBase64, Producer
+from openknowledge_contracts.manifests import (
+    BucketName,
+    Crc32cBase64,
+    ImageDigest,
+    ObjectPath,
+    Producer,
+)
 from openknowledge_core.ingestion.exports import PARQUET
 from openknowledge_core.ingestion.models import KeyRange, LiveTable, key_ranges
 
 PREFIX = "duplicates/input"
+OUTPUT_PREFIX = "duplicates/output"
+DETECT_FAMILY = "duplicates-detect"
+"""The Batch label of duplicate detection jobs, keeping archive downloads from adopting them."""
+DEFAULT_RULE_VERSION = "v2.2"
+DEFAULT_SAMPLE_SEED = 20261207
 
 ExportId = Annotated[str, StringConstraints(pattern=r"^\d{8}$")]
 """``YYYYMMDD``, the build id the detection run takes over."""
+Sha256Hex = Annotated[str, StringConstraints(pattern=r"^[0-9a-fA-F]{64}$")]
+OutputTag = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")]
+RuleVersion = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")]
 
 
 class ExportDataset(NamedTuple):
@@ -42,7 +68,34 @@ RELEASE_TARGETS = (
 # Read tables built from papers, which may lag it by a build.
 BUILT_FROM_PAPERS = ("paper_xwalk", "paper_abstract_best")
 
-__all__ = ["PARQUET", "KeyRange", "LiveTable", "key_ranges"]
+__all__ = [
+    "BUILT_FROM_PAPERS",
+    "DATASETS",
+    "DEFAULT_RULE_VERSION",
+    "DEFAULT_SAMPLE_SEED",
+    "DETECT_FAMILY",
+    "OUTPUT_PREFIX",
+    "PARQUET",
+    "PREFIX",
+    "RELEASE_TARGETS",
+    "DetectCandidateCounts",
+    "DetectJob",
+    "DetectOptions",
+    "DetectPaths",
+    "DetectSubsetInfo",
+    "DetectTelemetry",
+    "ExportDataset",
+    "ExportFile",
+    "ExportId",
+    "ExportManifest",
+    "KeyRange",
+    "LiveTable",
+    "OutputTag",
+    "RuleVersion",
+    "Sha256Hex",
+    "key_ranges",
+    "select_subset_parts",
+]
 
 
 class ExportFile(BaseModel):
@@ -72,3 +125,148 @@ class ExportManifest(BaseModel):
     """Read tables built from an older papers release than the one ``papers`` holds."""
     rows: dict[str, NonNegativeInt]
     files: dict[str, tuple[ExportFile, ...]]
+
+
+class DetectPaths(BaseModel):
+    """Read-only inputs under ``duplicates/input/`` and outputs under ``duplicates/output/``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    bucket: BucketName
+    export_id: ExportId
+    output_tag: OutputTag | None = None
+
+    def input(self, *parts: str) -> ObjectPath:
+        return ObjectPath.under(self.bucket, PREFIX, self.export_id, *parts)
+
+    def output(self, *parts: str) -> ObjectPath:
+        if self.output_tag is not None:
+            return ObjectPath.under(
+                self.bucket, OUTPUT_PREFIX, self.export_id, self.output_tag, *parts
+            )
+        return ObjectPath.under(self.bucket, OUTPUT_PREFIX, self.export_id, *parts)
+
+
+class DetectJob(BaseModel):
+    """One Cloud Batch duplicate-detection job over a staged GCS export."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    bucket: BucketName
+    export_id: ExportId
+    image_digest: ImageDigest
+    rule_version: RuleVersion = DEFAULT_RULE_VERSION
+    sample_seed: int = DEFAULT_SAMPLE_SEED
+    manifest_sha256: Sha256Hex | None = None
+    max_papers_parts: PositiveInt | None = None
+    sample_only: bool = False
+    output_tag: OutputTag | None = None
+    memory_limit: str | None = None
+    python_memory_budget: str | None = None
+    threads: PositiveInt | None = None
+    operation_id: UUID = Field(default_factory=uuid4)
+
+    @property
+    def mode(self) -> str:
+        if self.max_papers_parts is not None:
+            return "subset"
+        if self.sample_only:
+            return "sample"
+        return "full"
+
+
+class DetectSubsetInfo(BaseModel):
+    """Shard/subset test-mode bounds and scaling factor against the full manifest."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    enabled: bool
+    max_papers_parts: PositiveInt | None = None
+    papers_parts_used: NonNegativeInt
+    papers_parts_total: NonNegativeInt
+    manifest_papers_total: NonNegativeInt
+    subset_papers: NonNegativeInt
+    corpus_scale_factor: float | None = None
+
+
+class DetectCandidateCounts(BaseModel):
+    """Candidate and output row counts collected during a detection run."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    papers_loaded: NonNegativeInt
+    candidate_papers: NonNegativeInt
+    candidate_pairs_bound: NonNegativeInt
+    candidate_pairs: NonNegativeInt
+    scored_pairs: NonNegativeInt
+    p5_lsh_filtered: NonNegativeInt
+    hidden_records: NonNegativeInt = 0
+    work_groups: NonNegativeInt = 0
+    links_rows: NonNegativeInt = 0
+    flags_rows: NonNegativeInt = 0
+
+
+class DetectTelemetry(BaseModel):
+    """Wall-clock timings, peak RSS, DuckDB spill, and candidate counts for cost/memory sizing."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    phases_seconds: dict[str, NonNegativeFloat]
+    peak_rss_bytes: NonNegativeInt
+    duckdb_spill_peak_bytes: NonNegativeInt
+    duckdb_spill_end_bytes: NonNegativeInt
+    candidate_counts: DetectCandidateCounts
+    subset: DetectSubsetInfo
+    downloaded_parts: NonNegativeInt | None = None
+    downloaded_bytes: NonNegativeInt | None = None
+    uploaded_files: NonNegativeInt | None = None
+    uploaded_bytes: NonNegativeInt | None = None
+
+
+@dataclass(frozen=True)
+class DetectOptions:
+    """Adapter-level parameters for running local DuckDB duplicate detection."""
+
+    input_dir: Path
+    output_dir: Path | None = None
+    check_sample: bool = False
+    build_id: int | None = None
+    manifest_sha256: str | None = None
+    rule_version: str = DEFAULT_RULE_VERSION
+    prior_items: tuple[Path, ...] = ()
+    release_exclusions: Path | None = None
+    memory_limit: str | None = None
+    python_memory_budget: str | None = None
+    threads: int | None = None
+    temp_dir: Path | None = None
+    prev_groups: Path | None = None
+    sample_seed: int = DEFAULT_SAMPLE_SEED
+    judgments: tuple[Path, Path] | None = None
+    human_answers: Path | None = None
+    max_papers_parts: int | None = None
+
+
+def select_subset_parts(
+    manifest: ExportManifest, max_papers_parts: int
+) -> dict[str, tuple[ExportFile, ...]]:
+    """Select the first ``max_papers_parts`` paper shards and overlapping companion shards."""
+    if max_papers_parts < 1:
+        raise ValueError("max_papers_parts must be at least 1")
+    papers_all = manifest.files["papers"]
+    papers = papers_all[:max_papers_parts]
+    key_start = papers[0].key_start
+    key_stop = papers[-1].key_stop
+    return {
+        "papers": papers,
+        "xwalk": tuple(
+            part
+            for part in manifest.files["xwalk"]
+            if part.key_start < key_stop and part.key_stop > key_start
+        ),
+        "abstracts": tuple(
+            part
+            for part in manifest.files["abstracts"]
+            if part.key_start < key_stop and part.key_stop > key_start
+        ),
+        "openalex_works": manifest.files["openalex_works"],
+    }

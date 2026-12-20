@@ -8,14 +8,20 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from importlib.metadata import version
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from openknowledge_adapters import batch, clickhouse, gcs, openalex, opensearch, semantic_scholar
 from openknowledge_adapters.clickhouse.embedding_index import write_index
 from openknowledge_contracts.datasets import DatasetName, ReleaseId
 from openknowledge_contracts.manifests import TRANSFORM_VERSION, Producer
 from openknowledge_contracts.sources import SOURCES
-from openknowledge_core.duplicates import DuplicateInputExport
+from openknowledge_core.duplicates import (
+    DetectJob,
+    DetectJobs,
+    DuplicateBatchDetection,
+    DuplicateDetector,
+    DuplicateInputExport,
+)
 from openknowledge_core.embedding_runs import (
     RUNS,
     EmbedSubmission,
@@ -55,6 +61,7 @@ from openknowledge_pipelines.settings import (
     BatchSettings,
     ClickHouseSettings,
     CommonSettings,
+    DetectBatchSettings,
     DuplicatesExportSettings,
     EmbedBatchSettings,
     EmbedExportSettings,
@@ -547,6 +554,50 @@ async def open_duplicate_export(
             producer=producer(settings),
             clock=lambda: datetime.now(UTC),
         )
+
+
+def open_duplicate_detector() -> DuplicateDetector:
+    # Imported here so non-duplicate commands never load DuckDB.
+    from openknowledge_adapters import duckdb as duckdb_adapter
+
+    return duckdb_adapter.DuckDbDuplicateDetector()
+
+
+@asynccontextmanager
+async def open_duplicate_batch_detection(
+    settings: CommonSettings,
+) -> AsyncGenerator[DuplicateBatchDetection, None]:
+    async with gcs.connect(_gcs(settings)) as store:
+        yield DuplicateBatchDetection(store=store, detector=open_duplicate_detector())
+
+
+def _detect_batch(settings: DetectBatchSettings) -> batch.DetectBatchConfig:
+    return batch.DetectBatchConfig(
+        project=settings.batch_project,
+        region=settings.batch_region,
+        service_account=settings.detect_batch_service_account,
+        network=settings.batch_network,
+        subnetwork=settings.detect_batch_subnetwork,
+        image_repository=settings.detect_batch_image_repository,
+        machine_type=settings.detect_batch_machine_type,
+        provisioning_model=settings.detect_batch_provisioning_model,
+        max_run_seconds=settings.detect_batch_max_run_seconds,
+        max_retries=settings.detect_batch_max_retries,
+        boot_disk_gb=settings.detect_batch_boot_disk_gb,
+        scratch_disk_gb=settings.detect_batch_scratch_disk_gb,
+        scratch_mount_path=settings.detect_batch_scratch_mount_path,
+    )
+
+
+def build_detect_spec(settings: DetectBatchSettings, job: DetectJob) -> tuple[str, dict[str, Any]]:
+    config = _detect_batch(settings)
+    return batch.detect_job_id(job), batch.detect_spec(config, job)
+
+
+@asynccontextmanager
+async def open_detect_jobs(settings: DetectBatchSettings) -> AsyncGenerator[DetectJobs, None]:
+    async with batch.connect_detect(_detect_batch(settings)) as jobs:
+        yield jobs
 
 
 def _embed_limits(settings: EmbedExportSettings) -> clickhouse.ExportLimits:

@@ -1,0 +1,394 @@
+"""Tests for core duplicate quality gate, subset selection, and Batch GCS orchestration."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+
+from openknowledge_contracts.manifests import ObjectPath
+from openknowledge_core.duplicates import (
+    DetectBatch,
+    DetectCandidateCounts,
+    DetectDuplicates,
+    DetectionRefused,
+    DetectOptions,
+    DetectResult,
+    DetectSubsetInfo,
+    DetectTelemetry,
+    DuplicateBatchDetection,
+    ExportFile,
+    ExportManifest,
+    select_subset_parts,
+)
+from openknowledge_core.duplicates.quality_gate import GateConfig, apply_gate, final_audit
+from tests.fakes.ports import PRODUCER, FakeStore, crc32c_b64
+
+
+def _base_paper(cid: int) -> dict[str, Any]:
+    return {
+        "corpusid": cid,
+        "title": f"Paper {cid}",
+        "tn": f"paper {cid}",
+        "authors": ["John Smith"],
+        "year": 2020,
+        "venue": "Journal",
+        "journal_name": "Journal",
+        "journal_volume": "1",
+        "journal_pages": "1-10",
+        "doi": "",
+        "arxiv": "",
+        "pmid": "",
+        "mag": "",
+        "work_id": None,
+        "id_types": [],
+        "citationcount": 5,
+        "pubtypes": ["JournalArticle"],
+        "pubdate": "2020-01-01",
+    }
+
+
+def _judge_rec(rec: dict[str, Any]) -> dict[str, Any]:
+    return {"title": rec["title"], "authors": rec["authors"]}
+
+
+_P1_CASES: list[tuple[tuple[list[str], list[str]], list[str], str]] = [
+    ((["different"], []), [], "likely"),
+    (([], ["unsure"]), [], "likely"),
+    ((["same_record"], []), [], "sure"),
+    ((["same_record"], ["same_record"]), ["different", "same_record"], "sure"),
+]
+
+
+@pytest.mark.parametrize(("p1_judges", "p1_human", "tier"), _P1_CASES)
+def test_negative_label_blocks_listing_in_other_passes(
+    tmp_path: Path,
+    p1_judges: tuple[list[str], list[str]],
+    p1_human: list[str],
+    tier: str,
+) -> None:
+    papers = {i: _base_paper(i) for i in range(1, 602)}
+    pairs: list[dict[str, Any]] = [
+        {"cid_a": 1, "cid_b": 2, "hide_candidate": True, "primary_pass": 1},
+        *(
+            {"cid_a": i, "cid_b": i + 1, "hide_candidate": True, "primary_pass": 2}
+            for i in (2, *range(4, 602, 2))
+        ),
+    ]
+    cfg = GateConfig(
+        output_dir=tmp_path,
+        build_id=20261207,
+        rule_version="v2.2",
+        sample_seed=20261207,
+        manifest_sha256="a" * 64,
+    )
+    draw = apply_gate(papers, pairs, cfg, _judge_rec)
+    assert not draw["strata"]["P1"]["sample_large_enough"]
+    assert draw["strata"]["P2"]["sample_large_enough"]
+
+    qids = {
+        frozenset((it["paper_a"]["corpusid"], it["paper_b"]["corpusid"])): it["pid"]
+        for it in json.loads((tmp_path / "human_items.json").read_text(encoding="utf-8"))
+    }
+    p1 = qids.pop(frozenset((1, 2)))
+    files = [tmp_path / name for name in ("first.jsonl", "second.jsonl", "human.jsonl")]
+    for path, key, labels in zip(files, ("qid", "qid", "pid"), (*p1_judges, p1_human), strict=True):
+        rows = [{key: q, "label": "same_record"} for q in qids.values()] + [
+            {key: p1, "label": x} for x in labels
+        ]
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+    reviewed_cfg = GateConfig(
+        output_dir=tmp_path,
+        build_id=20261207,
+        rule_version="v2.2",
+        sample_seed=20261207,
+        manifest_sha256="a" * 64,
+        judgments=(files[0], files[1]),
+        human_answers=files[2],
+    )
+    report = apply_gate(papers, pairs, reviewed_cfg, _judge_rec)
+    assert report["strata"]["P2"]["passed"] and not report["strata"]["P1"]["passed"]
+    assert pairs[1]["tier"] == tier and pairs[2]["tier"] == "sure"
+
+
+def test_release_cannot_borrow_precision_from_quarantined_family(tmp_path: Path) -> None:
+    papers = {i: _base_paper(i) for i in range(1, 226)}
+    for i in range(1, 26):
+        papers[i].update(doi="10.1000/many", work_id=55)
+    edges = [(i, j) for i in range(1, 26) for j in range(i + 1, 26)]
+    edges += [(i, i + 1) for i in range(26, 226, 2)]
+    pairs = [{"cid_a": i, "cid_b": j, "hide_candidate": True, "primary_pass": 1} for i, j in edges]
+    history = tmp_path / "history"
+    history.write_text("corpusid:9999\n", encoding="utf-8")
+    cfg = GateConfig(
+        output_dir=tmp_path,
+        build_id=20261207,
+        rule_version="v2.2",
+        sample_seed=20261207,
+        manifest_sha256="a" * 64,
+        release_exclusions=history,
+    )
+    draw = apply_gate(papers, pairs, cfg, _judge_rec)["strata"]["P1"]
+    ids = [
+        it["pid"] for it in json.loads((tmp_path / "human_items.json").read_text(encoding="utf-8"))
+    ]
+    assert len(ids) == 300 and not draw["sample_large_enough"]
+    files = [tmp_path / name for name in ("a", "b", "human")]
+    for path, key in zip(files, ("qid", "qid", "pid"), strict=True):
+        path.write_text(
+            "".join(json.dumps({key: q, "label": "same_record"}) + "\n" for q in ids),
+            encoding="utf-8",
+        )
+    reviewed = GateConfig(
+        output_dir=tmp_path,
+        build_id=20261207,
+        rule_version="v2.2",
+        sample_seed=20261207,
+        manifest_sha256="a" * 64,
+        release_exclusions=history,
+        judgments=(files[0], files[1]),
+        human_answers=files[2],
+    )
+    result = apply_gate(papers, pairs, reviewed, _judge_rec)["strata"]["P1"]
+    assert result["lower95"] > 0.98 and not result["passed"]
+    assert result["eligible_components"] == draw["eligible_components"] <= 100
+    assert all(pair["tier"] == "likely" for pair in pairs)
+
+
+def test_final_audit_samples_actual_hides_and_binds_decisions(tmp_path: Path) -> None:
+    papers = {i: _base_paper(i) for i in range(1, 604)}
+    cfg = GateConfig(
+        output_dir=tmp_path,
+        build_id=20261207,
+        rule_version="v2.2",
+        sample_seed=20261207,
+        manifest_sha256="a" * 64,
+    )
+    rows = [
+        {"corpusid": i, "record_keep": i + i % 2, "is_hidden": bool(i % 2)} for i in range(1, 603)
+    ]
+
+    def draw() -> dict[tuple[int, int], str]:
+        report = final_audit(papers, rows, cfg)
+        items = json.loads((tmp_path / "final_items.json").read_text(encoding="utf-8"))
+        assert report["independent_review_required"] and len(items) == 300
+        assert all(it["reveal"] is None for it in items)
+        return {
+            (
+                min(it["paper_a"]["corpusid"], it["paper_b"]["corpusid"]),
+                max(it["paper_a"]["corpusid"], it["paper_b"]["corpusid"]),
+            ): it["pid"]
+            for it in items
+        }
+
+    first = draw()
+    assert first == draw()
+    rows[0]["record_keep"] = 4
+    assert set(first.values()).isdisjoint(draw().values())
+
+
+def test_command_validation_guards(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError, match="exactly one"):
+        DetectDuplicates(input_dir=tmp_path)
+    with pytest.raises(ValidationError, match="exactly one"):
+        DetectDuplicates(input_dir=tmp_path, output_dir=tmp_path, check_sample=True)
+    with pytest.raises(ValidationError, match="manifest-sha256"):
+        DetectDuplicates(input_dir=tmp_path, output_dir=tmp_path, human_answers=tmp_path / "a")
+    with pytest.raises(ValidationError, match="check-sample"):
+        DetectDuplicates(
+            input_dir=tmp_path, check_sample=True, prev_groups=tmp_path / "prev.parquet"
+        )
+    with pytest.raises(ValidationError, match="max-papers-parts"):
+        DetectDuplicates(
+            input_dir=tmp_path,
+            output_dir=tmp_path,
+            max_papers_parts=2,
+            release_exclusions=tmp_path / "ex.txt",
+        )
+
+
+def _seed_store_export(store: FakeStore, export_id: str = "20261207") -> tuple[str, ExportManifest]:
+    bucket = "curated"
+
+    def put_part(name: str, payload: bytes, rows: int, start: int, stop: int) -> ExportFile:
+        path = ObjectPath.under(bucket, "duplicates/input", export_id, name)
+        generation = store.put(path, payload)
+        return ExportFile(
+            name=name,
+            rows=rows,
+            size=len(payload),
+            crc32c=crc32c_b64(payload),
+            generation=generation,
+            key_start=start,
+            key_stop=stop,
+        )
+
+    files = {
+        "papers": (
+            put_part("papers/part-00000.parquet", b"P0", 10, 0, 100),
+            put_part("papers/part-00001.parquet", b"P1", 10, 100, 200),
+        ),
+        "xwalk": (
+            put_part("xwalk/part-00000.parquet", b"X0", 5, 0, 100),
+            put_part("xwalk/part-00001.parquet", b"X1", 5, 100, 200),
+        ),
+        "abstracts": (
+            put_part("abstracts/part-00000.parquet", b"A0", 5, 0, 100),
+            put_part("abstracts/part-00001.parquet", b"A1", 5, 100, 200),
+        ),
+        "openalex_works": (put_part("openalex_works/part-00000.parquet", b"O0", 8, 0, 500),),
+    }
+    now = datetime(2026, 12, 7, tzinfo=UTC)
+    manifest = ExportManifest(
+        export_id=export_id,
+        started_at=now,
+        finished_at=now,
+        producer=PRODUCER,
+        releases={
+            "papers": "2026-12-01",
+            "paper_xwalk": "2026-12-01",
+            "paper_xwalk@openalex_works": "2026-11-01",
+            "paper_abstract_best": "2026-12-01",
+            "paper_abstract_best@openalex_works": "2026-11-01",
+            "openalex_works": "2026-11-01",
+        },
+        behind_papers=(),
+        rows={"papers": 20, "xwalk": 10, "abstracts": 10, "openalex_works": 8},
+        files=files,
+    )
+    raw = manifest.model_dump_json(indent=2).encode()
+    store.put(ObjectPath.under(bucket, "duplicates/input", export_id, "manifest.json"), raw)
+    return hashlib.sha256(raw).hexdigest(), manifest
+
+
+class _FakeDetector:
+    def __init__(self) -> None:
+        self.calls: list[DetectOptions] = []
+        self.staged_files: list[str] = []
+
+    async def detect(self, options: DetectOptions) -> DetectResult:
+        self.calls.append(options)
+        self.staged_files = sorted(
+            str(p.relative_to(options.input_dir)) for p in options.input_dir.rglob("*.parquet")
+        )
+        subset = options.max_papers_parts is not None
+        telemetry = DetectTelemetry(
+            phases_seconds={"verify_export": 0.01, "stage_papers": 0.02, "total": 0.03},
+            peak_rss_bytes=1_000_000,
+            duckdb_spill_peak_bytes=0,
+            duckdb_spill_end_bytes=0,
+            candidate_counts=DetectCandidateCounts(
+                papers_loaded=10 if subset else 20,
+                candidate_papers=2,
+                candidate_pairs_bound=1,
+                candidate_pairs=1,
+                scored_pairs=1,
+                p5_lsh_filtered=0,
+            ),
+            subset=DetectSubsetInfo(
+                enabled=subset,
+                max_papers_parts=options.max_papers_parts,
+                papers_parts_used=1 if subset else 2,
+                papers_parts_total=2,
+                manifest_papers_total=20,
+                subset_papers=10 if subset else 20,
+                corpus_scale_factor=2.0 if subset else None,
+            ),
+        )
+        if not options.check_sample and options.output_dir is not None:
+            (options.output_dir / "pairs_all.parquet").write_bytes(b"PAR1")
+            (options.output_dir / "counts.json").write_text(
+                json.dumps({"build_id": 20261207, "telemetry": telemetry.model_dump(mode="json")}),
+                encoding="utf-8",
+            )
+        return DetectResult(
+            export_id="20261207",
+            rule_version=options.rule_version,
+            check_sample=options.check_sample,
+            subset_mode=subset,
+            papers_parts_used=1 if subset else 2,
+            papers_parts_total=2,
+            papers=10 if subset else 20,
+            scored_pairs=1,
+            filtered_lsh_non_matches=0,
+            wall_seconds=0.03,
+            peak_rss_bytes=1_000_000,
+            duckdb_spill_peak_bytes=0,
+            output_dir=str(options.output_dir) if options.output_dir else None,
+            telemetry=telemetry,
+        )
+
+
+def test_select_subset_parts_filters_overlapping_corpusid_ranges() -> None:
+    store = FakeStore()
+    _, manifest = _seed_store_export(store)
+    selected = select_subset_parts(manifest, 1)
+    assert [p.name for p in selected["papers"]] == ["papers/part-00000.parquet"]
+    assert [p.name for p in selected["xwalk"]] == ["xwalk/part-00000.parquet"]
+    assert [p.name for p in selected["abstracts"]] == ["abstracts/part-00000.parquet"]
+    assert [p.name for p in selected["openalex_works"]] == ["openalex_works/part-00000.parquet"]
+
+
+async def test_batch_detection_subset_reads_input_only_and_writes_output() -> None:
+    store = FakeStore()
+    pin, _ = _seed_store_export(store)
+    before_inputs = {
+        k: v for k, v in store.objects.items() if k.startswith("gs://curated/duplicates/input/")
+    }
+    detector = _FakeDetector()
+    service = DuplicateBatchDetection(store=store, detector=detector, retry_delays=(0.0,))
+    result = await service.run(
+        DetectBatch(
+            bucket="curated",
+            export_id="20261207",
+            manifest_sha256=pin,
+            max_papers_parts=1,
+            output_tag="subset-1p",
+        )
+    )
+    # Only subset parts were downloaded!
+    assert detector.staged_files == [
+        "abstracts/part-00000.parquet",
+        "openalex_works/part-00000.parquet",
+        "papers/part-00000.parquet",
+        "xwalk/part-00000.parquet",
+    ]
+    assert detector.calls[0].manifest_sha256 == pin
+    # duplicates/input/ is completely untouched.
+    after_inputs = {
+        k: v for k, v in store.objects.items() if k.startswith("gs://curated/duplicates/input/")
+    }
+    assert after_inputs == before_inputs
+    # Outputs live strictly under duplicates/output/20261207/subset-1p/, counts.json last.
+    assert result.uploaded == (
+        "duplicates/output/20261207/subset-1p/pairs_all.parquet",
+        "duplicates/output/20261207/subset-1p/counts.json",
+    )
+    assert result.counts_object == ObjectPath(
+        bucket="curated", name="duplicates/output/20261207/subset-1p/counts.json"
+    )
+    assert result.counts_object is not None
+    uploaded_counts = json.loads(store.data(result.counts_object))
+    assert uploaded_counts["telemetry"]["downloaded_parts"] == 4
+    assert "download" in uploaded_counts["telemetry"]["phases_seconds"]
+    assert "upload" in uploaded_counts["telemetry"]["phases_seconds"]
+
+
+async def test_batch_detection_refuses_bad_manifest_pin_and_missing_manifest() -> None:
+    store = FakeStore()
+    detector = _FakeDetector()
+    service = DuplicateBatchDetection(store=store, detector=detector, retry_delays=(0.0,))
+    with pytest.raises(DetectionRefused, match="does not exist"):
+        await service.run(DetectBatch(bucket="curated", export_id="20261207"))
+    _seed_store_export(store)
+    with pytest.raises(DetectionRefused, match="does not match pin"):
+        await service.run(
+            DetectBatch(bucket="curated", export_id="20261207", manifest_sha256="0" * 64)
+        )
+    assert not detector.calls
