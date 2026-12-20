@@ -181,3 +181,170 @@ async def test_refuses_wrong_release_or_same_release_table_swap() -> None:
 
     with pytest.raises(ValueError, match="changed during traversal"):
         await traverse(Rebuilt([]), Groups(1, ROWS, snapshot=PIN), request, raw_limit=10)
+
+
+async def test_resolves_new_works_before_capping_and_expanding() -> None:
+    source = Snapshot([Citation(1, 30, 10), Citation(2, 30, 20), Citation(3, 11, 25)])
+    request = Traversal(seeds=(30,), layer="work", hops=2, per_hop=1)
+    reads: list[tuple[int, ...]] = []
+
+    class Reader:
+        async def groups(self, ids: tuple[int, ...], *, raw_limit: int) -> Groups:
+            reads.append(ids)
+            return Groups(1, ROWS if 10 in ids else [], snapshot=PIN)
+
+    result = await traverse(source, Reader(), request, raw_limit=10)
+    assert reads == [(30,), (10, 20), (25,)]
+    assert result == await traverse(source, Groups(1, ROWS, snapshot=PIN), request, raw_limit=10)
+    assert result.depths == {30: 0, 10: 1, 25: 2}
+    assert not result.nodes_truncated
+
+    class Changed:
+        async def groups(self, ids: tuple[int, ...], *, raw_limit: int) -> Groups:
+            return Groups(1 if ids == (30,) else 2, [], snapshot=PIN)
+
+    with pytest.raises(ValueError, match="Group build changed"):
+        await traverse(source, Changed(), request, raw_limit=10)
+
+
+async def test_reader_prunes_unadmitted_candidates_between_hops() -> None:
+    # Hop 1 looks up 3,000 two-listing works (6,000 rows), admits 1 work (2 rows),
+    # and hop 2 looks up 2,500 two-listing works (5,000 rows) under raw_limit=10_000.
+    hop1_works = [10_000 + 2 * i for i in range(3_000)]
+    hop2_works = [20_000 + 2 * i for i in range(2_500)]
+    by_work: dict[int, tuple[Membership, Membership]] = {}
+    paper_to_work: dict[int, int] = {}
+    for work in (*hop1_works, *hop2_works):
+        pair = (
+            Membership(work, work, work, 1, "sure", 2, 1),
+            Membership(work + 1, work, work, 1, "sure", 2, 1),
+        )
+        by_work[work] = pair
+        paper_to_work[work] = work
+        paper_to_work[work + 1] = work
+
+    # Seed 1 cites all 3,000 hop-1 keepers; the lowest admitted work's alias cites all hop-2 works.
+    citations = [Citation(i + 1, 1, work) for i, work in enumerate(hop1_works)] + [
+        Citation(len(hop1_works) + i + 1, hop1_works[0] + 1, work)
+        for i, work in enumerate(hop2_works)
+    ]
+    source = Snapshot(citations)
+    request = Traversal(seeds=(1,), layer="work", hops=2, per_hop=1)
+
+    class StoreReader:
+        async def groups(self, ids: tuple[int, ...], *, raw_limit: int) -> Groups:
+            touched = {paper_to_work[paper] for paper in ids if paper in paper_to_work}
+            rows = [row for work in sorted(touched) for row in by_work[work]]
+            assert len(rows) <= raw_limit
+            return Groups(1, rows, snapshot=PIN)
+
+    full = Groups(1, [row for pair in by_work.values() for row in pair], snapshot=PIN)
+    result = await traverse(source, StoreReader(), request, raw_limit=10_000)
+    assert result == await traverse(source, full, request, raw_limit=10_000)
+    assert result.depths == {1: 0, hop1_works[0]: 1, hop2_works[0]: 2}
+    assert result.nodes_truncated
+
+
+async def test_reader_detects_changed_reached_node_and_cache_limit() -> None:
+    # A singleton reached at depth 0 later appears inside a group on hop 1.
+    source = Snapshot([Citation(1, 30, 40)])
+    request = Traversal(seeds=(30,), layer="work", hops=1)
+
+    class MutatingSingletonReader:
+        async def groups(self, ids: tuple[int, ...], *, raw_limit: int) -> Groups:
+            if ids == (30,):
+                return Groups(1, [], snapshot=PIN)
+            return Groups(
+                1,
+                [
+                    Membership(30, 30, 30, 1, "sure", 2, 1),
+                    Membership(40, 30, 30, 1, "sure", 2, 1),
+                ],
+                snapshot=PIN,
+            )
+
+    with pytest.raises(ValueError, match="Membership changed for an already reached node"):
+        await traverse(source, MutatingSingletonReader(), request, raw_limit=10)
+
+    # Hop-1 admits work 10 (pruning work 50); hop-2 reaches 50 cleanly via 10's alias 11,
+    # proving admitted work 10's aliases stay pinned across pruning AND pruned work 50 can
+    # be cleanly readmitted on a later hop with identical output to full-map traversal.
+    readmit_source = Snapshot([Citation(1, 1, 10), Citation(2, 1, 50), Citation(3, 11, 51)])
+    readmit_request = Traversal(seeds=(1,), layer="work", hops=2, per_hop=1)
+    dropped_work = [
+        Membership(50, 50, 50, 1, "sure", 2, 1),
+        Membership(51, 50, 50, 1, "sure", 2, 1),
+    ]
+
+    class StableReadmitReader:
+        async def groups(self, ids: tuple[int, ...], *, raw_limit: int) -> Groups:
+            rows: list[Membership] = []
+            if any(pid in (10, 11, 20) for pid in ids):
+                rows.extend(ROWS)
+            if any(pid in (50, 51) for pid in ids):
+                rows.extend(dropped_work)
+            return Groups(1, rows, snapshot=PIN)
+
+    full_readmit = Groups(1, [*ROWS, *dropped_work], snapshot=PIN)
+    readmit_result = await traverse(
+        readmit_source, StableReadmitReader(), readmit_request, raw_limit=10
+    )
+    assert readmit_result == await traverse(
+        readmit_source, full_readmit, readmit_request, raw_limit=10
+    )
+    assert readmit_result.depths == {1: 0, 10: 1, 50: 2}
+    assert dict(readmit_result.edges)[(10, 50)] == (Citation(3, 11, 51),)
+
+    # Changing an already-admitted work's membership on hop 2 raises.
+    hop_source = Snapshot([Citation(1, 1, 10), Citation(2, 1, 50), Citation(3, 10, 60)])
+    hop_request = Traversal(seeds=(1,), layer="work", hops=2, per_hop=1)
+
+    class MutatingAdmittedReader:
+        async def groups(self, ids: tuple[int, ...], *, raw_limit: int) -> Groups:
+            if ids == (1,):
+                return Groups(1, [], snapshot=PIN)
+            if 10 in ids:
+                return Groups(1, [*ROWS, *dropped_work], snapshot=PIN)
+            return Groups(
+                1,
+                [
+                    Membership(10, 10, 10, 1, "sure", 2, 1),
+                    Membership(60, 10, 10, 1, "sure", 2, 1),
+                ],
+                snapshot=PIN,
+            )
+
+    with pytest.raises(ValueError, match="Membership changed for an already reached node"):
+        await traverse(hop_source, MutatingAdmittedReader(), hop_request, raw_limit=10)
+
+    # Admitted rows (3) plus current-hop rows (2) exceed raw_limit=4 even though each read fits.
+    overflow_source = Snapshot([Citation(1, 10, 30)])
+    overflow_request = Traversal(seeds=(10,), layer="work", hops=1)
+    second_work = [
+        Membership(30, 30, 30, 1, "sure", 2, 1),
+        Membership(31, 30, 30, 1, "sure", 2, 1),
+    ]
+
+    class OverflowReader:
+        async def groups(self, ids: tuple[int, ...], *, raw_limit: int) -> Groups:
+            return Groups(1, ROWS if 10 in ids else second_work, snapshot=PIN)
+
+    with pytest.raises(ValueError, match="Membership cache limit exceeded"):
+        await traverse(overflow_source, OverflowReader(), overflow_request, raw_limit=4)
+
+
+async def test_late_admission_can_hide_a_second_hop() -> None:
+    rows = [Citation(1, 30, 10), Citation(2, 30, 20), Citation(3, 10, 20)]
+    groups = Groups(1, [], snapshot=PIN)
+    request = Traversal(seeds=(30,), layer="version", hops=2, per_hop=1)
+    limited = await traverse(Snapshot(rows), groups, request, raw_limit=10)
+    assert limited.depths == {30: 0, 10: 1, 20: 2}
+    assert limited.nodes_truncated
+
+    # All known candidates returned, but 20 was never expanded.
+    source = Snapshot([*rows, Citation(4, 20, 40)])
+    assert await traverse(source, groups, request, raw_limit=10) == limited
+    wider = request.model_copy(update={"per_hop": 2})
+    full = await traverse(source, groups, wider, raw_limit=10)
+    assert full.depths == {30: 0, 10: 1, 20: 1, 40: 2}
+    assert not full.nodes_truncated

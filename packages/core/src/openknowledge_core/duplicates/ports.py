@@ -13,7 +13,7 @@ from openknowledge_core.duplicates.models import (
     ExportDataset,
     KeyRange,
 )
-from openknowledge_core.duplicates.projection import Citation, CitationSnapshot
+from openknowledge_core.duplicates.projection import Citation, CitationSnapshot, Groups
 from openknowledge_core.ingestion.models import JobOutcome
 from openknowledge_core.ingestion.ports import ExportGuardSource, PartStore
 
@@ -66,4 +66,10 @@ class CitationSource(Protocol):
 
     async def induced(self, ids: tuple[int, ...], limit: int) -> Sequence[Citation]:
         """All directed citations between listings in ids, including original citation IDs."""
+        ...
+
+
+class MembershipSource(Protocol):
+    async def groups(self, ids: tuple[int, ...], *, raw_limit: int) -> Groups:
+        """Read all aliases and versions of the requested listings from one verified build."""
         ...
