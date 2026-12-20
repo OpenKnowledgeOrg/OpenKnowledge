@@ -16,13 +16,13 @@ TABLE = (
     "AND name = 'paper_groups' AND engine = 'MergeTree'"
 )
 LOOKUP = (
-    "SELECT corpusid, work_group FROM paper_groups "
+    "SELECT corpusid, work_group, evidence FROM paper_groups "
     "WHERE corpusid IN {ids:Array(UInt64)} LIMIT {cap:UInt64}"
 )
 # Never filter out an unexpected tier or build. It would look like a singleton.
 EXPAND = (
     "SELECT corpusid, record_keep, work_group, build_id, tier, n_listings, n_versions, "
-    "rule_version, is_hidden FROM paper_groups "
+    "evidence, rule_version, is_hidden FROM paper_groups "
     "WHERE work_group IN {works:Array(UInt64)} LIMIT {cap:UInt64}"
 )
 
@@ -45,6 +45,12 @@ def _paper(value: object) -> int:
     return value
 
 
+def _evidence(value: object) -> int:
+    if type(value) is not int or not 0 <= value < 2**32:
+        raise ValueError("Expected a UInt32 evidence bitmask")
+    return value
+
+
 class ClickHouseMemberships:
     def __init__(self, client: ClickHouseClient, build: GroupBuild) -> None:
         self._client = client
@@ -64,17 +70,17 @@ class ClickHouseMemberships:
             raise ValueError("Membership input limit exceeded")
         requested = {_paper(i) for i in ids}
         await self._check()
-        hits: dict[int, int] = {}
+        hits: dict[int, tuple[int, int]] = {}
         for batch in batched(sorted(requested), _BATCH):
             found = await self._client.rows(LOOKUP, ids=str(list(batch)), cap=str(len(batch) + 1))
             for row in found:
                 paper = _paper(row["corpusid"])
                 if paper not in requested or paper in hits:
                     raise ValueError("Unexpected or duplicate paper_groups hit")
-                hits[paper] = _paper(row["work_group"])
+                hits[paper] = (_paper(row["work_group"]), _evidence(row["evidence"]))
 
         members: list[Membership] = []
-        for batch in batched(sorted(set(hits.values())), _BATCH):
+        for batch in batched(sorted({work for work, _ in hits.values()}), _BATCH):
             remaining = raw_limit - len(members)
             rows = await self._client.rows(EXPAND, works=str(list(batch)), cap=str(remaining + 1))
             if len(rows) > remaining:
@@ -82,15 +88,18 @@ class ClickHouseMemberships:
             works = set(batch)
             for row in rows:
                 rule, hidden = row.pop("rule_version"), row.pop("is_hidden")
+                if "evidence" not in row:
+                    raise ValueError("Missing paper_groups evidence bitmask")
                 member = _MEMBER.validate_python(row, strict=True)
                 paper, work = _paper(member.corpusid), _paper(member.work_group)
+                evidence = _evidence(member.evidence)
                 if (
                     work not in works
                     or rule != self._build.rule_version
                     or hidden is not (paper != _paper(member.record_keep))
                 ):
                     raise ValueError("Inconsistent paper_groups membership")
-                if paper in requested and hits.pop(paper, None) != work:
+                if paper in requested and hits.pop(paper, None) != (work, evidence):
                     raise ValueError("Unexpected paper_groups membership after expansion")
                 members.append(member)
         if hits:
