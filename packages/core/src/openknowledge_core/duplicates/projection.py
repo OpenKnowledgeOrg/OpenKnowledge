@@ -8,6 +8,12 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict
 
 from openknowledge_contracts.datasets import ReleaseId
+from openknowledge_core.duplicates.evidence import (
+    REDACTED_EVIDENCE_SUMMARY,
+    EvidenceScope,
+    EvidenceSummary,
+    decode_evidence,
+)
 
 type Layer = Literal["version", "work"]
 type Arc = tuple[int, int]
@@ -34,6 +40,7 @@ class Membership(NamedTuple):
     tier: str
     n_listings: int
     n_versions: int
+    evidence: int = 0
 
 
 class Citation(NamedTuple):
@@ -79,6 +86,8 @@ class Groups:
                 raise ValueError("Unverified group membership")
             if row.build_id != build_id or row.corpusid in self._rows:
                 raise ValueError("Expected unique memberships from the requested build")
+            if type(row.evidence) is not int or not 0 <= row.evidence < 2**32:
+                raise ValueError("Expected a UInt32 evidence bitmask")
             self._rows[row.corpusid] = row
             self._versions[row.record_keep].add(row.corpusid)
             self._works[row.work_group].add(row.corpusid)
@@ -98,6 +107,36 @@ class Groups:
 
     def contains(self, paper: int) -> bool:
         return paper in self._rows
+
+    def membership(self, paper: int) -> Membership | None:
+        """Return the raw verified membership row for a grouped listing, if present."""
+        return self._rows.get(paper)
+
+    def evidence(self, paper: int, *, blind_review: bool = False) -> EvidenceSummary | None:
+        """Decode the scope-safe evidence summary for a grouped listing.
+
+        Hidden aliases store the direct edge to their version keeper (``direct_link``).
+        Keepers store their strongest incident link (``group_representative``).
+        When ``blind_review`` is ``True``, returns ``REDACTED_EVIDENCE_SUMMARY`` for
+        grouped and ungrouped listings alike so blind packets cannot distinguish
+        membership or role.
+        """
+        if type(blind_review) is not bool:
+            raise ValueError("blind_review must be a bool")
+        if blind_review:
+            return REDACTED_EVIDENCE_SUMMARY
+        row = self._rows.get(paper)
+        if row is None:
+            return None
+        scope: EvidenceScope = (
+            "direct_link" if row.corpusid != row.record_keep else "group_representative"
+        )
+        return decode_evidence(
+            row.evidence,
+            scope=scope,
+            n_versions=row.n_versions,
+            blind_review=False,
+        )
 
     def resolve_more(self, extra: "Groups", *, raw_limit: int) -> "Groups":
         """Combine disjoint whole works from a single published build."""

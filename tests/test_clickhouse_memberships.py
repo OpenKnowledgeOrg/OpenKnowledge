@@ -17,6 +17,16 @@ from openknowledge_adapters.clickhouse.memberships import (
     ClickHouseMemberships,
     GroupBuild,
 )
+from openknowledge_core.duplicates.evidence import (
+    EV_AUTHOR_MATCH,
+    EV_EXACT_TITLE,
+    EV_NEAR_TITLE,
+    EV_SAME_ARXIV,
+    EV_SAME_DOI,
+    EV_SAME_PMID,
+    EV_YEAR_MATCH,
+    REDACTED_EVIDENCE_SUMMARY,
+)
 from openknowledge_core.duplicates.ports import Direction, MembershipSource
 from openknowledge_core.duplicates.projection import Citation, CitationSnapshot
 from openknowledge_core.duplicates.traversal import Subgraph, Traversal, traverse
@@ -29,26 +39,30 @@ PIN = CitationSnapshot(
     citation_edges_out=UUID(int=3),
 )
 
+ALIAS_EVIDENCE = EV_SAME_DOI | EV_EXACT_TITLE | EV_AUTHOR_MATCH
+VERSION_EVIDENCE = EV_SAME_ARXIV | EV_NEAR_TITLE
+PMID_EVIDENCE = EV_SAME_PMID | EV_YEAR_MATCH
+
 PAPER_GROUPS_DDL = """
 CREATE DATABASE test_groups ENGINE=Atomic;
 USE test_groups;
 CREATE TABLE paper_groups (
     corpusid UInt64, work_group UInt64, record_keep UInt64, is_hidden Bool,
     tier Enum8('sure' = 1, 'high' = 2), n_listings UInt16, n_versions UInt16,
-    rule_version LowCardinality(String), build_id UInt32,
+    evidence UInt32, rule_version LowCardinality(String), build_id UInt32,
     PROJECTION by_work (SELECT * ORDER BY (work_group, corpusid))
 ) ENGINE=MergeTree ORDER BY corpusid SETTINGS index_granularity = 1024;
 """
 
 FIXTURE = (
     PAPER_GROUPS_DDL
-    + """
+    + f"""
 INSERT INTO paper_groups VALUES
-    (10, 10, 11, true, 'sure', 2, 2, 'v2.2', 20261219),
-    (11, 10, 11, false, 'sure', 2, 2, 'v2.2', 20261219),
-    (20, 10, 20, false, 'sure', 1, 2, 'v2.2', 20261219),
-    (30, 30, 30, false, 'sure', 2, 1, 'v2.2', 20261219),
-    (31, 30, 30, true, 'sure', 2, 1, 'v2.2', 20261219);
+    (10, 10, 11, true, 'sure', 2, 2, {ALIAS_EVIDENCE}, 'v2.2', 20261219),
+    (11, 10, 11, false, 'sure', 2, 2, {VERSION_EVIDENCE}, 'v2.2', 20261219),
+    (20, 10, 20, false, 'sure', 1, 2, {VERSION_EVIDENCE}, 'v2.2', 20261219),
+    (30, 30, 30, false, 'sure', 2, 1, {PMID_EVIDENCE}, 'v2.2', 20261219),
+    (31, 30, 30, true, 'sure', 2, 1, {PMID_EVIDENCE}, 'v2.2', 20261219);
 """
 )
 
@@ -128,8 +142,45 @@ async def test_hidden_listing_expands_to_a_complete_work(tmp_path: Path) -> None
         assert groups.node(10, "version") == 11
         assert groups.members(10, "work") == (10, 11, 20)
         assert groups.members(99, "work") == (99,)
+        alias_row = groups.membership(10)
+        keeper_row = groups.membership(11)
+        assert alias_row is not None and alias_row.evidence == ALIAS_EVIDENCE
+        assert keeper_row is not None and keeper_row.evidence == VERSION_EVIDENCE
+        assert groups.membership(99) is None
+        alias_summary = groups.evidence(10)
+        keeper_summary = groups.evidence(11)
+        assert alias_summary is not None
+        assert alias_summary.scope == "direct_link"
+        assert alias_summary.raw_mask == ALIAS_EVIDENCE
+        assert [b.code for b in alias_summary.badges] == [
+            "same_doi",
+            "exact_title",
+            "author_match",
+        ]
+        assert keeper_summary is not None
+        assert keeper_summary.scope == "group_representative"
+        assert keeper_summary.raw_mask == VERSION_EVIDENCE
+        assert [b.code for b in keeper_summary.badges] == ["same_arxiv", "near_title"]
+        assert all(
+            "version link in this work" in b.description.lower() for b in keeper_summary.badges
+        )
+        assert groups.evidence(99) is None
+        assert (
+            groups.evidence(10, blind_review=True)
+            == groups.evidence(11, blind_review=True)
+            == groups.evidence(99, blind_review=True)
+            == REDACTED_EVIDENCE_SUMMARY
+        )
         current = await reader.groups((31,), raw_limit=2)
         assert current.members(31, "version") == current.members(31, "work") == (30, 31)
+        current_row = current.membership(31)
+        assert current_row is not None and current_row.evidence == PMID_EVIDENCE
+        current_keeper = current.evidence(30)
+        assert current_keeper is not None
+        assert all(
+            "merged alias link in this group" in b.description.lower()
+            for b in current_keeper.badges
+        )
         with pytest.raises(ValueError, match="expansion limit"):
             await reader.groups((10,), raw_limit=2)
 
@@ -147,11 +198,12 @@ async def test_single_version_cannot_be_returned_in_part_or_after_a_swap() -> No
         tier="sure",
         n_listings=2,
         n_versions=1,
+        evidence=PMID_EVIDENCE,
         is_hidden=False,
         rule_version="v2.2",
     )
     alias = dict(first, corpusid=31, is_hidden=True)
-    hit = {"corpusid": 31, "work_group": 30}
+    hit = {"corpusid": 31, "work_group": 30, "evidence": PMID_EVIDENCE}
     swapped = {**live, "uuid": str(UUID(int=5))}
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -164,7 +216,12 @@ async def test_single_version_cannot_be_returned_in_part_or_after_a_swap() -> No
         replies = iter([[live], [hit], [first, alias], [swapped]])
         with pytest.raises(ValueError, match="published"):
             await reader.groups((31,), raw_limit=2)
-        for members in ([first], [alias], [first, dict(alias, rule_version="v2.1")]):
+        for members in (
+            [first],
+            [alias],
+            [first, dict(alias, rule_version="v2.1")],
+            [first, dict(alias, evidence=EV_SAME_DOI)],
+        ):
             replies = iter([[live], [hit], members, [live]])
             with pytest.raises(ValueError, match="membership"):
                 await reader.groups((31,), raw_limit=2)
@@ -206,6 +263,7 @@ async def test_five_paper_two_hop_journey_recovers_hidden_alias_and_citations() 
             tier="sure",
             n_listings=2,
             n_versions=2,
+            evidence=VERSION_EVIDENCE,
             rule_version="v2.2",
             build_id=20261219,
         ),
@@ -217,6 +275,7 @@ async def test_five_paper_two_hop_journey_recovers_hidden_alias_and_citations() 
             tier="sure",
             n_listings=2,
             n_versions=2,
+            evidence=ALIAS_EVIDENCE,
             rule_version="v2.2",
             build_id=20261219,
         ),
@@ -228,6 +287,7 @@ async def test_five_paper_two_hop_journey_recovers_hidden_alias_and_citations() 
             tier="sure",
             n_listings=1,
             n_versions=2,
+            evidence=VERSION_EVIDENCE,
             rule_version="v2.2",
             build_id=20261219,
         ),
@@ -241,7 +301,11 @@ async def test_five_paper_two_hop_journey_recovers_hidden_alias_and_citations() 
             wanted = set(json.loads(request.url.params["param_ids"]))
             cap = int(request.url.params["param_cap"])
             found = [
-                {"corpusid": r["corpusid"], "work_group": r["work_group"]}
+                {
+                    "corpusid": r["corpusid"],
+                    "work_group": r["work_group"],
+                    "evidence": r["evidence"],
+                }
                 for r in rows
                 if r["corpusid"] in wanted
             ][:cap]
@@ -265,11 +329,11 @@ async def test_five_paper_two_hop_journey_against_clickhouse(tmp_path: Path) -> 
     db = tmp_path / "db"
     fixture = (
         PAPER_GROUPS_DDL
-        + """
+        + f"""
 INSERT INTO paper_groups VALUES
-    (10, 10, 10, false, 'sure', 2, 2, 'v2.2', 20261219),
-    (11, 10, 10, true, 'sure', 2, 2, 'v2.2', 20261219),
-    (20, 10, 20, false, 'sure', 1, 2, 'v2.2', 20261219);
+    (10, 10, 10, false, 'sure', 2, 2, {VERSION_EVIDENCE}, 'v2.2', 20261219),
+    (11, 10, 10, true, 'sure', 2, 2, {ALIAS_EVIDENCE}, 'v2.2', 20261219),
+    (20, 10, 20, false, 'sure', 1, 2, {VERSION_EVIDENCE}, 'v2.2', 20261219);
 """
     )
     [table] = clickhouse_local(fixture + TABLE + " FORMAT JSONEachRow", db)
@@ -304,6 +368,7 @@ SELECT
     'sure' AS tier,
     4 AS n_listings,
     1 AS n_versions,
+    toUInt32(3) AS evidence,
     'v2.2' AS rule_version,
     20261219 AS build_id
 FROM numbers(20000);
