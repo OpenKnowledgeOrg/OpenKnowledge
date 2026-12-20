@@ -156,6 +156,17 @@ class TestFix1VetoAndRescue:
         d = rules.ngram_distance(a, b)
         assert 0.0 < d < 0.10
 
+    def test_part_marker_preserves_long_report_numbers_for_conflict_detection(self) -> None:
+        masked_a, nums_a = rules.extract_part_signature("Technical report no 2019000123 on soils")
+        masked_b, nums_b = rules.extract_part_signature("Technical report no 2019000124 on soils")
+        assert masked_a == masked_b == "technical report <PART> on soils"
+        assert nums_a == ("p:2019000123",)
+        assert nums_b == ("p:2019000124",)
+        assert rules.is_series_part_conflict(
+            "Technical report no 2019000123 on soils",
+            "Technical report no 2019000124 on soils",
+        )
+
 
 class TestFix2PubMedSurnames:
     def test_standard_and_comma_names(self) -> None:

@@ -1008,6 +1008,7 @@ DETECT_RULES = {
     "output_tag": "--output-tag must be lowercase letters, digits and hyphens",
     "max_papers_parts": "--max-papers-parts must be a whole number above 0",
     "threads": "--threads must be a whole number above 0",
+    "stage_workers": "--stage-workers must be a whole number above 0",
     "image_digest": "--image-digest must look like sha256: followed by 64 hex digits",
 }
 
@@ -1066,6 +1067,12 @@ DETECT_RULES = {
 )
 @click.option("--threads", type=int, default=None, help="Optional DuckDB thread count.")
 @click.option(
+    "--stage-workers",
+    type=int,
+    default=None,
+    help="Parallel worker processes for paper staging and MinHash (default: auto).",
+)
+@click.option(
     "--temp-dir",
     type=click.Path(file_okay=False, path_type=Path),
     default=None,
@@ -1115,6 +1122,7 @@ def duplicates_detect(
     memory_limit: str | None,
     python_memory_budget: str | None,
     threads: int | None,
+    stage_workers: int | None,
     temp_dir: Path | None,
     prev_groups: Path | None,
     sample_seed: int,
@@ -1136,6 +1144,7 @@ def duplicates_detect(
         memory_limit=memory_limit,
         python_memory_budget=python_memory_budget,
         threads=threads,
+        stage_workers=stage_workers,
         temp_dir=temp_dir,
         prev_groups=prev_groups,
         sample_seed=sample_seed,
@@ -1200,6 +1209,12 @@ def duplicates_detect(
 @click.option("--python-memory-budget", default=None, help="Optional Python working-set budget.")
 @click.option("--threads", type=int, default=None, help="Optional DuckDB thread count.")
 @click.option(
+    "--stage-workers",
+    type=int,
+    default=None,
+    help="Parallel worker processes for paper staging and MinHash (default: auto).",
+)
+@click.option(
     "--work-dir",
     type=click.Path(file_okay=False, path_type=Path),
     default=None,
@@ -1223,6 +1238,7 @@ def duplicates_detect_batch(
     memory_limit: str | None,
     python_memory_budget: str | None,
     threads: int | None,
+    stage_workers: int | None,
     work_dir: Path | None,
     temp_dir: Path | None,
 ) -> None:
@@ -1240,6 +1256,7 @@ def duplicates_detect_batch(
         memory_limit=memory_limit,
         python_memory_budget=python_memory_budget,
         threads=threads,
+        stage_workers=stage_workers,
         work_dir=work_dir,
         temp_dir=temp_dir,
     )
@@ -1282,6 +1299,7 @@ def _detect_batch_worker() -> bool:
 @click.option("--memory-limit", default=None)
 @click.option("--python-memory-budget", default=None)
 @click.option("--threads", type=int, default=None)
+@click.option("--stage-workers", type=int, default=None)
 def duplicates_detect_spec(
     export_id: str,
     bucket: str,
@@ -1295,6 +1313,7 @@ def duplicates_detect_spec(
     memory_limit: str | None,
     python_memory_budget: str | None,
     threads: int | None,
+    stage_workers: int | None,
 ) -> None:
     job = _command(
         DetectJob,
@@ -1311,6 +1330,7 @@ def duplicates_detect_spec(
         memory_limit=memory_limit,
         python_memory_budget=python_memory_budget,
         threads=threads,
+        stage_workers=stage_workers,
     )
     settings = _settings(DetectBatchSettings)
     job_id, spec = bootstrap.build_detect_spec(settings, job)

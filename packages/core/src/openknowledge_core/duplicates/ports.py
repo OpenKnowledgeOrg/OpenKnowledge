@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal, Protocol
 
+from openknowledge_contracts.manifests import ObjectPath
 from openknowledge_core.duplicates.commands import DetectResult
 from openknowledge_core.duplicates.models import (
     DetectJob,
@@ -29,7 +30,9 @@ class ExportSource(ExportGuardSource, Protocol):
 
 
 class ExportStore(PartStore, Protocol):
-    pass
+    async def delete(self, path: ObjectPath, generation: int) -> bool:
+        """Delete that generation of the object; False if it is gone or was replaced."""
+        ...
 
 
 class DuplicateDetector(Protocol):

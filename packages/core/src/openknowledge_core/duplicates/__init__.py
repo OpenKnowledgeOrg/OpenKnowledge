@@ -31,6 +31,7 @@ from openknowledge_core.duplicates.models import (
     ExportManifest,
     KeyRange,
     LiveTable,
+    default_output_tag,
     key_ranges,
     select_subset_parts,
 )
@@ -74,6 +75,7 @@ __all__ = [
     "ExportStore",
     "KeyRange",
     "LiveTable",
+    "default_output_tag",
     "key_ranges",
     "select_subset_parts",
 ]

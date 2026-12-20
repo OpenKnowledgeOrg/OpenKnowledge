@@ -45,12 +45,14 @@ class DetectBatchConfig(BaseModel):
 
 def detect_job_id(job: DetectJob) -> str:
     """At most 63 lowercase characters, stable for retries of the same submission."""
-    suffix = f"-{job.output_tag}" if job.output_tag else ""
+    tag = job.effective_output_tag
+    suffix = f"-{tag}" if tag else ""
     prefix = f"dup-{job.export_id}{suffix}"[:30].rstrip("-")
     return f"{prefix}-{job.operation_id.hex}"
 
 
 def detect_spec(config: DetectBatchConfig, job: DetectJob) -> dict[str, Any]:
+    effective_tag = job.effective_output_tag
     labels: dict[str, str] = {
         "source": DETECT_FAMILY,
         "archive-family": DETECT_FAMILY,
@@ -58,8 +60,8 @@ def detect_spec(config: DetectBatchConfig, job: DetectJob) -> dict[str, Any]:
         "okp-mode": job.mode,
         "operation-id": job.operation_id.hex,
     }
-    if job.output_tag is not None:
-        labels["okp-output-tag"] = job.output_tag
+    if effective_tag is not None:
+        labels["okp-output-tag"] = effective_tag
 
     commands = [
         "okp",
@@ -82,14 +84,16 @@ def detect_spec(config: DetectBatchConfig, job: DetectJob) -> dict[str, Any]:
         commands += ["--max-papers-parts", str(job.max_papers_parts)]
     if job.sample_only:
         commands += ["--sample-only"]
-    if job.output_tag is not None:
-        commands += ["--output-tag", job.output_tag]
+    if effective_tag is not None:
+        commands += ["--output-tag", effective_tag]
     if job.memory_limit is not None:
         commands += ["--memory-limit", job.memory_limit]
     if job.python_memory_budget is not None:
         commands += ["--python-memory-budget", job.python_memory_budget]
     if job.threads is not None:
         commands += ["--threads", str(job.threads)]
+    if job.stage_workers is not None:
+        commands += ["--stage-workers", str(job.stage_workers)]
 
     container: dict[str, Any] = {
         "imageUri": f"{config.image_repository}@{job.image_digest}",
@@ -111,8 +115,8 @@ def detect_spec(config: DetectBatchConfig, job: DetectJob) -> dict[str, Any]:
     }
 
     vm_labels: dict[str, str] = {"okp-export-id": job.export_id, "okp-mode": job.mode}
-    if job.output_tag is not None:
-        vm_labels["okp-output-tag"] = job.output_tag
+    if effective_tag is not None:
+        vm_labels["okp-output-tag"] = effective_tag
 
     return {
         "taskGroups": [

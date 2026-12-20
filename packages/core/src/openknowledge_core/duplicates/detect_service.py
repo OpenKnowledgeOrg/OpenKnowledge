@@ -138,6 +138,7 @@ class DuplicateBatchDetection:
                 memory_limit=command.memory_limit,
                 python_memory_budget=command.python_memory_budget,
                 threads=command.threads,
+                stage_workers=command.stage_workers,
                 temp_dir=None if command.sample_only else temp_dir,
                 sample_seed=command.sample_seed,
                 max_papers_parts=command.max_papers_parts,
@@ -147,6 +148,25 @@ class DuplicateBatchDetection:
             upload_start = time.perf_counter()
             uploaded_names: list[str] = []
             uploaded_bytes = 0
+            counts_dest = self._safe_output_path(paths, "counts.json")
+            existing_counts = await retried(
+                partial(self._store.stat, counts_dest), self._retry_delays
+            )
+            if existing_counts is not None:
+                deleted = await retried(
+                    partial(self._store.delete, counts_dest, existing_counts.ref.generation),
+                    self._retry_delays,
+                )
+                if not deleted:
+                    current_counts = await retried(
+                        partial(self._store.stat, counts_dest), self._retry_delays
+                    )
+                    if current_counts is not None:
+                        raise DetectionRefused(
+                            f"Concurrent run replaced {counts_dest} "
+                            f"(generation {existing_counts.ref.generation} -> "
+                            f"{current_counts.ref.generation}); refusing to overwrite"
+                        )
 
             if command.sample_only:
                 sample_counts_path = output_dir / "counts.json"
@@ -166,13 +186,13 @@ class DuplicateBatchDetection:
                     "export_id": result.export_id,
                     "rule_version": result.rule_version,
                     "check_sample": True,
+                    "release_ready": False,
                     "papers": result.papers,
                     "scored_pairs": result.scored_pairs,
                     "filtered_lsh_non_matches": result.filtered_lsh_non_matches,
                     "telemetry": telemetry.model_dump(mode="json"),
                 }
                 sample_counts_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-                counts_dest = self._safe_output_path(paths, "counts.json")
                 await retried(
                     partial(
                         self._store.replace_file,
@@ -226,7 +246,6 @@ class DuplicateBatchDetection:
                 counts_data["telemetry"] = telemetry.model_dump(mode="json")
                 counts_file.write_text(json.dumps(counts_data, indent=2), encoding="utf-8")
 
-                counts_dest = self._safe_output_path(paths, "counts.json")
                 await retried(
                     partial(
                         self._store.replace_file,
@@ -267,8 +286,13 @@ class DuplicateBatchDetection:
 
     def _safe_output_path(self, paths: DetectPaths, name: str) -> ObjectPath:
         dest = paths.output(name)
-        if not dest.name.startswith(f"{OUTPUT_PREFIX}/{paths.export_id}/"):
-            raise DetectionRefused(f"Refusing to write outside {OUTPUT_PREFIX}/: {dest}")
+        expected_prefix = (
+            f"{OUTPUT_PREFIX}/{paths.export_id}/{paths.output_tag}/"
+            if paths.output_tag is not None
+            else f"{OUTPUT_PREFIX}/{paths.export_id}/"
+        )
+        if not dest.name.startswith(expected_prefix):
+            raise DetectionRefused(f"Refusing to write outside {expected_prefix}: {dest}")
         return dest
 
     async def _download_parts(

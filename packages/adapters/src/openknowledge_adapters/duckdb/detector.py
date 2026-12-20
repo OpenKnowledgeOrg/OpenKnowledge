@@ -12,9 +12,11 @@ from __future__ import annotations
 import asyncio
 import collections
 import datetime
+import gc
 import hashlib
 import json
 import logging
+import multiprocessing
 import os
 import pathlib
 import random
@@ -27,6 +29,7 @@ import tempfile
 import time
 import tracemalloc
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from itertools import islice
 from typing import Any, cast
@@ -44,10 +47,12 @@ from openknowledge_core.duplicates.models import (
     DetectTelemetry,
 )
 from openknowledge_core.duplicates.quality_gate import (
+    EXCLUSION_COLUMNS,
     GateConfig,
-    apply_gate,
-    final_audit,
+    apply_gate_streaming,
+    final_audit_streaming,
     oversized_cluster,
+    parse_exclusion_seeds,
 )
 
 log = logging.getLogger(__name__)
@@ -151,9 +156,32 @@ def _fetch_int(
     return int(_fetch_one(con, sql, params)[0])
 
 
-def _peak_rss_bytes() -> int:
-    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+def _rusage_maxrss_bytes(who: int) -> int:
+    rss = resource.getrusage(who).ru_maxrss
     return int(rss if sys.platform == "darwin" else rss * 1024)
+
+
+def _worker_peak_rss_bytes() -> int:
+    """Max single-child peak RSS reported by POSIX ``RUSAGE_CHILDREN``."""
+    return _rusage_maxrss_bytes(resource.RUSAGE_CHILDREN)
+
+
+def _peak_rss_bytes() -> int:
+    """Parent peak RSS (``RUSAGE_SELF``) plus max single-child peak RSS (``RUSAGE_CHILDREN``).
+
+    Note: POSIX ``RUSAGE_CHILDREN`` reports the maximum ``ru_maxrss`` across all reaped child
+    processes rather than the sum of concurrently running workers.
+    """
+    return _rusage_maxrss_bytes(resource.RUSAGE_SELF) + _worker_peak_rss_bytes()
+
+
+def _file_sha256(path: pathlib.Path) -> str:
+    """Compute lowercase hex SHA-256 of a file using bounded 1 MiB reads."""
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _dir_bytes(directory: pathlib.Path | None) -> int:
@@ -322,6 +350,12 @@ PAIR_BYTES = 2_500
 LOAD_BATCH = 8_192
 SAMPLE_ROWS = 512
 CHECK_MAX_ROWS = 100_000  # per dataset, checked on verified Parquet footers
+PARALLEL_STAGE_MIN_ROWS = 4_096
+MAX_AUTO_STAGE_WORKERS = 16
+WORKER_MIN_MEMORY_BYTES = 256 * 2**20
+WORKER_FLOOR_MEMORY_BYTES = 64 * 2**20
+REC_CACHE_MAX = 16_384
+CLOSURE_BATCH_PAPERS = 20_000
 _SIZE_UNITS: dict[str, int] = {
     "": 1,
     "b": 1,
@@ -448,6 +482,26 @@ class MemoryGuard:
                 f"{count} distinct candidate pairs plus paper records need about {_size(need)} "
                 f"in Python ({PAIR_BYTES} bytes per pair). Budget {_size(self.budget)}. "
                 "Reduce the sample or adjust --python-memory-budget."
+            )
+
+    def check_streaming_batch(
+        self,
+        sampled: int,
+        sample_bytes: int,
+        rows: int,
+        *,
+        extra_bytes: int = 0,
+        key: str = "scoring_batch_bytes",
+    ) -> None:
+        need = sample_bytes * rows // max(sampled, 1) + extra_bytes
+        prev = int(self.report.get("total_bytes_projected", 0))
+        norm = int(self.report.get("normalization_batch_bytes", 0))
+        projected = max(prev, norm, need)
+        self.report.update({key: need, "total_bytes_projected": projected, "streaming_mode": True})
+        if projected > self.budget:
+            raise MemoryBudgetError(
+                f"Streaming batch of {rows} rows needs about {_size(projected)} in Python. "
+                f"Budget {_size(self.budget)}. Reduce the sample or adjust --python-memory-budget."
             )
 
 
@@ -711,8 +765,9 @@ def _prepare_export(
         LEFT JOIN raw_xwalk x ON p.corpusid = x.corpusid
         LEFT JOIN raw_abstracts a ON p.corpusid = a.corpusid
         LEFT JOIN oa_owner owner ON x.work_id = owner.work_id AND x.shared_work
-        LEFT JOIN raw_oa o ON x.work_id = o.work_id
-            AND (NOT x.shared_work OR owner.doi_owner = x.corpusid)
+        LEFT JOIN raw_oa o ON (
+            CASE WHEN NOT x.shared_work OR owner.doi_owner = x.corpusid THEN x.work_id END
+        ) = o.work_id
         """
     )
 
@@ -855,12 +910,60 @@ def _parse_ordinal(rec: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _insert_batch(con: duckdb.DuckDBPyConnection, table: str, rows: list[tuple[Any, ...]]) -> None:
-    """Bind one list per column. Parallel unnest preserves row order and nulls."""
-    if rows:
+_CSV_NULL_SENTINEL = "__OK_NULL__"
+
+
+def _csv_encode_rows(rows: list[tuple[Any, ...]]) -> bytes | None:
+    """Encode scalar tuples into strict CSV bytes, returning ``None`` if a NUL byte is present."""
+    lines: list[str] = []
+    for row in rows:
+        parts: list[str] = []
+        for v in row:
+            if v is None:
+                parts.append(_CSV_NULL_SENTINEL)
+            elif isinstance(v, bool):
+                parts.append("true" if v else "false")
+            elif isinstance(v, (int, float)):
+                parts.append(str(v))
+            else:
+                s = str(v)
+                if "\x00" in s:
+                    return None
+                parts.append('"' + s.replace('"', '""') + '"')
+        lines.append(",".join(parts))
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def _insert_batch(
+    con: duckdb.DuckDBPyConnection,
+    table: str,
+    rows: list[tuple[Any, ...]],
+    *,
+    temp_dir: pathlib.Path | str | None = None,
+) -> None:
+    """Bulk-insert scalar rows via DuckDB's C++ CSV COPY reader (avoids slow Python list bind)."""
+    if not rows:
+        return
+    payload = _csv_encode_rows(rows)
+    if payload is None:
         cols = list(zip(*rows, strict=True))
         select = ", ".join("unnest(?)" for _ in cols)
         con.execute(f"INSERT INTO {table} SELECT {select}", cols)
+        return
+    with tempfile.NamedTemporaryFile(
+        "wb",
+        suffix=".csv",
+        prefix="ok-dup-ins-",
+        dir=str(temp_dir) if temp_dir is not None else None,
+    ) as fh:
+        fh.write(payload)
+        fh.flush()
+        con.execute(
+            f"COPY {table} FROM '{sql_quote_path(fh.name)}' "
+            "(FORMAT CSV, HEADER FALSE, DELIMITER ',', QUOTE '\"', ESCAPE '\"', "
+            f"NEW_LINE '\\n', NULL '{_CSV_NULL_SENTINEL}', ALLOW_QUOTED_NULLS FALSE, "
+            "STRICT_MODE TRUE, PARALLEL FALSE)"
+        )
 
 
 def _metadata_bytes(rec: Mapping[str, Any]) -> int:
@@ -914,6 +1017,458 @@ def _create_norm(con: duckdb.DuckDBPyConnection) -> None:
     """)
 
 
+def _resolve_stage_workers(
+    requested: int | None,
+    *,
+    total_papers: int,
+    threads: int | None,
+    check_sample: bool,
+    collect_enabled: bool,
+) -> int:
+    if collect_enabled or check_sample or total_papers <= 1:
+        return 1
+    if requested is not None:
+        if requested < 1:
+            raise ValueError("stage_workers must be >= 1")
+        return min(requested, total_papers)
+    if total_papers < PARALLEL_STAGE_MIN_ROWS:
+        return 1
+    if threads is not None and threads <= 1:
+        return 1
+    cap = threads if threads is not None else (os.cpu_count() or 1)
+    return max(1, min(cap, MAX_AUTO_STAGE_WORKERS, total_papers))
+
+
+def _build_stage_tasks(
+    con: duckdb.DuckDBPyConnection,
+    papers_files: Sequence[str],
+    workers: int,
+) -> list[tuple[int, str, int | None, int | None]]:
+    """Partition input paper Parquet files into deterministic ordered worker tasks."""
+    if len(papers_files) >= workers:
+        return [(idx, path, None, None) for idx, path in enumerate(papers_files)]
+
+    file_rows: list[tuple[str, int]] = []
+    for path in papers_files:
+        n = _fetch_int(
+            con,
+            "SELECT COALESCE(SUM(num_rows), 0) "
+            f"FROM parquet_file_metadata('{sql_quote_path(path)}')",
+        )
+        file_rows.append((path, n))
+
+    total = sum(n for _, n in file_rows)
+    if total <= 1:
+        return [(idx, path, None, None) for idx, path in enumerate(papers_files)]
+
+    # Split files proportionally so we get ~workers contiguous tasks in exact input order.
+    tasks: list[tuple[int, str, int | None, int | None]] = []
+    task_idx = 0
+    for path, n in file_rows:
+        if n <= 0:
+            continue
+        k = max(1, round(workers * n / total))
+        k = min(k, n)
+        if k == 1:
+            tasks.append((task_idx, path, None, None))
+            task_idx += 1
+        else:
+            step = (n + k - 1) // k
+            for start in range(0, n, step):
+                stop = min(n, start + step)
+                tasks.append((task_idx, path, start, stop))
+                task_idx += 1
+    return tasks
+
+
+def _plan_parallel_worker_memory(
+    duckdb_limit_bytes: int, requested_workers: int
+) -> tuple[int, int, int]:
+    """Partition ``duckdb_limit_bytes`` between the parent and staging workers without overcommit.
+
+    Returns ``(effective_workers, worker_mem_bytes, parent_mem_bytes)`` such that
+    ``parent_mem_bytes + effective_workers * worker_mem_bytes <= duckdb_limit_bytes``.
+    Workers receive at most half of ``duckdb_limit_bytes``; concurrency is clamped down when
+    the total budget cannot accommodate ``WORKER_FLOOR_MEMORY_BYTES`` per worker.
+    """
+    n_req = max(requested_workers, 1)
+    worker_pool_budget = max(2**20, duckdb_limit_bytes // 2)
+    max_fit = max(1, worker_pool_budget // WORKER_FLOOR_MEMORY_BYTES)
+    effective_workers = min(n_req, max_fit)
+    raw_per_worker = worker_pool_budget // effective_workers
+    worker_mib = max(1, raw_per_worker // 2**20)
+    worker_mem_bytes = worker_mib * 2**20
+    # Never let rounding push parent + workers above duckdb_limit_bytes.
+    if effective_workers * worker_mem_bytes >= duckdb_limit_bytes:
+        effective_workers = 1
+        worker_mem_bytes = max(2**20, (duckdb_limit_bytes // 2 // 2**20) * 2**20)
+    parent_mib = max(1, (duckdb_limit_bytes - effective_workers * worker_mem_bytes) // 2**20)
+    parent_mem_bytes = parent_mib * 2**20
+    return effective_workers, worker_mem_bytes, parent_mem_bytes
+
+
+def _open_worker_connection(
+    memory_limit: str,
+    temp_dir: pathlib.Path,
+) -> duckdb.DuckDBPyConnection:
+    """Open a single-threaded worker DuckDB connection capped in RAM and spilling to scratch."""
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(
+        config={
+            "threads": 1,
+            "memory_limit": memory_limit,
+            "temp_directory": str(temp_dir),
+        }
+    )
+    con.execute("SET memory_limit = ?", [memory_limit])
+    con.execute("SET temp_directory = ?", [str(temp_dir)])
+    return con
+
+
+def _stage_papers_chunk_worker(
+    task: tuple[int, str, int | None, int | None, str, str, int, str, str],
+) -> tuple[int, int, int, int]:
+    """Process one Parquet file (or contiguous row slice) into staged norm + P5 key Parquet."""
+    (
+        task_idx,
+        parquet_path,
+        row_start,
+        row_stop,
+        out_norm_path,
+        out_p5_path,
+        load_batch,
+        worker_memory_limit,
+        worker_temp_dir,
+    ) = task
+    worker_tmp = pathlib.Path(worker_temp_dir)
+    con = _open_worker_connection(worker_memory_limit, worker_tmp)
+    try:
+        quoted = sql_quote_path(parquet_path)
+        pcols = _describe_columns(con, f"read_parquet('{quoted}')")
+
+        def opt_col(name: str, default_sql: str = "NULL") -> str:
+            return name if name in pcols else f"{default_sql} AS {name}"
+
+        if row_start is not None and row_stop is not None:
+            scan_sql = f"read_parquet('{quoted}', file_row_number=true)"
+            where_sql = (
+                f"WHERE file_row_number >= {int(row_start)} AND file_row_number < {int(row_stop)}"
+            )
+        else:
+            scan_sql = f"read_parquet('{quoted}')"
+            where_sql = ""
+
+        con.execute("""
+            CREATE TABLE chunk_norm (
+                corpusid BIGINT, doi VARCHAR, arxiv VARCHAR, pmid VARCHAR, mag VARCHAR,
+                tn VARCHAR, tn_base VARCHAR, is_notice BOOLEAN, is_front BOOLEAN,
+                is_choice BOOLEAN, has_patent_pt BOOLEAN, is_abstract_only_pt BOOLEAN,
+                ordinal_value VARCHAR, anchor VARCHAR, metadata_bytes BIGINT
+            )
+        """)
+        con.execute("CREATE TABLE chunk_p5 (corpusid BIGINT, block_key VARCHAR)")
+
+        reader = con.execute(
+            f"""
+            SELECT
+                CAST(corpusid AS BIGINT) AS corpusid,
+                {opt_col("title")},
+                {opt_col("authors")},
+                {opt_col("authors_is_null", "FALSE")},
+                {opt_col("venue")},
+                {opt_col("journal")},
+                {opt_col("journal_is_null", "FALSE")},
+                {opt_col("externalids")},
+                {opt_col("publicationtypes")},
+                {opt_col("publicationtypes_is_null", "FALSE")}
+            FROM {scan_sql}
+            {where_sql}
+            """
+        )
+
+        total_rows = 0
+        max_batch_width = 0
+        with con.cursor() as writer:
+            while batch := reader.fetchmany(load_batch):
+                norm_rows: list[tuple[Any, ...]] = []
+                p5_rows: list[tuple[int, str]] = []
+                batch_width = 0
+                for (
+                    cid,
+                    title,
+                    authors_raw,
+                    authors_is_null,
+                    venue_raw,
+                    journal_raw,
+                    journal_is_null,
+                    ext_raw,
+                    pubtypes_raw,
+                    pubtypes_is_null,
+                ) in batch:
+                    cid_i = int(cid)
+                    title_s = "" if title is None else str(title)
+                    authors = parse_authors(authors_raw, bool(authors_is_null))
+                    j_name, _, _ = parse_journal(journal_raw, bool(journal_is_null))
+                    ext = parse_externalids(ext_raw)
+                    pubtypes = parse_str_list(pubtypes_raw, bool(pubtypes_is_null))
+                    venue_s = "" if venue_raw is None else str(venue_raw).strip()
+                    tn = rules.norm_title(title_s)
+                    is_notice = bool(rules.NOTICE_PREFIX_RE.match(tn))
+                    tn_base = strip_notice_prefix(tn) if is_notice else tn
+
+                    doi_raw = ext.get("DOI") or ext.get("doi") or ""
+                    doi = rules.norm_doi(doi_raw)
+                    arxiv = norm_arxiv(ext.get("ArXiv") or ext.get("arxiv"), doi)
+                    pmid = (ext.get("PubMed") or ext.get("pubmed") or "").strip()
+                    mag = (ext.get("MAG") or ext.get("mag") or "").strip()
+                    is_front = rules.is_front_matter(title_s)
+                    is_choice = rules.is_choice_review(doi)
+                    _, part_nums = rules.extract_part_signature(title_s)
+
+                    ordinal: str | None = None
+                    for tok in part_nums:
+                        _, val = str(tok).split(":", 1)
+                        if val.isdigit():
+                            ordinal = val
+                            break
+
+                    pts = set(pubtypes)
+                    has_patent_pt = "Patent" in pts
+                    is_abstract_only_pt = "Abstract" in pts and "JournalArticle" not in pts
+                    anchor = venue_s.lower() or j_name.lower()
+                    meta_bytes = sum(
+                        map(
+                            sys.getsizeof,
+                            (
+                                title_s,
+                                tn,
+                                venue_s,
+                                j_name,
+                                doi,
+                                arxiv,
+                                authors,
+                                *authors,
+                                pubtypes,
+                                *pubtypes,
+                            ),
+                        )
+                    )
+                    batch_width += meta_bytes + sys.getsizeof(anchor)
+                    norm_rows.append(
+                        (
+                            cid_i,
+                            doi,
+                            arxiv,
+                            pmid,
+                            mag,
+                            tn,
+                            tn_base,
+                            is_notice,
+                            is_front,
+                            is_choice,
+                            has_patent_pt,
+                            is_abstract_only_pt,
+                            ordinal,
+                            anchor,
+                            meta_bytes,
+                        )
+                    )
+                    first = authors[0] if authors else None
+                    keys = set(rules.p5_block_keys(first, title_s, min_len=25))
+                    if is_notice and len(tn_base) >= 25:
+                        keys.update(rules.p5_block_keys(first, tn_base, min_len=25))
+                    p5_rows.extend((cid_i, key) for key in keys)
+
+                if batch_width > max_batch_width:
+                    max_batch_width = batch_width
+                total_rows += len(batch)
+                _insert_batch(writer, "chunk_norm", norm_rows, temp_dir=worker_tmp)
+                _insert_batch(writer, "chunk_p5", p5_rows, temp_dir=worker_tmp)
+
+        con.execute(
+            f"COPY chunk_norm TO '{sql_quote_path(out_norm_path)}' "
+            "(FORMAT PARQUET, COMPRESSION SNAPPY)"
+        )
+        con.execute("DROP TABLE chunk_norm")
+        con.execute(
+            f"COPY chunk_p5 TO '{sql_quote_path(out_p5_path)}' (FORMAT PARQUET, COMPRESSION SNAPPY)"
+        )
+        con.execute("DROP TABLE chunk_p5")
+        return task_idx, total_rows, max_batch_width, _rusage_maxrss_bytes(resource.RUSAGE_SELF)
+    finally:
+        con.close()
+        shutil.rmtree(worker_tmp, ignore_errors=True)
+
+
+def _stage_papers_parallel(
+    con: duckdb.DuckDBPyConnection,
+    papers_files: Sequence[str],
+    total_papers: int,
+    workers: int,
+    guard: MemoryGuard | None,
+    temp_dir: pathlib.Path | None,
+) -> None:
+    """Stage ``papers_norm`` and ``p5_keys`` across a bounded spawn process pool."""
+    if guard is not None and total_papers > 0:
+        # Measure one sample batch in-process before spawning workers so tiny budgets fail fast.
+        reader = con.execute(
+            """
+            SELECT * REPLACE (NULL AS year, NULL AS publicationdate, NULL AS citationcount,
+                              NULL AS match_key, NULL AS has_s2_abstract, NULL AS oa_language,
+                              NULL AS oa_is_retracted)
+            FROM enriched
+            LIMIT ?
+            """,
+            [min(LOAD_BATCH, SAMPLE_ROWS)],
+        )
+        with guard.measure() as used:
+            batch = reader.fetchall()
+            norm_sample: list[tuple[Any, ...]] = []
+            p5_sample: list[tuple[int, str]] = []
+            for row in batch:
+                rec = _paper_record(row, blocking_only=True)
+                norm_sample.append(_norm_row(rec))
+                first = rec["authors"][0] if rec["authors"] else None
+                keys = set(rules.p5_block_keys(first, rec["title"], min_len=25))
+                if rec["is_notice"] and len(rec["tn_base"]) >= 25:
+                    keys.update(rules.p5_block_keys(first, rec["tn_base"], min_len=25))
+                cid_i = int(rec["corpusid"])
+                p5_sample.extend((cid_i, key) for key in keys)
+            if batch:
+                guard.check_batch(
+                    len(batch),
+                    used(),
+                    min(LOAD_BATCH, total_papers) * workers,
+                )
+            del batch, norm_sample, p5_sample
+
+    tasks_raw = _build_stage_tasks(con, papers_files, workers)
+    if not tasks_raw:
+        _create_norm(con)
+        con.execute("CREATE OR REPLACE TABLE p5_keys (corpusid BIGINT, block_key VARCHAR)")
+        return
+
+    requested_pool = min(workers, len(tasks_raw))
+    original_parent_limit = str(_fetch_one(con, "SELECT current_setting('memory_limit')")[0])
+    duckdb_limit_bytes = (
+        int(guard.report["duckdb_limit_bytes"])
+        if guard is not None and "duckdb_limit_bytes" in guard.report
+        else parse_size(original_parent_limit)
+    )
+    pool_workers, worker_mem_bytes, parent_mem_bytes = _plan_parallel_worker_memory(
+        duckdb_limit_bytes, requested_pool
+    )
+    worker_memory_limit = f"{max(1, worker_mem_bytes // 2**20)}MiB"
+    parent_stage_limit = f"{max(1, parent_mem_bytes // 2**20)}MiB"
+    if guard is not None:
+        guard.report["worker_pool_size"] = pool_workers
+        guard.report["worker_duckdb_memory_limit_bytes"] = worker_mem_bytes
+        guard.report["parent_stage_memory_limit_bytes"] = parent_mem_bytes
+
+    with tempfile.TemporaryDirectory(
+        prefix="ok-dup-stage-",
+        dir=str(temp_dir) if temp_dir is not None else None,
+    ) as stage_dir_str:
+        stage_dir = pathlib.Path(stage_dir_str)
+        worker_args: list[tuple[int, str, int | None, int | None, str, str, int, str, str]] = []
+        norm_paths: list[str] = []
+        p5_paths: list[str] = []
+        for task_idx, path, r_start, r_stop in tasks_raw:
+            np_path = str(stage_dir / f"stage_norm_{task_idx:05d}.parquet")
+            p5_path = str(stage_dir / f"stage_p5_{task_idx:05d}.parquet")
+            worker_tmp = str(stage_dir / f"worker-{task_idx:05d}")
+            norm_paths.append(np_path)
+            p5_paths.append(p5_path)
+            worker_args.append(
+                (
+                    task_idx,
+                    path,
+                    r_start,
+                    r_stop,
+                    np_path,
+                    p5_path,
+                    LOAD_BATCH,
+                    worker_memory_limit,
+                    worker_tmp,
+                )
+            )
+
+        ctx = multiprocessing.get_context("spawn")
+        max_worker_width = 0
+        max_worker_rss = 0
+        con.execute("SET memory_limit = ?", [parent_stage_limit])
+        try:
+            with ProcessPoolExecutor(max_workers=pool_workers, mp_context=ctx) as pool:
+                futures = [pool.submit(_stage_papers_chunk_worker, arg) for arg in worker_args]
+                try:
+                    for fut in futures:
+                        _, _, batch_width, worker_rss = fut.result()
+                        if batch_width > max_worker_width:
+                            max_worker_width = batch_width
+                        if worker_rss > max_worker_rss:
+                            max_worker_rss = worker_rss
+                except BaseException:
+                    for fut in futures:
+                        fut.cancel()
+                    raise
+        finally:
+            con.execute("SET memory_limit = ?", [original_parent_limit])
+
+        if guard is not None:
+            peak_single_worker_rss = max(max_worker_rss, _worker_peak_rss_bytes())
+            guard.report["worker_peak_rss_bytes"] = peak_single_worker_rss
+            guard.report["estimated_workers_peak_rss_bytes"] = pool_workers * peak_single_worker_rss
+        if guard is not None and max_worker_width > 0:
+            guard.check_batch(1, max_worker_width, pool_workers)
+
+        norm_src = _parquet_source_sql(norm_paths)
+        p5_src = _parquet_source_sql(p5_paths)
+        con.execute(
+            f"""
+            CREATE OR REPLACE TABLE papers_norm AS
+            SELECT
+                s.corpusid,
+                x.work_id,
+                s.doi,
+                s.arxiv,
+                s.pmid,
+                s.mag,
+                s.tn,
+                s.tn_base,
+                s.is_notice,
+                CASE
+                    WHEN s.is_front
+                         OR COALESCE(o.oa_is_paratext, FALSE)
+                         OR COALESCE(o.oa_type, '') = 'paratext' THEN 'front_matter'
+                    WHEN s.is_notice
+                         OR COALESCE(o.oa_type, '') IN ('erratum', 'retraction', 'corrigendum')
+                        THEN 'notice'
+                    WHEN s.is_choice THEN 'review_of_work'
+                    WHEN COALESCE(o.oa_type, '') = 'dataset' THEN 'dataset'
+                    WHEN COALESCE(o.oa_type, '') = 'patent' OR s.has_patent_pt THEN 'patent'
+                    WHEN s.is_abstract_only_pt THEN 'abstract_only'
+                    ELSE 'research'
+                END AS content_kind,
+                s.ordinal_value,
+                s.anchor,
+                s.is_front,
+                s.metadata_bytes
+            FROM {norm_src} s
+            LEFT JOIN raw_xwalk x ON s.corpusid = x.corpusid
+            LEFT JOIN oa_owner owner ON x.work_id = owner.work_id AND x.shared_work
+            LEFT JOIN raw_oa o ON (
+                CASE WHEN NOT x.shared_work OR owner.doi_owner = x.corpusid THEN x.work_id END
+            ) = o.work_id
+            """
+        )
+        con.execute(
+            f"""
+            CREATE OR REPLACE TABLE p5_keys AS
+            SELECT corpusid, block_key FROM {p5_src}
+            """
+        )
+
+
 def stage_papers(
     con: duckdb.DuckDBPyConnection,
     input_dir: pathlib.Path,
@@ -922,9 +1477,35 @@ def stage_papers(
     collect: dict[int, dict[str, Any]] | None = None,
     selected_files: Mapping[str, Sequence[str]] | None = None,
     subset_mode: bool = False,
+    stage_workers: int | None = None,
+    threads: int | None = None,
+    temp_dir: pathlib.Path | None = None,
+    check_sample: bool = False,
 ) -> dict[str, int]:
     """Stage compact blocking and flag inputs. Only small diagnostic callers collect all records."""
     counts = _prepare_export(con, input_dir, selected_files=selected_files, subset_mode=subset_mode)
+    effective_workers = _resolve_stage_workers(
+        stage_workers,
+        total_papers=counts["papers"],
+        threads=threads,
+        check_sample=check_sample,
+        collect_enabled=collect is not None,
+    )
+    if guard is not None:
+        guard.report["stage_workers"] = effective_workers
+
+    if effective_workers > 1 and collect is None:
+        papers_files = _dataset_files(input_dir, "papers", selected_files)
+        _stage_papers_parallel(
+            con,
+            papers_files,
+            counts["papers"],
+            effective_workers,
+            guard,
+            temp_dir,
+        )
+        return counts
+
     _create_norm(con)
     con.execute("CREATE OR REPLACE TABLE p5_keys (corpusid BIGINT, block_key VARCHAR)")
     reader = con.execute(
@@ -1023,6 +1604,8 @@ def _stage_passes(
     con: duckdb.DuckDBPyConnection,
     guard: MemoryGuard | None = None,
     title_gate: bool = False,
+    *,
+    streaming: bool = False,
 ) -> dict[str, Any]:
     """Keep pass hits in DuckDB, in first-seen order for downstream tie breaking."""
     if guard:
@@ -1208,7 +1791,12 @@ def _stage_passes(
         if guard:
             guard.report["p5_title_misses"] = dropped
     if guard:
-        guard.check_pairs(_fetch_int(con, "SELECT count(*) FROM candidates"))
+        cand_count = _fetch_int(con, "SELECT count(*) FROM candidates")
+        if streaming:
+            guard.report["candidate_pairs"] = cand_count
+            guard.report["streaming_mode"] = True
+        else:
+            guard.check_pairs(cand_count)
     return pass_stats
 
 
@@ -1271,7 +1859,7 @@ def _staged_keys(
     return {int(r[0]): dict(zip(STAGED_KEYS, r[1:], strict=True)) for r in rows}, need
 
 
-def _candidate_records(
+def _candidate_records(  # pyright: ignore[reportUnusedFunction]
     con: duckdb.DuckDBPyConnection,
     guard: MemoryGuard,
 ) -> dict[int, dict[str, Any]]:
@@ -1337,27 +1925,102 @@ def _journal_conflict(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
     return bool(x and y and min(x[0], y[0]) > 1 and (x[1] < y[0] or y[1] < x[0]))
 
 
-def _score_candidates(
+def _overflow_keys(con: duckdb.DuckDBPyConnection, key: str, table: str) -> set[str]:
+    return {
+        str(r[0])
+        for r in con.execute(
+            f"""
+            SELECT {key} FROM {table} SEMI JOIN (
+                SELECT {key} FROM papers_norm SEMI JOIN candidate_ids USING (corpusid)
+            ) USING ({key})
+            """
+        ).fetchall()
+    }
+
+
+def _fetch_paper_records(
+    con: duckdb.DuckDBPyConnection,
+    corpusids: Iterable[int],
+) -> dict[int, dict[str, Any]]:
+    """Load full parsed paper records for a bounded subset of candidate IDs."""
+    ids = sorted({int(c) for c in corpusids})
+    if not ids:
+        return {}
+    out: dict[int, dict[str, Any]] = {}
+    for start in range(0, len(ids), LOAD_BATCH):
+        chunk = ids[start : start + LOAD_BATCH]
+        rows = con.execute(
+            "SELECT * FROM candidate_papers_raw WHERE corpusid IN (SELECT unnest(?::BIGINT[]))",
+            [chunk],
+        ).fetchall()
+        for row in rows:
+            out[int(row[0])] = _paper_record(row)
+    return out
+
+
+def _materialize_candidate_papers(
+    con: duckdb.DuckDBPyConnection,
+    guard: MemoryGuard,
+) -> int:
+    """Materialize candidate paper rows inside DuckDB instead of holding all in Python RAM."""
+    con.execute("""
+        CREATE OR REPLACE TEMP TABLE candidate_ids AS
+        SELECT cid_a AS corpusid FROM candidates
+        UNION
+        SELECT cid_b AS corpusid FROM candidates
+    """)
+    total = _fetch_int(con, "SELECT COUNT(*) FROM candidate_ids")
+    guard.report["candidate_papers"] = total
+    guard.report["streaming_mode"] = True
+    con.execute("""
+        CREATE OR REPLACE TEMP TABLE candidate_papers_raw AS
+        WITH cand_p AS (
+            SELECT p.*
+            FROM raw_papers p
+            SEMI JOIN candidate_ids c ON p.corpusid = c.corpusid
+        )
+        SELECT
+            p.corpusid,
+            p.title,
+            p.authors,
+            COALESCE(CAST(p.authors_is_null AS BOOLEAN), FALSE) AS authors_is_null,
+            p.year,
+            p.publicationdate,
+            p.venue,
+            p.journal,
+            COALESCE(CAST(p.journal_is_null AS BOOLEAN), FALSE) AS journal_is_null,
+            p.externalids,
+            p.publicationtypes,
+            COALESCE(CAST(p.publicationtypes_is_null AS BOOLEAN), FALSE)
+                AS publicationtypes_is_null,
+            COALESCE(CAST(p.citationcount AS BIGINT), 0) AS citationcount,
+            x.work_id,
+            COALESCE(x.match_key, '') AS match_key,
+            COALESCE(a.has_s2_abstract, FALSE) AS has_s2_abstract,
+            COALESCE(o.oa_type, '') AS oa_type,
+            COALESCE(o.oa_language, '') AS oa_language,
+            o.oa_is_retracted,
+            COALESCE(o.oa_is_paratext, FALSE) AS oa_is_paratext
+        FROM cand_p p
+        LEFT JOIN raw_xwalk x ON p.corpusid = x.corpusid
+        LEFT JOIN raw_abstracts a ON p.corpusid = a.corpusid
+        LEFT JOIN oa_owner owner ON x.work_id = owner.work_id AND x.shared_work
+        LEFT JOIN raw_oa o ON (
+            CASE WHEN NOT x.shared_work OR owner.doi_owner = x.corpusid THEN x.work_id END
+        ) = o.work_id
+    """)
+    return total
+
+
+def _score_candidates(  # pyright: ignore[reportUnusedFunction]
     con: duckdb.DuckDBPyConnection,
     papers: Mapping[int, dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], int]:
     if not papers:
         return [], 0
 
-    def overflow(key: str, table: str) -> set[str]:
-        return {
-            str(r[0])
-            for r in con.execute(
-                f"""
-                SELECT {key} FROM {table} SEMI JOIN (
-                    SELECT {key} FROM papers_norm SEMI JOIN candidate_ids USING (corpusid)
-                ) USING ({key})
-                """
-            ).fetchall()
-        }
-
-    generic = overflow("tn", "generic_titles")
-    containers = overflow("doi", "container_dois")
+    generic = _overflow_keys(con, "tn", "generic_titles")
+    containers = _overflow_keys(con, "doi", "container_dois")
     cur = con.execute("SELECT cid_a, cid_b, mask FROM candidates ORDER BY pos")
     scored: list[dict[str, Any]] = []
     filtered = 0
@@ -1500,6 +2163,228 @@ def _drop_p5_title_misses(con: duckdb.DuckDBPyConnection) -> int:
     return dropped
 
 
+def _score_one_pair(
+    cid_a: int,
+    cid_b: int,
+    a: Mapping[str, Any],
+    b: Mapping[str, Any],
+    mask: int,
+    generic_titles: set[str],
+    container_dois: set[str],
+) -> tuple[dict[str, Any] | None, bool]:
+    """Score one candidate pair. Returns ``(scored_dict_or_none, was_p5_filtered)``."""
+    for p in (1, 2, 3, 4, 5):
+        if mask & (1 << (p - 1)):
+            primary_pass = p
+            break
+    else:
+        return None, False
+
+    if mask & 16 and not p5_title_match(
+        a["tn"], b["tn"], a["tn_base"], b["tn_base"], a["is_notice"], b["is_notice"]
+    ):
+        mask &= ~16
+        if primary_pass == 5:
+            return None, True
+
+    res = rules.classify_pair_v2(
+        pass_id=primary_pass,
+        title_a=a["title"],
+        title_b=b["title"],
+        authors_a=a["authors"],
+        authors_b=b["authors"],
+        year_a=a["year"],
+        year_b=b["year"],
+        doi_a=a["doi"],
+        doi_b=b["doi"],
+        arxiv_a=a["arxiv"],
+        arxiv_b=b["arxiv"],
+        venue_a=a["venue"],
+        venue_b=b["venue"],
+        journal_a=a["journal_name"],
+        journal_b=b["journal_name"],
+        pubtypes_a=a["pubtypes"],
+        pubtypes_b=b["pubtypes"],
+    )
+
+    cls = res["cls"]
+    tdist = res["tdist"]
+    jacc = res["jacc"]
+    ygap = res["ygap"]
+
+    ev = 0
+    if a["work_id"] is not None and a["work_id"] == b["work_id"]:
+        ev |= BIT_SAME_WORK
+    if res["doi_same"]:
+        ev |= BIT_SAME_DOI
+    if a["arxiv"] and a["arxiv"] == b["arxiv"]:
+        ev |= BIT_SAME_ARXIV
+    if a["pmid"] and a["pmid"] == b["pmid"]:
+        ev |= BIT_SAME_PMID
+    elif a["pmid"] and b["pmid"]:
+        ev |= BIT_PMID_CONFLICT
+    if a["mag"] and a["mag"] == b["mag"]:
+        ev |= BIT_SAME_MAG
+    if a["tn"] and a["tn"] == b["tn"]:
+        ev |= BIT_EXACT_TITLE
+    elif tdist < 0.10:
+        ev |= BIT_NEAR_TITLE
+    if jacc is not None and jacc >= 0.5:
+        ev |= BIT_AUTHOR_MATCH
+    if ygap is not None and ygap <= 1:
+        ev |= BIT_YEAR_MATCH
+    if (a["venue"] and b["venue"] and str(a["venue"]).lower() == str(b["venue"]).lower()) or (
+        a["journal_name"]
+        and b["journal_name"]
+        and str(a["journal_name"]).lower() == str(b["journal_name"]).lower()
+    ):
+        ev |= BIT_VENUE_MATCH
+    if a["journal_pages"] and a["journal_pages"] == b["journal_pages"]:
+        ev |= BIT_PAGES_MATCH
+    if a["is_notice"] != b["is_notice"]:
+        ev |= BIT_NOTICE_PREFIX
+    if (a["oa_type"] in OA_NOTICE_TYPES) != (b["oa_type"] in OA_NOTICE_TYPES):
+        ev |= BIT_OA_NOTICE_TYPE
+    if res["doi_conflict"]:
+        ev |= BIT_DOI_CONFLICT
+    if res["series_conflict"]:
+        ev |= BIT_NUMERAL_CONFLICT
+    if jacc is not None and jacc == 0.0:
+        ev |= BIT_AUTHOR_CONFLICT
+    if (a["doi"] in container_dois) or (b["doi"] in container_dois):
+        ev |= BIT_CONTAINER_DOI
+    if res["front_matter"] or (a["tn"] in generic_titles) or (b["tn"] in generic_titles):
+        ev |= BIT_GENERIC_TITLE
+
+    tier = "below"
+    subtype = cls
+    source_is_a: bool | None = None
+    hide_candidate = False
+
+    if cls == "dup_high":
+        tier = "likely"
+        subtype = "id_double" if primary_pass <= 3 else "title_double"
+        hide_candidate = (
+            (primary_pass in (1, 2) or (primary_pass == 3 and res["doi_same"]))
+            and not ev
+            & (
+                BIT_CONTAINER_DOI
+                | BIT_NUMERAL_CONFLICT
+                | BIT_GENERIC_TITLE
+                | BIT_AUTHOR_CONFLICT
+                | BIT_PMID_CONFLICT
+            )
+            and not (a["arxiv"] and b["arxiv"] and a["arxiv"] != b["arxiv"])
+            and not _journal_conflict(a, b)
+        )
+    elif cls == "id_translated":
+        tier = "likely"
+        subtype = "translated_title"
+    elif cls == "dup_medium":
+        empty_both = (
+            not a["authors"]
+            and not b["authors"]
+            and not a["year"]
+            and not b["year"]
+            and not a["venue"]
+            and not b["venue"]
+            and not a["doi"]
+            and not b["doi"]
+            and not a["arxiv"]
+            and not b["arxiv"]
+        )
+        if empty_both and (len(a["tn"]) < 40 or a["tn"] in generic_titles):
+            tier = "below"
+            subtype = "title_double"
+        else:
+            tier = "likely"
+            subtype = "id_double" if primary_pass in (1, 2, 3) else "title_double"
+    elif cls == "version":
+        subtype = infer_version_subtype(a, b, res)
+        if subtype == "thesis_article" and (jacc is None or jacc == 0.0):
+            cls = "dup_medium"
+            subtype = "title_double"
+            tier = "likely"
+        elif (
+            primary_pass in (1, 2, 3)
+            or (primary_pass == 4 and (jacc is None or jacc > 0))
+            or (tdist < 0.10 and jacc is not None and jacc >= 0.5)
+        ):
+            tier = "high"
+        else:
+            tier = "likely"
+    elif cls == "companion":
+        if a["is_choice"] != b["is_choice"]:
+            subtype = "book_review"
+            source_is_a = bool(a["is_choice"])
+            tier = "likely"
+        else:
+            source_is_a = bool(a["is_notice"])
+            src = a if source_is_a else b
+            tgt = b if source_is_a else a
+            subtype = infer_notice_subtype(src["tn"])
+            base_match = (
+                len(src["tn_base"]) >= 20
+                and rules.ngram_distance(src["tn_base"], tgt["tn_base"]) < 0.05
+            )
+            if subtype == "retraction" and (
+                tgt["oa_is_retracted"]
+                or (src["oa_type"] == "retraction" and base_match and (jacc is None or jacc >= 0.5))
+            ):
+                tier = "high"
+            else:
+                tier = "likely"
+    elif cls == "series":
+        tier = "below"
+        subtype = "recurring_item" if res["front_matter"] else "multipart"
+    elif cls == "doi_veto":
+        tier = "vetoed"
+        subtype = "doi_veto"
+    else:
+        tier = "below"
+        subtype = "different"
+
+    only_via_oa = bool(
+        (mask & 1)
+        and cls in ("dup_high", "dup_medium", "id_translated")
+        and not (
+            ev & (BIT_SAME_DOI | BIT_SAME_ARXIV | BIT_SAME_PMID | BIT_SAME_MAG | BIT_EXACT_TITLE)
+        )
+    )
+
+    return (
+        {
+            "cid_a": cid_a,
+            "cid_b": cid_b,
+            "primary_pass": primary_pass,
+            "hide_candidate": hide_candidate,
+            "passes_mask": mask,
+            "found_p1": bool(mask & 1),
+            "found_p2": bool(mask & 2),
+            "found_p3": bool(mask & 4),
+            "found_p4": bool(mask & 8),
+            "found_p5": bool(mask & 16),
+            "only_via_openalex": only_via_oa,
+            "mk_a": a["match_key"],
+            "mk_b": b["match_key"],
+            "cls": cls,
+            "tier": tier,
+            "subtype": subtype,
+            "evidence": ev,
+            "tdist": tdist,
+            "jacc": jacc,
+            "ygap": ygap,
+            "doi_same": res["doi_same"],
+            "doi_conflict": res["doi_conflict"],
+            "pub_doi_conflict": res["pub_doi_conflict"],
+            "series_conflict": res["series_conflict"],
+            "front_matter": res["front_matter"],
+            "source_is_a": source_is_a,
+        },
+        False,
+    )
+
+
 def score_pairs(
     papers: Mapping[int, dict[str, Any]],
     pair_passes: Mapping[tuple[int, int], int],
@@ -1511,224 +2396,184 @@ def score_pairs(
     p5_lsh_filtered = 0
 
     for (cid_a, cid_b), mask in pair_passes.items():
-        a, b = papers[cid_a], papers[cid_b]
-        for p in (1, 2, 3, 4, 5):
-            if mask & (1 << (p - 1)):
-                primary_pass = p
-                break
-        else:
-            continue
-
-        if mask & 16 and not p5_title_match(
-            a["tn"], b["tn"], a["tn_base"], b["tn_base"], a["is_notice"], b["is_notice"]
-        ):
-            mask &= ~16
-            if primary_pass == 5:
-                p5_lsh_filtered += 1
-                continue
-
-        res = rules.classify_pair_v2(
-            pass_id=primary_pass,
-            title_a=a["title"],
-            title_b=b["title"],
-            authors_a=a["authors"],
-            authors_b=b["authors"],
-            year_a=a["year"],
-            year_b=b["year"],
-            doi_a=a["doi"],
-            doi_b=b["doi"],
-            arxiv_a=a["arxiv"],
-            arxiv_b=b["arxiv"],
-            venue_a=a["venue"],
-            venue_b=b["venue"],
-            journal_a=a["journal_name"],
-            journal_b=b["journal_name"],
-            pubtypes_a=a["pubtypes"],
-            pubtypes_b=b["pubtypes"],
+        item, was_filtered = _score_one_pair(
+            cid_a, cid_b, papers[cid_a], papers[cid_b], mask, generic_titles, container_dois
         )
-
-        cls = res["cls"]
-        tdist = res["tdist"]
-        jacc = res["jacc"]
-        ygap = res["ygap"]
-
-        ev = 0
-        if a["work_id"] is not None and a["work_id"] == b["work_id"]:
-            ev |= BIT_SAME_WORK
-        if res["doi_same"]:
-            ev |= BIT_SAME_DOI
-        if a["arxiv"] and a["arxiv"] == b["arxiv"]:
-            ev |= BIT_SAME_ARXIV
-        if a["pmid"] and a["pmid"] == b["pmid"]:
-            ev |= BIT_SAME_PMID
-        elif a["pmid"] and b["pmid"]:
-            ev |= BIT_PMID_CONFLICT
-        if a["mag"] and a["mag"] == b["mag"]:
-            ev |= BIT_SAME_MAG
-        if a["tn"] and a["tn"] == b["tn"]:
-            ev |= BIT_EXACT_TITLE
-        elif tdist < 0.10:
-            ev |= BIT_NEAR_TITLE
-        if jacc is not None and jacc >= 0.5:
-            ev |= BIT_AUTHOR_MATCH
-        if ygap is not None and ygap <= 1:
-            ev |= BIT_YEAR_MATCH
-        if (a["venue"] and b["venue"] and str(a["venue"]).lower() == str(b["venue"]).lower()) or (
-            a["journal_name"]
-            and b["journal_name"]
-            and str(a["journal_name"]).lower() == str(b["journal_name"]).lower()
-        ):
-            ev |= BIT_VENUE_MATCH
-        if a["journal_pages"] and a["journal_pages"] == b["journal_pages"]:
-            ev |= BIT_PAGES_MATCH
-        if a["is_notice"] != b["is_notice"]:
-            ev |= BIT_NOTICE_PREFIX
-        if (a["oa_type"] in OA_NOTICE_TYPES) != (b["oa_type"] in OA_NOTICE_TYPES):
-            ev |= BIT_OA_NOTICE_TYPE
-        if res["doi_conflict"]:
-            ev |= BIT_DOI_CONFLICT
-        if res["series_conflict"]:
-            ev |= BIT_NUMERAL_CONFLICT
-        if jacc is not None and jacc == 0.0:
-            ev |= BIT_AUTHOR_CONFLICT
-        if (a["doi"] in container_dois) or (b["doi"] in container_dois):
-            ev |= BIT_CONTAINER_DOI
-        if res["front_matter"] or (a["tn"] in generic_titles) or (b["tn"] in generic_titles):
-            ev |= BIT_GENERIC_TITLE
-
-        tier = "below"
-        subtype = cls
-        source_is_a: bool | None = None
-        hide_candidate = False
-
-        if cls == "dup_high":
-            tier = "likely"
-            subtype = "id_double" if primary_pass <= 3 else "title_double"
-            hide_candidate = (
-                (primary_pass in (1, 2) or (primary_pass == 3 and res["doi_same"]))
-                and not ev
-                & (
-                    BIT_CONTAINER_DOI
-                    | BIT_NUMERAL_CONFLICT
-                    | BIT_GENERIC_TITLE
-                    | BIT_AUTHOR_CONFLICT
-                    | BIT_PMID_CONFLICT
-                )
-                and not (a["arxiv"] and b["arxiv"] and a["arxiv"] != b["arxiv"])
-                and not _journal_conflict(a, b)
-            )
-        elif cls == "id_translated":
-            tier = "likely"
-            subtype = "translated_title"
-        elif cls == "dup_medium":
-            empty_both = (
-                not a["authors"]
-                and not b["authors"]
-                and not a["year"]
-                and not b["year"]
-                and not a["venue"]
-                and not b["venue"]
-                and not a["doi"]
-                and not b["doi"]
-                and not a["arxiv"]
-                and not b["arxiv"]
-            )
-            if empty_both and (len(a["tn"]) < 40 or a["tn"] in generic_titles):
-                tier = "below"
-                subtype = "title_double"
-            else:
-                tier = "likely"
-                subtype = "id_double" if primary_pass in (1, 2, 3) else "title_double"
-        elif cls == "version":
-            subtype = infer_version_subtype(a, b, res)
-            if subtype == "thesis_article" and (jacc is None or jacc == 0.0):
-                cls = "dup_medium"
-                subtype = "title_double"
-                tier = "likely"
-            elif (
-                primary_pass in (1, 2, 3)
-                or (primary_pass == 4 and (jacc is None or jacc > 0))
-                or (tdist < 0.10 and jacc is not None and jacc >= 0.5)
-            ):
-                tier = "high"
-            else:
-                tier = "likely"
-        elif cls == "companion":
-            if a["is_choice"] != b["is_choice"]:
-                subtype = "book_review"
-                source_is_a = bool(a["is_choice"])
-                tier = "likely"
-            else:
-                source_is_a = bool(a["is_notice"])
-                src = a if source_is_a else b
-                tgt = b if source_is_a else a
-                subtype = infer_notice_subtype(src["tn"])
-                base_match = (
-                    len(src["tn_base"]) >= 20
-                    and rules.ngram_distance(src["tn_base"], tgt["tn_base"]) < 0.05
-                )
-                if subtype == "retraction" and (
-                    tgt["oa_is_retracted"]
-                    or (
-                        src["oa_type"] == "retraction"
-                        and base_match
-                        and (jacc is None or jacc >= 0.5)
-                    )
-                ):
-                    tier = "high"
-                else:
-                    tier = "likely"
-        elif cls == "series":
-            tier = "below"
-            subtype = "recurring_item" if res["front_matter"] else "multipart"
-        elif cls == "doi_veto":
-            tier = "vetoed"
-            subtype = "doi_veto"
-        else:
-            tier = "below"
-            subtype = "different"
-
-        only_via_oa = bool(
-            (mask & 1)
-            and cls in ("dup_high", "dup_medium", "id_translated")
-            and not (
-                ev
-                & (BIT_SAME_DOI | BIT_SAME_ARXIV | BIT_SAME_PMID | BIT_SAME_MAG | BIT_EXACT_TITLE)
-            )
-        )
-
-        scored.append(
-            {
-                "cid_a": cid_a,
-                "cid_b": cid_b,
-                "primary_pass": primary_pass,
-                "hide_candidate": hide_candidate,
-                "passes_mask": mask,
-                "found_p1": bool(mask & 1),
-                "found_p2": bool(mask & 2),
-                "found_p3": bool(mask & 4),
-                "found_p4": bool(mask & 8),
-                "found_p5": bool(mask & 16),
-                "only_via_openalex": only_via_oa,
-                "mk_a": a["match_key"],
-                "mk_b": b["match_key"],
-                "cls": cls,
-                "tier": tier,
-                "subtype": subtype,
-                "evidence": ev,
-                "tdist": tdist,
-                "jacc": jacc,
-                "ygap": ygap,
-                "doi_same": res["doi_same"],
-                "doi_conflict": res["doi_conflict"],
-                "pub_doi_conflict": res["pub_doi_conflict"],
-                "series_conflict": res["series_conflict"],
-                "front_matter": res["front_matter"],
-                "source_is_a": source_is_a,
-            }
-        )
+        if was_filtered:
+            p5_lsh_filtered += 1
+        elif item is not None:
+            scored.append(item)
 
     return scored, p5_lsh_filtered
+
+
+def _create_scored_pairs_tables(con: duckdb.DuckDBPyConnection) -> None:
+    con.execute("""
+        CREATE OR REPLACE TABLE scored_pairs (
+            pos BIGINT,
+            cid_a BIGINT,
+            cid_b BIGINT,
+            primary_pass UTINYINT,
+            passes_mask UTINYINT,
+            found_p1 BOOLEAN,
+            found_p2 BOOLEAN,
+            found_p3 BOOLEAN,
+            found_p4 BOOLEAN,
+            found_p5 BOOLEAN,
+            only_via_openalex BOOLEAN,
+            mk_a VARCHAR,
+            mk_b VARCHAR,
+            cls VARCHAR,
+            tier VARCHAR,
+            subtype VARCHAR,
+            evidence UINTEGER,
+            hide_candidate BOOLEAN,
+            tdist DOUBLE,
+            jacc DOUBLE,
+            ygap INTEGER,
+            doi_same BOOLEAN,
+            doi_conflict BOOLEAN,
+            pub_doi_conflict BOOLEAN,
+            series_conflict BOOLEAN,
+            front_matter BOOLEAN,
+            source_is_a BOOLEAN
+        )
+    """)
+    con.execute("""
+        CREATE OR REPLACE TABLE pair_series (
+            corpusid BIGINT,
+            series_type VARCHAR,
+            skey VARCHAR
+        )
+    """)
+
+
+def _scored_pair_tuple(pos: int, p: Mapping[str, Any]) -> tuple[Any, ...]:
+    return (
+        pos,
+        p["cid_a"],
+        p["cid_b"],
+        p["primary_pass"],
+        p["passes_mask"],
+        p["found_p1"],
+        p["found_p2"],
+        p["found_p3"],
+        p["found_p4"],
+        p["found_p5"],
+        p["only_via_openalex"],
+        p["mk_a"],
+        p["mk_b"],
+        p["cls"],
+        p["tier"],
+        p["subtype"],
+        p["evidence"],
+        p["hide_candidate"],
+        p["tdist"],
+        p["jacc"],
+        p["ygap"],
+        p["doi_same"],
+        p["doi_conflict"],
+        p["pub_doi_conflict"],
+        p["series_conflict"],
+        p["front_matter"],
+        p["source_is_a"],
+    )
+
+
+def _score_candidates_streaming(
+    con: duckdb.DuckDBPyConnection,
+    guard: MemoryGuard,
+) -> tuple[int, int]:
+    """Stream candidate pairs through Python in bounded batches into DuckDB ``scored_pairs``."""
+    _create_scored_pairs_tables(con)
+    total_pairs = _fetch_int(con, "SELECT COUNT(*) FROM candidates")
+    if not total_pairs:
+        return 0, 0
+
+    generic = _overflow_keys(con, "tn", "generic_titles")
+    containers = _overflow_keys(con, "doi", "container_dois")
+
+    reader = con.execute("""
+        SELECT
+            c.pos, c.cid_a, c.cid_b, c.mask,
+            a.corpusid, a.title, a.authors, a.authors_is_null, a.year, a.publicationdate,
+            a.venue, a.journal, a.journal_is_null, a.externalids, a.publicationtypes,
+            a.publicationtypes_is_null, a.citationcount, a.work_id, a.match_key,
+            a.has_s2_abstract, a.oa_type, a.oa_language, a.oa_is_retracted, a.oa_is_paratext,
+            b.corpusid, b.title, b.authors, b.authors_is_null, b.year, b.publicationdate,
+            b.venue, b.journal, b.journal_is_null, b.externalids, b.publicationtypes,
+            b.publicationtypes_is_null, b.citationcount, b.work_id, b.match_key,
+            b.has_s2_abstract, b.oa_type, b.oa_language, b.oa_is_retracted, b.oa_is_paratext
+        FROM candidates c
+        JOIN candidate_papers_raw a ON a.corpusid = c.cid_a
+        JOIN candidate_papers_raw b ON b.corpusid = c.cid_b
+    """)
+
+    rec_cache: dict[int, dict[str, Any]] = {}
+    scored_count = 0
+    filtered = 0
+
+    with con.cursor() as writer:
+
+        def process_batch(
+            rows: list[tuple[Any, ...]], measure: Callable[[], int] | None = None
+        ) -> None:
+            nonlocal scored_count, filtered
+            pair_rows: list[tuple[Any, ...]] = []
+            series_rows: list[tuple[int, str, str]] = []
+            for row in rows:
+                pos = int(row[0])
+                cid_a = int(row[1])
+                cid_b = int(row[2])
+                mask = int(row[3])
+                rec_a = rec_cache.get(cid_a)
+                if rec_a is None:
+                    rec_a = _paper_record(row[4:24])
+                    rec_cache[cid_a] = rec_a
+                rec_b = rec_cache.get(cid_b)
+                if rec_b is None:
+                    rec_b = _paper_record(row[24:44])
+                    rec_cache[cid_b] = rec_b
+
+                item, was_filtered = _score_one_pair(
+                    cid_a, cid_b, rec_a, rec_b, mask, generic, containers
+                )
+                if was_filtered:
+                    filtered += 1
+                elif item is not None:
+                    pair_rows.append(_scored_pair_tuple(pos, item))
+                    cls = str(item["cls"])
+                    if cls in ("series", "doi_veto"):
+                        series_rows.extend(
+                            _pair_series_for_one(rec_a, rec_b, cls, bool(item["front_matter"]))
+                        )
+            if measure is not None and rows:
+                guard.check_streaming_batch(
+                    len(rows),
+                    measure(),
+                    min(LOAD_BATCH, total_pairs),
+                    key="scoring_batch_bytes",
+                )
+            scored_count += len(pair_rows)
+            _insert_batch(writer, "scored_pairs", pair_rows)
+            _insert_batch(writer, "pair_series", series_rows)
+            if len(rec_cache) > REC_CACHE_MAX:
+                rec_cache.clear()
+
+        with guard.measure() as used:
+            first_batch = reader.fetchmany(min(LOAD_BATCH, SAMPLE_ROWS))
+            if first_batch:
+                process_batch(first_batch, used)
+            del first_batch
+
+        while batch := reader.fetchmany(LOAD_BATCH):
+            process_batch(batch)
+            del batch
+
+    rec_cache.clear()
+    con.execute("DROP TABLE candidates")
+    gc.collect()
+    return scored_count, filtered
 
 
 # ---------------------------------------------------------------------------
@@ -2307,42 +3152,56 @@ def build_groups_and_links(
     return paper_groups_rows, paper_links_rows, closure_stats
 
 
+def _pair_series_for_one(
+    a: Mapping[str, Any],
+    b: Mapping[str, Any],
+    cls: str,
+    front_matter: bool,
+) -> list[tuple[int, str, str]]:
+    """Emit series memberships for one scored pair of class ``series`` or ``doi_veto``."""
+    out: list[tuple[int, str, str]] = []
+    if cls == "series":
+        if front_matter:
+            for rec in (a, b):
+                anchor = str(rec["venue"]).lower() or str(rec["journal_name"]).lower()
+                out.append((int(rec["corpusid"]), "recurring_item", f"{rec['tn']}|{anchor}"))
+        elif a["oa_type"] == "dataset" or b["oa_type"] == "dataset":
+            anchor = a["fa_sns"][0] if a["fa_sns"] else (str(a["venue"]).lower() or "")
+            key = f"{a['part_masked'] or a['tn']}|{anchor}"
+            for rec in (a, b):
+                out.append((int(rec["corpusid"]), "dataset_series", key))
+        else:
+            anchor = (
+                (a["fa_sns"][0] if a["fa_sns"] else "")
+                or str(a["venue"]).lower()
+                or str(a["journal_name"]).lower()
+            )
+            key = f"{a['part_masked'] or a['tn']}|{anchor}"
+            for rec in (a, b):
+                out.append((int(rec["corpusid"]), "multipart", key))
+    elif (
+        cls == "doi_veto"
+        and len(a["tn"]) >= 25
+        and a["tn"] == b["tn"]
+        and a["year"]
+        and b["year"]
+        and a["year"] != b["year"]
+    ):
+        for rec in (a, b):
+            out.append((int(rec["corpusid"]), "reference_entry", str(a["tn"])))
+    return out
+
+
 def _pair_series(
     papers: Mapping[int, dict[str, Any]], scored_pairs: Sequence[Mapping[str, Any]]
 ) -> Iterable[tuple[int, str, str]]:
     """Emit both members of each series pair under the key of its lower id."""
     for p in scored_pairs:
-        if p["cls"] not in ("series", "doi_veto"):
+        cls = str(p["cls"])
+        if cls not in ("series", "doi_veto"):
             continue
         a, b = papers[int(p["cid_a"])], papers[int(p["cid_b"])]
-        if p["cls"] == "series":
-            if p["front_matter"]:
-                for rec in (a, b):
-                    anchor = str(rec["venue"]).lower() or str(rec["journal_name"]).lower()
-                    yield int(rec["corpusid"]), "recurring_item", f"{rec['tn']}|{anchor}"
-            elif a["oa_type"] == "dataset" or b["oa_type"] == "dataset":
-                anchor = a["fa_sns"][0] if a["fa_sns"] else (str(a["venue"]).lower() or "")
-                key = f"{a['part_masked'] or a['tn']}|{anchor}"
-                for rec in (a, b):
-                    yield int(rec["corpusid"]), "dataset_series", key
-            else:
-                anchor = (
-                    (a["fa_sns"][0] if a["fa_sns"] else "")
-                    or str(a["venue"]).lower()
-                    or str(a["journal_name"]).lower()
-                )
-                key = f"{a['part_masked'] or a['tn']}|{anchor}"
-                for rec in (a, b):
-                    yield int(rec["corpusid"]), "multipart", key
-        elif (
-            len(a["tn"]) >= 25
-            and a["tn"] == b["tn"]
-            and a["year"]
-            and b["year"]
-            and a["year"] != b["year"]
-        ):
-            for rec in (a, b):
-                yield int(rec["corpusid"]), "reference_entry", str(a["tn"])
+        yield from _pair_series_for_one(a, b, cls, bool(p["front_matter"]))
 
 
 def _insert_rows(
@@ -2353,21 +3212,15 @@ def _insert_rows(
         _insert_batch(con, table, batch)
 
 
-def _stage_flags(
+def _stage_flags_from_db(
     con: duckdb.DuckDBPyConnection,
-    papers: Mapping[int, dict[str, Any]],
-    scored_pairs: Sequence[Mapping[str, Any]],
     rule_version: str,
     build_id: int,
 ) -> None:
-    """Combine pair-derived series with all recurring items, including unpaired papers."""
+    """Build ``out_paper_flags`` directly from DuckDB ``papers_norm`` and ``pair_series``."""
+    con.execute("CREATE OR REPLACE TABLE series_ids (corpusid BIGINT, series_id UBIGINT)")
     con.execute("""
-        CREATE TEMP TABLE pair_series (corpusid BIGINT, series_type VARCHAR, skey VARCHAR)
-    """)
-    _insert_rows(con, "pair_series", _pair_series(papers, scored_pairs))
-    con.execute("CREATE TABLE series_ids (corpusid BIGINT, series_id UBIGINT)")
-    con.execute("""
-        CREATE TEMP TABLE best_series AS
+        CREATE OR REPLACE TEMP TABLE best_series AS
         WITH memberships AS (
             SELECT corpusid, 'recurring_item' AS series_type, tn || '|' || anchor AS skey
             FROM papers_norm WHERE (is_front AND tn != '') OR tn IN (SELECT tn FROM generic_titles)
@@ -2394,9 +3247,11 @@ def _stage_flags(
             )
     con.execute(
         """
-        CREATE TEMP TABLE out_paper_flags AS
+        CREATE OR REPLACE TEMP TABLE out_paper_flags AS
         SELECT corpusid::UBIGINT AS corpusid, content_kind, series_id, series_type,
-               CASE WHEN series_id IS NOT NULL THEN ordinal_value::INTEGER END AS series_ordinal,
+               CASE
+                   WHEN series_id IS NOT NULL THEN TRY_CAST(ordinal_value AS INTEGER)
+               END AS series_ordinal,
                series_size, ?::VARCHAR AS rule_version, ?::UINTEGER AS build_id
         FROM papers_norm
         LEFT JOIN best_series USING (corpusid)
@@ -2406,6 +3261,861 @@ def _stage_flags(
         """,
         [rule_version, build_id],
     )
+
+
+def _stage_flags(
+    con: duckdb.DuckDBPyConnection,
+    papers: Mapping[int, dict[str, Any]],
+    scored_pairs: Sequence[Mapping[str, Any]],
+    rule_version: str,
+    build_id: int,
+) -> None:
+    """Combine pair-derived series with all recurring items, including unpaired papers."""
+    con.execute("""
+        CREATE OR REPLACE TEMP TABLE pair_series (
+            corpusid BIGINT, series_type VARCHAR, skey VARCHAR
+        )
+    """)
+    _insert_rows(con, "pair_series", _pair_series(papers, scored_pairs))
+    _stage_flags_from_db(con, rule_version, build_id)
+
+
+# ---------------------------------------------------------------------------
+# Streaming DuckDB-backed Quality Gate, Closure, Judge Sample & Counts
+# ---------------------------------------------------------------------------
+
+
+def _resolve_prior_families_streaming(
+    con: duckdb.DuckDBPyConnection,
+    config: GateConfig,
+    guard: MemoryGuard,
+    room: int,
+) -> tuple[dict[int, str], str | None]:
+    """Resolve prior-review and release-exclusion families against DuckDB tables."""
+    blocked, keys, titles, digest = parse_exclusion_seeds(config)
+    if not blocked and not keys and not titles:
+        return blocked, digest
+
+    def _lookup_staged(
+        ids: list[int], query_keys: dict[str, set[str]]
+    ) -> dict[int, dict[str, Any]]:
+        used = int(guard.report.setdefault("release_lookup_bytes", 0))
+        found, need = _staged_keys(con, ids, query_keys, room - used)
+        guard.report["release_lookup_bytes"] = used + need
+        return found
+
+    staged_cache: dict[int, dict[str, Any]] = {}
+    if config.release_exclusions is not None and (keys or titles):
+        if keys:
+            id_hits = _lookup_staged([], dict(keys))
+            staged_cache.update(id_hits)
+            for cid in id_hits:
+                blocked.setdefault(cid, "identifier")
+        if titles:
+            title_hits = _lookup_staged([], {"tn": titles})
+            cand_matches: set[int] = (
+                {
+                    int(r[0])
+                    for r in con.execute(
+                        "SELECT corpusid FROM candidate_ids "
+                        "WHERE corpusid IN (SELECT unnest(?::BIGINT[]))",
+                        [sorted(title_hits)],
+                    ).fetchall()
+                }
+                if title_hits
+                else set()
+            )
+            for cid, rec in title_hits.items():
+                staged_cache.setdefault(cid, rec)
+                blocked.setdefault(cid, "title" if cid in cand_matches else "identifier")
+
+    pending = set(blocked)
+    while pending:
+        added: set[int] = set()
+        if config.release_exclusions is not None:
+            missing = sorted(pending - staged_cache.keys())
+            if missing:
+                staged_cache.update(_lookup_staged(missing, {}))
+            fresh: dict[str, set[str]] = collections.defaultdict(set)
+            for cid in pending:
+                if rec := staged_cache.get(cid):
+                    for col in EXCLUSION_COLUMNS.values():
+                        val = rec.get(col)
+                        if val and val != "0" and str(val) not in keys[col]:
+                            keys[col].add(str(val))
+                            fresh[col].add(str(val))
+            if any(fresh.values()):
+                for cid, rec in _lookup_staged([], dict(fresh)).items():
+                    staged_cache.setdefault(cid, rec)
+                    if cid not in blocked:
+                        added.add(cid)
+
+        pending_list = sorted(pending)
+        if pending_list:
+            rows = con.execute(
+                """
+                WITH p AS (SELECT unnest(?::BIGINT[]) AS cid)
+                SELECT s.cid_b FROM scored_pairs s JOIN p ON s.cid_a = p.cid
+                WHERE s.hide_candidate
+                   OR s.cls IN ('dup_high', 'dup_medium', 'id_translated', 'version')
+                UNION
+                SELECT s.cid_a FROM scored_pairs s JOIN p ON s.cid_b = p.cid
+                WHERE s.hide_candidate
+                   OR s.cls IN ('dup_high', 'dup_medium', 'id_translated', 'version')
+                """,
+                [pending_list],
+            ).fetchall()
+            for (nb,) in rows:
+                nb_i = int(nb)
+                if nb_i not in blocked:
+                    added.add(nb_i)
+
+        blocked.update(dict.fromkeys(added, "related"))
+        pending = added
+    return blocked, digest
+
+
+def _run_quality_gate_streaming(
+    con: duckdb.DuckDBPyConnection,
+    config: GateConfig,
+    guard: MemoryGuard,
+    room: int,
+) -> dict[str, Any]:
+    """Run quality gate without materializing all papers/pairs and update ``scored_pairs.tier``."""
+    blocked, exclusions_sha = _resolve_prior_families_streaming(con, config, guard, room)
+
+    def _iter_hide_candidates() -> Generator[tuple[int, int, int], None, None]:
+        cur = con.execute(
+            """
+            SELECT primary_pass, cid_a, cid_b
+            FROM scored_pairs
+            WHERE hide_candidate
+            ORDER BY primary_pass, cid_a, cid_b
+            """
+        )
+        while batch := cur.fetchmany(LOAD_BATCH):
+            for ps, cid_a, cid_b in batch:
+                yield int(ps), int(cid_a), int(cid_b)
+
+    report, passed_passes, rejected = apply_gate_streaming(
+        _iter_hide_candidates(),
+        lambda cids: _fetch_paper_records(con, cids),
+        blocked,
+        exclusions_sha,
+        config,
+        _judge_record,
+    )
+
+    con.execute("UPDATE scored_pairs SET tier = 'likely' WHERE hide_candidate")
+    if passed_passes:
+        excluded_ids = sorted(set(blocked.keys()) | rejected)
+        con.execute("CREATE OR REPLACE TEMP TABLE gate_excluded_ids (corpusid BIGINT)")
+        if excluded_ids:
+            _insert_rows(con, "gate_excluded_ids", ((cid,) for cid in excluded_ids))
+        for ps in sorted(passed_passes):
+            con.execute(
+                """
+                UPDATE scored_pairs
+                SET tier = 'sure'
+                WHERE hide_candidate
+                  AND primary_pass = ?
+                  AND cid_a NOT IN (SELECT corpusid FROM gate_excluded_ids)
+                  AND cid_b NOT IN (SELECT corpusid FROM gate_excluded_ids)
+                """,
+                [ps],
+            )
+        con.execute("DROP TABLE gate_excluded_ids")
+    return report
+
+
+def _chunk_components(
+    components: Iterable[list[int]],
+    max_papers: int | None = None,
+) -> Generator[list[list[int]], None, None]:
+    limit = CLOSURE_BATCH_PAPERS if max_papers is None else max_papers
+    batch: list[list[int]] = []
+    size = 0
+    for comp in components:
+        if batch and size + len(comp) > limit:
+            yield batch
+            batch = []
+            size = 0
+        batch.append(comp)
+        size += len(comp)
+    if batch:
+        yield batch
+
+
+def _build_groups_and_links_streaming(
+    con: duckdb.DuckDBPyConnection,
+    prev_keeps: set[int],
+    rule_version: str,
+    build_id: int,
+) -> dict[str, Any]:
+    """Run closure without chaining in bounded component batches and build links in DuckDB SQL."""
+    con.execute("""
+        CREATE OR REPLACE TEMP TABLE out_paper_groups (
+            corpusid UBIGINT, work_group UBIGINT, record_keep UBIGINT, work_rep UBIGINT,
+            is_hidden BOOLEAN, version_kind VARCHAR, subtype VARCHAR, tier VARCHAR,
+            evidence UINTEGER, n_listings USMALLINT, n_versions USMALLINT,
+            group_retracted BOOLEAN, rule_version VARCHAR, build_id UINTEGER
+        )
+    """)
+    con.execute("CREATE OR REPLACE TEMP TABLE cid_to_keep (corpusid BIGINT, record_keep BIGINT)")
+    con.execute("CREATE OR REPLACE TEMP TABLE cid_to_wg (corpusid BIGINT, work_group BIGINT)")
+    con.execute("""
+        CREATE OR REPLACE TEMP TABLE detached_links (
+            ord BIGINT, src BIGINT, tgt BIGINT, relation VARCHAR,
+            subtype VARCHAR, tier VARCHAR, evidence UINTEGER, directed BOOLEAN
+        )
+    """)
+
+    sure_dup_count = _fetch_int(
+        con, "SELECT COUNT(*) FROM scored_pairs WHERE cls = 'dup_high' AND tier = 'sure'"
+    )
+    sure_ver_count = _fetch_int(
+        con, "SELECT COUNT(*) FROM scored_pairs WHERE cls = 'version' AND tier = 'sure'"
+    )
+
+    rc_size_hist: collections.Counter[str] = collections.Counter()
+    wg_size_hist: collections.Counter[str] = collections.Counter()
+    record_clusters: dict[int, list[int]] = {}
+    cid_to_keep_map: dict[int, int] = {}
+    rc_member_edge: dict[int, tuple[str, int]] = {}
+    rc_keep_edge: dict[int, tuple[str, int]] = {}
+    quarantined_rc_clusters = 0
+    quarantined_rc_papers = 0
+    star_detached_members = 0
+    doi_split_clusters = 0
+    quarantined_wg = 0
+    review_wg = 0
+    retracted_wg_count = 0
+    work_groups_count = 0
+    paper_groups_count = 0
+    hidden_records_count = 0
+    retracted_papers_count = 0
+    detached_ord = 0
+
+    def _bucket(n: int) -> str:
+        if n <= 3:
+            return str(n)
+        if n <= 5:
+            return "4-5"
+        if n <= 10:
+            return "6-10"
+        return "11-20"
+
+    if sure_dup_count > 0 or sure_ver_count > 0:
+        # 1. Record-cluster closure in bounded component batches.
+        if sure_dup_count > 0:
+            rc_dsu = DSU()
+            rc_nodes: set[int] = set()
+            cur = con.execute(
+                "SELECT cid_a, cid_b FROM scored_pairs "
+                "WHERE cls = 'dup_high' AND tier = 'sure' ORDER BY pos"
+            )
+            while batch := cur.fetchmany(LOAD_BATCH):
+                for u_raw, v_raw in batch:
+                    u, v = int(u_raw), int(v_raw)
+                    rc_dsu.union(u, v)
+                    rc_nodes.add(u)
+                    rc_nodes.add(v)
+
+            raw_components = rc_dsu.components(rc_nodes)
+            del rc_dsu, rc_nodes
+
+            for comp_batch in _chunk_components(raw_components.values()):
+                batch_cids = sorted({c for comp in comp_batch for c in comp})
+                batch_papers = _fetch_paper_records(con, batch_cids)
+
+                edge_lookup: dict[tuple[int, int], dict[str, Any]] = {}
+                sure_adj: dict[int, list[tuple[int, dict[str, Any]]]] = collections.defaultdict(
+                    list
+                )
+                for start in range(0, len(batch_cids), LOAD_BATCH):
+                    chunk = batch_cids[start : start + LOAD_BATCH]
+                    erows = con.execute(
+                        """
+                        SELECT cid_a, cid_b, primary_pass, subtype, evidence
+                        FROM scored_pairs
+                        WHERE cls = 'dup_high'
+                          AND tier = 'sure'
+                          AND cid_a IN (SELECT unnest(?::BIGINT[]))
+                        ORDER BY pos
+                        """,
+                        [chunk],
+                    ).fetchall()
+                    for cid_a, cid_b, pp, sub, ev in erows:
+                        u, v = int(cid_a), int(cid_b)
+                        ed: dict[str, Any] = {
+                            "cid_a": u,
+                            "cid_b": v,
+                            "primary_pass": int(pp),
+                            "tier": "sure",
+                            "subtype": str(sub),
+                            "evidence": int(ev),
+                        }
+                        edge_lookup[(u, v)] = ed
+                        edge_lookup[(v, u)] = ed
+                        sure_adj[u].append((v, ed))
+                        sure_adj[v].append((u, ed))
+
+                batch_detached: list[tuple[Any, ...]] = []
+                split_clusters: list[list[int]] = []
+
+                for comp in comp_batch:
+                    pub_dois = {
+                        str(batch_papers[c]["doi"])
+                        for c in comp
+                        if batch_papers[c]["doi_kind"] == 2 and batch_papers[c]["doi"]
+                    }
+                    if len(pub_dois) <= 1:
+                        split_clusters.append(comp)
+                        continue
+
+                    doi_split_clusters += 1
+                    by_doi: dict[str, list[int]] = collections.defaultdict(list)
+                    no_pub: list[int] = []
+                    for c in comp:
+                        if batch_papers[c]["doi_kind"] == 2 and batch_papers[c]["doi"]:
+                            by_doi[str(batch_papers[c]["doi"])].append(c)
+                        else:
+                            no_pub.append(c)
+
+                    unassigned: list[int] = []
+                    for c in no_pub:
+                        cand_by_doi: dict[str, tuple[tuple[Any, ...], int, dict[str, Any]]] = {}
+                        for nb, e in sure_adj[c]:
+                            if batch_papers[nb]["doi_kind"] == 2 and batch_papers[nb]["doi"]:
+                                d = str(batch_papers[nb]["doi"])
+                                key = (_edge_strength(e), -nb)
+                                if d not in cand_by_doi or key > cand_by_doi[d][0]:
+                                    cand_by_doi[d] = (key, nb, e)
+                        if not cand_by_doi:
+                            unassigned.append(c)
+                            continue
+                        ranked = sorted(cand_by_doi.items(), key=lambda kv: kv[1][0], reverse=True)
+                        if len(ranked) > 1 and ranked[0][1][0][0][:3] == ranked[1][1][0][0][:3]:
+                            detached = sure_adj[c]
+                        else:
+                            by_doi[ranked[0][0]].append(c)
+                            detached = [(nb, e) for _, (_, nb, e) in ranked[1:]]
+                        for nb, e in detached:
+                            conflict = (
+                                BIT_DOI_CONFLICT
+                                if batch_papers[nb]["doi_kind"] == 2 and batch_papers[nb]["doi"]
+                                else 0
+                            )
+                            detached_ord += 1
+                            batch_detached.append(
+                                (
+                                    detached_ord,
+                                    c,
+                                    nb,
+                                    "also_listed_as",
+                                    e["subtype"],
+                                    "likely",
+                                    int(e["evidence"]) | conflict,
+                                    False,
+                                )
+                            )
+
+                    for grp in by_doi.values():
+                        if len(grp) >= 2:
+                            split_clusters.append(grp)
+                    if len(unassigned) >= 2:
+                        u_dsu = DSU()
+                        u_set = set(unassigned)
+                        for c in unassigned:
+                            for nb, _ in sure_adj[c]:
+                                if nb in u_set:
+                                    u_dsu.union(c, nb)
+                        for grp in u_dsu.components(unassigned).values():
+                            if len(grp) >= 2:
+                                split_clusters.append(grp)
+
+                for cluster in split_clusters:
+                    k = len(cluster)
+                    if k < 2:
+                        continue
+                    if oversized_cluster(cluster, batch_papers):
+                        quarantined_rc_clusters += 1
+                        quarantined_rc_papers += k
+                        continue
+                    if any(
+                        len({batch_papers[c][key] for c in cluster if batch_papers[c][key]}) > 1
+                        for key in ("pmid", "arxiv")
+                    ):
+                        quarantined_rc_clusters += 1
+                        quarantined_rc_papers += k
+                        continue
+                    if any(
+                        (u, v) not in edge_lookup
+                        or rules.is_series_part_conflict(
+                            batch_papers[u]["title"], batch_papers[v]["title"]
+                        )
+                        for i, u in enumerate(cluster)
+                        for v in cluster[i + 1 :]
+                    ):
+                        quarantined_rc_clusters += 1
+                        quarantined_rc_papers += k
+                        continue
+                    keep = pick_record_keep(cluster, batch_papers, prev_keeps)
+                    kept_members = [keep]
+                    for m in cluster:
+                        if m == keep:
+                            continue
+                        ok, cbits = _star_compatible(batch_papers[m], batch_papers[keep])
+                        if ok:
+                            kept_members.append(m)
+                        else:
+                            star_detached_members += 1
+                            orig_e = edge_lookup[(m, keep)]
+                            detached_ord += 1
+                            batch_detached.append(
+                                (
+                                    detached_ord,
+                                    m,
+                                    keep,
+                                    "also_listed_as",
+                                    orig_e["subtype"],
+                                    "likely",
+                                    int(orig_e["evidence"]) | cbits,
+                                    False,
+                                )
+                            )
+
+                    if len(kept_members) >= 2:
+                        kept_members.sort()
+                        record_clusters[keep] = kept_members
+                        for m in kept_members:
+                            cid_to_keep_map[m] = keep
+                            if m != keep:
+                                e_mk = edge_lookup[(m, keep)]
+                                rc_member_edge[m] = (str(e_mk["subtype"]), int(e_mk["evidence"]))
+                        best_ce = max(
+                            (edge_lookup[(c, keep)] for c in kept_members if c != keep),
+                            key=_edge_strength,
+                        )
+                        rc_keep_edge[keep] = (str(best_ce["subtype"]), int(best_ce["evidence"]))
+
+                if batch_detached:
+                    _insert_rows(con, "detached_links", batch_detached)
+                del batch_papers, edge_lookup, sure_adj, batch_detached
+
+            del raw_components
+
+            if cid_to_keep_map:
+                _insert_rows(con, "cid_to_keep", cid_to_keep_map.items())
+
+            con.execute("""
+                CREATE OR REPLACE TEMP TABLE demoted_sure_dups AS
+                SELECT s.pos
+                FROM scored_pairs s
+                LEFT JOIN cid_to_keep ka ON ka.corpusid = s.cid_a
+                LEFT JOIN cid_to_keep kb ON kb.corpusid = s.cid_b
+                WHERE s.cls = 'dup_high'
+                  AND s.tier = 'sure'
+                  AND COALESCE(ka.record_keep, s.cid_a) != COALESCE(kb.record_keep, s.cid_b)
+            """)
+            con.execute("""
+                UPDATE scored_pairs
+                SET tier = 'likely'
+                WHERE pos IN (SELECT pos FROM demoted_sure_dups)
+            """)
+            con.execute("DROP TABLE demoted_sure_dups")
+
+        def rc_id(cid: int) -> int:
+            return cid_to_keep_map.get(cid, cid)
+
+        # 2. Work-group closure over record clusters + verified sure versions.
+        verified_versions: dict[tuple[int, int], dict[str, Any]] = {}
+        if sure_ver_count > 0:
+            vcur = con.execute("""
+                SELECT cid_a, cid_b, primary_pass, subtype, evidence
+                FROM scored_pairs
+                WHERE cls = 'version' AND tier = 'sure'
+                ORDER BY pos
+            """)
+            while vbatch := vcur.fetchmany(LOAD_BATCH):
+                for cid_a, cid_b, pp, sub, ev in vbatch:
+                    a_i, b_i = int(cid_a), int(cid_b)
+                    ra, rb = rc_id(a_i), rc_id(b_i)
+                    if ra == rb:
+                        continue
+                    key = (ra, rb) if ra < rb else (rb, ra)
+                    ed: dict[str, Any] = {
+                        "cid_a": a_i,
+                        "cid_b": b_i,
+                        "primary_pass": int(pp),
+                        "tier": "sure",
+                        "subtype": str(sub),
+                        "evidence": int(ev),
+                    }
+                    if key not in verified_versions or _edge_strength(ed) > _edge_strength(
+                        verified_versions[key]
+                    ):
+                        verified_versions[key] = ed
+
+        wg_dsu = DSU()
+        wg_rcs: set[int] = set(record_clusters.keys())
+        for ra, rb in verified_versions:
+            wg_dsu.union(ra, rb)
+            wg_rcs.add(ra)
+            wg_rcs.add(rb)
+
+        raw_wgs = wg_dsu.components(wg_rcs)
+        vetoed: set[int] = set()
+        if verified_versions:
+            con.execute(
+                "CREATE OR REPLACE TEMP TABLE wg_node_root "
+                "(corpusid BIGINT, rc BIGINT, wg_root BIGINT)"
+            )
+            wg_root_rows = (
+                (m, r, root)
+                for root, members in raw_wgs.items()
+                if len(members) > 1
+                for r in members
+                for m in record_clusters.get(r, [r])
+            )
+            _insert_rows(con, "wg_node_root", wg_root_rows)
+            vetoed = {
+                int(row[0])
+                for row in con.execute("""
+                    SELECT DISTINCT a.wg_root
+                    FROM scored_pairs s
+                    JOIN wg_node_root a ON a.corpusid = s.cid_a
+                    JOIN wg_node_root b ON b.corpusid = s.cid_b
+                    WHERE s.cls IN ('doi_veto', 'different', 'series')
+                      AND a.rc != b.rc
+                      AND a.wg_root = b.wg_root
+                """).fetchall()
+            }
+            con.execute("DROP TABLE wg_node_root")
+        del wg_dsu, wg_rcs
+
+        sure_retracted_targets: set[int] = {
+            int(row[0])
+            for row in con.execute("""
+                SELECT CASE WHEN source_is_a THEN cid_b ELSE cid_a END
+                FROM scored_pairs
+                WHERE cls = 'companion' AND subtype = 'retraction' AND tier = 'sure'
+            """).fetchall()
+        }
+
+        # Batch work-group components by member paper count so Python RAM stays bounded.
+        wg_items = list(raw_wgs.items())
+        del raw_wgs
+
+        batch_wgs: list[tuple[int, list[int]]] = []
+        batch_paper_count = 0
+
+        def _flush_wg_batch() -> None:
+            nonlocal quarantined_wg, review_wg, retracted_wg_count
+            nonlocal work_groups_count, paper_groups_count, hidden_records_count
+            nonlocal retracted_papers_count, batch_wgs, batch_paper_count
+            if not batch_wgs:
+                return
+
+            needed_cids: set[int] = set()
+            mv_cids: set[int] = set()
+            for root, members in batch_wgs:
+                members.sort()
+                for r in members:
+                    mems = record_clusters.get(r, [r])
+                    needed_cids.update(mems)
+                    if len(members) > 1 and len(members) <= 20 and root not in vetoed:
+                        mv_cids.update(mems)
+
+            batch_papers = _fetch_paper_records(con, needed_cids)
+            scored_keys: set[tuple[int, int]] = set()
+            if mv_cids:
+                mv_list = sorted(mv_cids)
+                for row in con.execute(
+                    """
+                    SELECT LEAST(cid_a, cid_b), GREATEST(cid_a, cid_b)
+                    FROM scored_pairs
+                    WHERE cid_a IN (SELECT unnest(?::BIGINT[]))
+                      AND cid_b IN (SELECT unnest(?::BIGINT[]))
+                    """,
+                    [mv_list, mv_list],
+                ).fetchall():
+                    scored_keys.add((int(row[0]), int(row[1])))
+
+            final_wgs_batch: list[tuple[list[int], list[dict[str, Any]]]] = []
+            for root, members in batch_wgs:
+                if len(members) > 20 or root in vetoed:
+                    edges: list[dict[str, Any]] = []
+                else:
+                    edges = [
+                        verified_versions[a, b]
+                        for i, a in enumerate(members)
+                        for b in members[i + 1 :]
+                        if (a, b) in verified_versions
+                    ]
+                listings = [record_clusters.get(r, [r]) for r in members]
+                if len(edges) != len(members) * (len(members) - 1) // 2 or any(
+                    (min(u, v), max(u, v)) not in scored_keys
+                    and _unscored_veto(batch_papers[u], batch_papers[v])
+                    for i, left in enumerate(listings)
+                    for right in listings[i + 1 :]
+                    for u in left
+                    for v in right
+                ):
+                    quarantined_wg += 1
+                    final_wgs_batch.extend(([r], []) for r in members if r in record_clusters)
+                    continue
+                if len(members) > 10:
+                    review_wg += 1
+                final_wgs_batch.append((members, edges))
+
+            group_rows_batch: list[tuple[Any, ...]] = []
+            wg_map_batch: list[tuple[int, int]] = []
+            for comp_rcs, comp_edges in final_wgs_batch:
+                wg_members: list[int] = []
+                for r in comp_rcs:
+                    wg_members.extend(record_clusters.get(r, [r]))
+                n_versions = len(comp_rcs)
+                if n_versions == 1 and len(wg_members) == 1:
+                    continue
+                wg_id = min(wg_members)
+                work_groups_count += 1
+                for m in wg_members:
+                    wg_map_batch.append((m, wg_id))
+
+                for r in comp_rcs:
+                    mems_r = record_clusters.get(r, [r])
+                    if len(mems_r) >= 2:
+                        rc_size_hist[_bucket(len(mems_r))] += 1
+                if n_versions >= 2:
+                    wg_size_hist[_bucket(n_versions)] += 1
+
+                version_kinds = {r: infer_version_kind(batch_papers[r]) for r in comp_rcs}
+                is_edition = bool(comp_edges) and all(e["subtype"] == "edition" for e in comp_edges)
+                work_rep = pick_work_rep(comp_rcs, batch_papers, version_kinds, is_edition)
+
+                group_retracted = any(
+                    batch_papers[m]["oa_is_retracted"] or (m in sure_retracted_targets)
+                    for m in wg_members
+                )
+                if group_retracted:
+                    retracted_wg_count += 1
+
+                rc_ver_edge: dict[int, dict[str, Any]] = {}
+                for e in comp_edges:
+                    ra, rb = rc_id(int(e["cid_a"])), rc_id(int(e["cid_b"]))
+                    for r in (ra, rb):
+                        if r not in rc_ver_edge or _edge_strength(e) > _edge_strength(
+                            rc_ver_edge[r]
+                        ):
+                            rc_ver_edge[r] = e
+
+                for r in sorted(comp_rcs):
+                    mems = sorted(record_clusters.get(r, [r]))
+                    n_listings = len(mems)
+                    vk = version_kinds[r]
+                    for m in mems:
+                        is_hidden = m != r
+                        if is_hidden:
+                            row_subtype, row_ev = rc_member_edge[m]
+                            row_tier = "sure"
+                        elif n_versions >= 2:
+                            ve = rc_ver_edge.get(r)
+                            row_tier = "sure"
+                            row_subtype = str(ve["subtype"]) if ve else "preprint_published"
+                            row_ev = int(ve["evidence"]) if ve else 0
+                        else:
+                            row_subtype, row_ev = rc_keep_edge[r]
+                            row_tier = "sure"
+                        paper_groups_count += 1
+                        if is_hidden:
+                            hidden_records_count += 1
+                        if group_retracted:
+                            retracted_papers_count += 1
+                        group_rows_batch.append(
+                            (
+                                m,
+                                wg_id,
+                                r,
+                                work_rep,
+                                is_hidden,
+                                infer_version_kind(batch_papers[m]) if is_hidden else vk,
+                                row_subtype,
+                                row_tier,
+                                row_ev,
+                                n_listings,
+                                n_versions,
+                                group_retracted,
+                                rule_version,
+                                build_id,
+                            )
+                        )
+
+            if group_rows_batch:
+                _insert_rows(con, "out_paper_groups", group_rows_batch)
+            if wg_map_batch:
+                _insert_rows(con, "cid_to_wg", wg_map_batch)
+            batch_wgs = []
+            batch_paper_count = 0
+
+        for root, members in wg_items:
+            est = sum(len(record_clusters.get(r, [r])) for r in members)
+            if batch_wgs and batch_paper_count + est > CLOSURE_BATCH_PAPERS:
+                _flush_wg_batch()
+            batch_wgs.append((root, members))
+            batch_paper_count += est
+        _flush_wg_batch()
+        del wg_items, verified_versions
+
+        if sure_ver_count > 0:
+            con.execute("""
+                CREATE OR REPLACE TEMP TABLE demoted_sure_vers AS
+                SELECT s.pos
+                FROM scored_pairs s
+                LEFT JOIN cid_to_wg wa ON wa.corpusid = s.cid_a
+                LEFT JOIN cid_to_wg wb ON wb.corpusid = s.cid_b
+                WHERE s.cls = 'version'
+                  AND s.tier = 'sure'
+                  AND COALESCE(wa.work_group, -s.cid_a) != COALESCE(wb.work_group, -s.cid_b)
+            """)
+            con.execute("""
+                UPDATE scored_pairs
+                SET tier = 'likely'
+                WHERE pos IN (SELECT pos FROM demoted_sure_vers)
+            """)
+            con.execute("DROP TABLE demoted_sure_vers")
+
+    record_clusters_count = len(record_clusters)
+    record_clusters.clear()
+    cid_to_keep_map.clear()
+    rc_member_edge.clear()
+    rc_keep_edge.clear()
+    gc.collect()
+
+    # 3. Materialize deduplicated bidirectional paper_links in pure DuckDB SQL.
+    con.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE out_paper_links AS
+        WITH pair_links AS (
+            SELECT
+                0::UTINYINT AS src_ord,
+                s.pos AS ord,
+                s.cid_a AS src,
+                s.cid_b AS tgt,
+                'also_listed_as'::VARCHAR AS relation,
+                s.subtype,
+                s.tier,
+                s.evidence,
+                FALSE AS directed
+            FROM scored_pairs s
+            LEFT JOIN cid_to_keep ka ON ka.corpusid = s.cid_a
+            LEFT JOIN cid_to_keep kb ON kb.corpusid = s.cid_b
+            WHERE s.cls IN ('dup_high', 'id_translated', 'dup_medium')
+              AND s.tier = 'likely'
+              AND s.cid_a != s.cid_b
+              AND COALESCE(ka.record_keep, s.cid_a) != COALESCE(kb.record_keep, s.cid_b)
+              AND NOT ((s.evidence & {BIT_PMID_CONFLICT}) != 0
+                       AND (s.evidence & {BIT_AUTHOR_CONFLICT}) != 0)
+            UNION ALL
+            SELECT
+                0::UTINYINT AS src_ord,
+                s.pos AS ord,
+                s.cid_a AS src,
+                s.cid_b AS tgt,
+                'possible_version'::VARCHAR AS relation,
+                s.subtype,
+                s.tier,
+                s.evidence,
+                FALSE AS directed
+            FROM scored_pairs s
+            LEFT JOIN cid_to_wg wa ON wa.corpusid = s.cid_a
+            LEFT JOIN cid_to_wg wb ON wb.corpusid = s.cid_b
+            WHERE s.cls = 'version'
+              AND s.tier IN ('likely', 'high', 'sure')
+              AND s.cid_a != s.cid_b
+              AND COALESCE(wa.work_group, -s.cid_a) != COALESCE(wb.work_group, -s.cid_b)
+            UNION ALL
+            SELECT
+                0::UTINYINT AS src_ord,
+                s.pos AS ord,
+                CASE WHEN s.source_is_a THEN s.cid_a ELSE s.cid_b END AS src,
+                CASE WHEN s.source_is_a THEN s.cid_b ELSE s.cid_a END AS tgt,
+                'notice'::VARCHAR AS relation,
+                s.subtype,
+                s.tier,
+                s.evidence,
+                TRUE AS directed
+            FROM scored_pairs s
+            WHERE s.cls = 'companion'
+              AND s.tier IN ('sure', 'high', 'likely')
+              AND s.cid_a != s.cid_b
+            UNION ALL
+            SELECT
+                1::UTINYINT AS src_ord,
+                d.ord AS ord,
+                d.src,
+                d.tgt,
+                d.relation,
+                d.subtype,
+                d.tier,
+                d.evidence,
+                d.directed
+            FROM detached_links d
+            WHERE d.src != d.tgt
+        ),
+        expanded AS (
+            SELECT src_ord, ord, src AS corpusid, tgt AS other_corpusid,
+                   relation, subtype, directed AS is_source, tier, evidence
+            FROM pair_links
+            UNION ALL
+            SELECT src_ord, ord, tgt AS corpusid, src AS other_corpusid,
+                   relation, subtype, FALSE AS is_source, tier, evidence
+            FROM pair_links
+        )
+        SELECT
+            corpusid::UBIGINT AS corpusid,
+            other_corpusid::UBIGINT AS other_corpusid,
+            relation,
+            subtype,
+            is_source,
+            tier,
+            evidence::UINTEGER AS evidence,
+            ?::VARCHAR AS rule_version,
+            ?::UINTEGER AS build_id
+        FROM expanded
+        QUALIFY ROW_NUMBER() OVER (
+            PARTITION BY corpusid, other_corpusid, relation
+            ORDER BY
+                CASE tier WHEN 'sure' THEN 3 WHEN 'high' THEN 2 WHEN 'likely' THEN 1 ELSE 0 END
+                    DESC,
+                bit_count(evidence::UINTEGER) DESC,
+                src_ord ASC,
+                ord ASC
+        ) = 1
+        ORDER BY corpusid, relation, other_corpusid
+        """,
+        [rule_version, build_id],
+    )
+    con.execute("DROP TABLE detached_links")
+    con.execute("DROP TABLE cid_to_keep")
+    con.execute("DROP TABLE cid_to_wg")
+
+    return {
+        "paper_groups_rows": paper_groups_count,
+        "hidden_records": hidden_records_count,
+        "record_clusters": record_clusters_count,
+        "work_groups": work_groups_count,
+        "retracted_work_groups": retracted_wg_count,
+        "retracted_papers": retracted_papers_count,
+        "record_cluster_size_histogram": dict(sorted(rc_size_hist.items())),
+        "work_group_size_histogram": dict(sorted(wg_size_hist.items())),
+        "quarantined_record_clusters": quarantined_rc_clusters,
+        "quarantined_record_papers": quarantined_rc_papers,
+        "quarantined_work_groups": quarantined_wg,
+        "review_work_groups_gt10": review_wg,
+        "star_detached_members": star_detached_members,
+        "doi_split_clusters": doi_split_clusters,
+    }
 
 
 def build_tables(
@@ -2526,6 +4236,232 @@ def write_judge_sample(
                 )
 
     return stratum_summary
+
+
+def _write_judge_sample_streaming(
+    con: duckdb.DuckDBPyConnection,
+    output_dir: pathlib.Path,
+    seed: int,
+) -> dict[str, dict[str, int]]:
+    """Streaming equivalent of ``write_judge_sample`` loading <=50 pairs per stratum."""
+    rng = random.Random(seed)
+    strata_keys = [
+        (int(ps), str(cls), int(n))
+        for ps, cls, n in con.execute("""
+            SELECT primary_pass, cls, COUNT(*)
+            FROM scored_pairs
+            WHERE cls != 'different' AND NOT hide_candidate
+            GROUP BY primary_pass, cls
+            ORDER BY primary_pass, cls
+        """).fetchall()
+    ]
+
+    used_qids: set[str] = set()
+    stratum_summary: dict[str, dict[str, int]] = {}
+    drawn: list[tuple[str, int, int, int, str, str, str, bool]] = []
+
+    for ps, cls, n in strata_keys:
+        target = 50 if n >= 5000 else 25 if n >= 500 else 12
+        k = min(n, target)
+        stratum_summary[f"P{ps}:{cls}"] = {"candidates": n, "sampled": k}
+        chosen_indices = rng.sample(range(n), k)
+        idx_set = set(chosen_indices)
+        picked_by_idx: dict[int, tuple[int, int, str, str]] = {}
+        cur = con.execute(
+            """
+            SELECT cid_a, cid_b, tier, subtype
+            FROM scored_pairs
+            WHERE primary_pass = ? AND cls = ? AND NOT hide_candidate
+            ORDER BY cid_a, cid_b
+            """,
+            [ps, cls],
+        )
+        pos = 0
+        while batch := cur.fetchmany(LOAD_BATCH):
+            for cid_a, cid_b, tier, subtype in batch:
+                if pos in idx_set:
+                    picked_by_idx[pos] = (int(cid_a), int(cid_b), str(tier), str(subtype))
+                pos += 1
+        for idx in chosen_indices:
+            cid_a, cid_b, tier, subtype = picked_by_idx[idx]
+            while True:
+                qid = f"{rng.getrandbits(24):06x}"
+                if qid not in used_qids:
+                    used_qids.add(qid)
+                    break
+            swapped = rng.random() < 0.5
+            drawn.append((qid, cid_a, cid_b, ps, cls, tier, subtype, swapped))
+
+    needed_cids = {cid for _, a, b, _, _, _, _, _ in drawn for cid in (a, b)}
+    papers_sub = _fetch_paper_records(con, needed_cids) if needed_cids else {}
+
+    sample_path = output_dir / "judge_sample.jsonl"
+    key_path = output_dir / "judge_sample_key.tsv"
+    with sample_path.open("w", encoding="utf-8") as fj, key_path.open("w", encoding="utf-8") as fk:
+        fk.write("qid\tpair_id\tpass\tcls\ttier\tsubtype\tswapped\n")
+        for qid, cid_a, cid_b, ps, cls, tier, subtype, swapped in drawn:
+            rec_a = _judge_record(papers_sub[cid_a])
+            rec_b = _judge_record(papers_sub[cid_b])
+            ra, rb = (rec_b, rec_a) if swapped else (rec_a, rec_b)
+            fj.write(json.dumps({"qid": qid, "a": ra, "b": rb}, ensure_ascii=False) + "\n")
+            pid = f"{cid_a}-{cid_b}"
+            fk.write(f"{qid}\t{pid}\t{ps}\t{cls}\t{tier}\t{subtype}\t{int(swapped)}\n")
+
+    return stratum_summary
+
+
+def _build_counts_from_db(
+    con: duckdb.DuckDBPyConnection,
+    build_id: int,
+    rule_version: str,
+    input_counts: Mapping[str, int],
+    pass_stats: Mapping[str, Any],
+    p5_lsh_filtered: int,
+    closure_stats: Mapping[str, Any],
+    flag_counts: Mapping[str, Any],
+    judge_summary: Mapping[str, dict[str, int]],
+) -> tuple[dict[str, Any], int]:
+    """Compute ``counts.json`` aggregates directly in DuckDB over ``scored_pairs`` and links."""
+    total_pairs = _fetch_int(con, "SELECT COUNT(*) FROM scored_pairs")
+    by_pass_cls = {
+        str(k): int(v)
+        for k, v in con.execute(
+            "SELECT 'P' || primary_pass || ':' || cls, COUNT(*) "
+            "FROM scored_pairs GROUP BY 1 ORDER BY 1"
+        ).fetchall()
+    }
+    by_tier_pairs = {
+        str(k): int(v)
+        for k, v in con.execute(
+            "SELECT tier, COUNT(*) FROM scored_pairs GROUP BY 1 ORDER BY 1"
+        ).fetchall()
+    }
+    papers_by_pass = {
+        str(k): int(v)
+        for k, v in con.execute("""
+            SELECT 'P' || primary_pass, COUNT(DISTINCT cid)
+            FROM (
+                SELECT primary_pass, cid_a AS cid FROM scored_pairs
+                UNION ALL
+                SELECT primary_pass, cid_b AS cid FROM scored_pairs
+            )
+            GROUP BY 1 ORDER BY 1
+        """).fetchall()
+    }
+    papers_by_tier = {
+        str(k): int(v)
+        for k, v in con.execute("""
+            SELECT tier, COUNT(DISTINCT cid)
+            FROM (
+                SELECT tier, cid_a AS cid FROM scored_pairs
+                UNION ALL
+                SELECT tier, cid_b AS cid FROM scored_pairs
+            )
+            GROUP BY 1 ORDER BY 1
+        """).fetchall()
+    }
+
+    oa_only_pairs = _fetch_int(con, "SELECT COUNT(*) FROM scored_pairs WHERE only_via_openalex")
+    oa_only_papers = _fetch_int(
+        con,
+        """
+        SELECT COUNT(DISTINCT cid) FROM (
+            SELECT cid_a AS cid FROM scored_pairs WHERE only_via_openalex
+            UNION ALL
+            SELECT cid_b AS cid FROM scored_pairs WHERE only_via_openalex
+        )
+        """,
+    )
+    oa_only_by_cls = {
+        str(k): int(v)
+        for k, v in con.execute(
+            "SELECT cls, COUNT(*) FROM scored_pairs WHERE only_via_openalex GROUP BY 1 ORDER BY 1"
+        ).fetchall()
+    }
+    oa_only_by_mk_pair = {
+        str(k): int(v)
+        for k, v in con.execute("""
+            WITH mks AS (
+                SELECT
+                    COALESCE(NULLIF(mk_a, ''), 'unknown') AS mka,
+                    COALESCE(NULLIF(mk_b, ''), 'unknown') AS mkb
+                FROM scored_pairs
+                WHERE only_via_openalex
+            )
+            SELECT LEAST(mka, mkb) || '+' || GREATEST(mka, mkb), COUNT(*)
+            FROM mks
+            GROUP BY 1 ORDER BY 1
+        """).fetchall()
+    }
+    oa_only_by_mk_paper = {
+        str(k): int(v)
+        for k, v in con.execute("""
+            SELECT mk, COUNT(DISTINCT cid)
+            FROM (
+                SELECT COALESCE(NULLIF(mk_a, ''), 'unknown') AS mk, cid_a AS cid
+                FROM scored_pairs WHERE only_via_openalex
+                UNION ALL
+                SELECT COALESCE(NULLIF(mk_b, ''), 'unknown') AS mk, cid_b AS cid
+                FROM scored_pairs WHERE only_via_openalex
+            )
+            GROUP BY 1 ORDER BY 1
+        """).fetchall()
+    }
+
+    pass_stats_out = dict(pass_stats)
+    pass_stats_out["P5"] = {**pass_stats_out["P5"], "filtered_lsh_non_matches": p5_lsh_filtered}
+
+    links_rows = _fetch_int(con, "SELECT COUNT(*) FROM out_paper_links")
+    link_by_rel = {
+        str(k): int(v)
+        for k, v in con.execute(
+            "SELECT relation, COUNT(*) FROM out_paper_links GROUP BY 1 ORDER BY 1"
+        ).fetchall()
+    }
+    link_by_sub = {
+        str(k): int(v)
+        for k, v in con.execute(
+            "SELECT relation || ':' || subtype, COUNT(*) FROM out_paper_links GROUP BY 1 ORDER BY 1"
+        ).fetchall()
+    }
+    link_by_tier = {
+        str(k): int(v)
+        for k, v in con.execute(
+            "SELECT tier, COUNT(*) FROM out_paper_links GROUP BY 1 ORDER BY 1"
+        ).fetchall()
+    }
+
+    counts = {
+        "build_id": build_id,
+        "rule_version": rule_version,
+        "input_counts": dict(input_counts),
+        "pass_stats": pass_stats_out,
+        "dedup_pairs": {
+            "total": total_pairs,
+            "by_pass_cls": by_pass_cls,
+            "by_tier_pairs": by_tier_pairs,
+            "papers_by_pass": papers_by_pass,
+            "papers_by_tier": papers_by_tier,
+        },
+        "only_via_openalex": {
+            "total_pairs": oa_only_pairs,
+            "total_papers": oa_only_papers,
+            "by_cls": oa_only_by_cls,
+            "by_match_key_pair": oa_only_by_mk_pair,
+            "by_match_key_papers": oa_only_by_mk_paper,
+        },
+        "groups": dict(closure_stats),
+        "links": {
+            "bidirectional_rows": links_rows,
+            "unique_pairs": links_rows // 2,
+            "by_relation_rows": link_by_rel,
+            "by_subtype_rows": link_by_sub,
+            "by_tier_rows": link_by_tier,
+        },
+        "flags": dict(flag_counts),
+        "judge_sample": dict(judge_summary),
+    }
+    return counts, links_rows
 
 
 def build_counts(
@@ -2696,6 +4632,7 @@ def run_detection(options: DetectOptions) -> DetectResult:
 
     started = time.perf_counter()
     phases: dict[str, float] = {}
+    phase_peak_rss_mb: dict[str, float] = {}
     spill_peak = 0
     managed_temp: tempfile.TemporaryDirectory[str] | None = None
     duck_temp_path: pathlib.Path | None = None
@@ -2713,6 +4650,9 @@ def run_detection(options: DetectOptions) -> DetectResult:
         nonlocal spill_peak
         if duck_temp_path is not None:
             spill_peak = max(spill_peak, _dir_bytes(duck_temp_path))
+
+    def _record_phase_rss(name: str) -> None:
+        phase_peak_rss_mb[name] = round(_peak_rss_bytes() / 2**20, 2)
 
     final: pathlib.Path | None = None
     staged: pathlib.Path | None = None
@@ -2749,6 +4689,7 @@ def run_detection(options: DetectOptions) -> DetectResult:
         except ValueError as exc:
             raise DetectionRefused(f"Invalid duplicate export: {exc}") from exc
         phases["verify_export"] = round(time.perf_counter() - t0, 3)
+        _record_phase_rss("verify_export")
 
         build_id = int(export["export_id"])
         manifest_sha256 = str(export["manifest_sha256"])
@@ -2777,28 +4718,37 @@ def run_detection(options: DetectOptions) -> DetectResult:
                 guard,
                 selected_files=selected_files,
                 subset_mode=subset_mode,
+                stage_workers=options.stage_workers,
+                threads=threads,
+                temp_dir=duck_temp_path,
+                check_sample=options.check_sample,
             )
         except ValueError as exc:
             raise DetectionRefused(f"Invalid duplicate export: {exc}") from exc
+        stage_workers_used = int(guard.report.get("stage_workers", 1))
         phases["stage_papers"] = round(time.perf_counter() - t0, 3)
         _sample_spill()
+        _record_phase_rss("stage_papers")
 
         t0 = time.perf_counter()
-        pass_stats = _stage_passes(con, guard, title_gate=True)
+        pass_stats = _stage_passes(con, guard, title_gate=True, streaming=True)
         con.execute("DROP TABLE p5_keys")
         phases["blocking_passes"] = round(time.perf_counter() - t0, 3)
         _sample_spill()
+        _record_phase_rss("blocking_passes")
 
         t0 = time.perf_counter()
-        papers = _candidate_records(con, guard)
+        _materialize_candidate_papers(con, guard)
         phases["candidate_records"] = round(time.perf_counter() - t0, 3)
         _sample_spill()
+        _record_phase_rss("candidate_records")
 
         t0 = time.perf_counter()
-        scored_pairs, p5_lsh_filtered = _score_candidates(con, papers)
+        scored_pairs_count, p5_lsh_filtered = _score_candidates_streaming(con, guard)
         p5_lsh_filtered += int(guard.report.get("p5_title_misses", 0))
         phases["score_candidates"] = round(time.perf_counter() - t0, 3)
         _sample_spill()
+        _record_phase_rss("score_candidates")
 
         subset_papers = int(input_counts["papers"])
         scale_factor = (
@@ -2822,6 +4772,10 @@ def run_detection(options: DetectOptions) -> DetectResult:
             total_wall = round(time.perf_counter() - started, 3)
             phases["total"] = total_wall
             rss = _peak_rss_bytes()
+            worker_rss = max(
+                _worker_peak_rss_bytes(),
+                int(guard.report.get("worker_peak_rss_bytes", 0)),
+            )
             telemetry = DetectTelemetry(
                 phases_seconds=phases,
                 peak_rss_bytes=rss,
@@ -2832,10 +4786,13 @@ def run_detection(options: DetectOptions) -> DetectResult:
                     candidate_papers=int(guard.report.get("candidate_papers", 0)),
                     candidate_pairs_bound=int(guard.report.get("candidate_pair_bound", 0)),
                     candidate_pairs=int(guard.report.get("candidate_pairs", 0)),
-                    scored_pairs=len(scored_pairs),
+                    scored_pairs=scored_pairs_count,
                     p5_lsh_filtered=p5_lsh_filtered,
                 ),
                 subset=subset_info,
+                stage_workers=stage_workers_used,
+                phase_peak_rss_mb=phase_peak_rss_mb,
+                worker_peak_rss_bytes=worker_rss,
             )
             return DetectResult(
                 export_id=str(export["export_id"]),
@@ -2845,7 +4802,7 @@ def run_detection(options: DetectOptions) -> DetectResult:
                 papers_parts_used=papers_parts_used,
                 papers_parts_total=papers_parts_total,
                 papers=subset_papers,
-                scored_pairs=len(scored_pairs),
+                scored_pairs=scored_pairs_count,
                 filtered_lsh_non_matches=p5_lsh_filtered,
                 wall_seconds=total_wall,
                 peak_rss_bytes=rss,
@@ -2857,12 +4814,6 @@ def run_detection(options: DetectOptions) -> DetectResult:
         assert work_output_dir is not None
         prev_keeps = load_prev_keeps(con, options.prev_groups)
         room = max(guard.budget - int(guard.report.get("total_bytes_projected", 0)), 0)
-
-        def lookup(ids: list[int], keys: dict[str, set[str]]) -> dict[int, dict[str, Any]]:
-            used = int(guard.report.setdefault("release_lookup_bytes", 0))
-            found, need = _staged_keys(con, ids, keys, room - used)
-            guard.report["release_lookup_bytes"] = used + need
-            return found
 
         t0 = time.perf_counter()
         gate_config = GateConfig(
@@ -2885,126 +4836,86 @@ def run_detection(options: DetectOptions) -> DetectResult:
                         f"Release exclusions need about {charge:,} bytes to parse, more than the "
                         f"{room:,} bytes left in the Python budget"
                     )
-            gate = apply_gate(papers, scored_pairs, gate_config, _judge_record, lookup)
+            gate = _run_quality_gate_streaming(con, gate_config, guard, room)
         except (ValueError, OSError) as exc:
             raise DetectionRefused(f"Quality gate failed: {exc}") from exc
         phases["quality_gate"] = round(time.perf_counter() - t0, 3)
+        _sample_spill()
+        _record_phase_rss("quality_gate")
 
         t0 = time.perf_counter()
-        paper_groups_rows, paper_links_rows, closure_stats = build_groups_and_links(
-            papers=papers,
-            scored_pairs=scored_pairs,
+        closure_stats = _build_groups_and_links_streaming(
+            con=con,
             prev_keeps=prev_keeps,
             rule_version=options.rule_version,
             build_id=build_id,
         )
-        if options.release_exclusions is not None and options.judgments and options.human_answers:
-            gate["final_audit"] = final_audit(papers, paper_groups_rows, gate_config)
+        release_mode = bool(
+            options.manifest_sha256 is not None
+            and options.release_exclusions is not None
+            and options.judgments is not None
+            and options.human_answers is not None
+            and not subset_mode
+            and not options.check_sample
+        )
+        if release_mode:
+            hidden_cur = con.execute(
+                "SELECT corpusid, record_keep FROM out_paper_groups "
+                "WHERE is_hidden ORDER BY corpusid"
+            )
+
+            def _iter_hidden() -> Generator[tuple[int, int], None, None]:
+                while hbatch := hidden_cur.fetchmany(LOAD_BATCH):
+                    for cid_h, rk_h in hbatch:
+                        yield int(cid_h), int(rk_h)
+
+            gate["final_audit"] = final_audit_streaming(
+                _iter_hidden(),
+                lambda cids: _fetch_paper_records(con, cids),
+                gate_config,
+            )
         phases["closure"] = round(time.perf_counter() - t0, 3)
+        _sample_spill()
+        _record_phase_rss("closure")
 
         t0 = time.perf_counter()
-        pairs_out_rows = (
-            dict(p, rule_version=options.rule_version, build_id=build_id) for p in scored_pairs
-        )
-        write_parquet_via_duckdb(
-            con,
-            "out_pairs_all",
-            """
-            cid_a BIGINT, cid_b BIGINT, primary_pass UTINYINT, passes_mask UTINYINT,
-            found_p1 BOOLEAN, found_p2 BOOLEAN, found_p3 BOOLEAN, found_p4 BOOLEAN,
-            found_p5 BOOLEAN, only_via_openalex BOOLEAN, mk_a VARCHAR, mk_b VARCHAR,
-            cls VARCHAR, tier VARCHAR, subtype VARCHAR, evidence UINTEGER, hide_candidate BOOLEAN,
-            tdist DOUBLE, jacc DOUBLE, ygap INTEGER,
-            doi_same BOOLEAN, doi_conflict BOOLEAN, pub_doi_conflict BOOLEAN,
-            series_conflict BOOLEAN, front_matter BOOLEAN,
-            rule_version VARCHAR, build_id UINTEGER
+        con.execute(
+            f"""
+            COPY (
+                SELECT
+                    cid_a, cid_b, primary_pass, passes_mask,
+                    found_p1, found_p2, found_p3, found_p4, found_p5,
+                    only_via_openalex, mk_a, mk_b,
+                    cls, tier, subtype, evidence, hide_candidate,
+                    tdist, jacc, ygap,
+                    doi_same, doi_conflict, pub_doi_conflict,
+                    series_conflict, front_matter,
+                    ?::VARCHAR AS rule_version, ?::UINTEGER AS build_id
+                FROM scored_pairs
+                ORDER BY pos
+            ) TO '{sql_quote_path(work_output_dir / "pairs_all.parquet")}'
+            (FORMAT PARQUET, COMPRESSION ZSTD)
             """,
-            [
-                "cid_a",
-                "cid_b",
-                "primary_pass",
-                "passes_mask",
-                "found_p1",
-                "found_p2",
-                "found_p3",
-                "found_p4",
-                "found_p5",
-                "only_via_openalex",
-                "mk_a",
-                "mk_b",
-                "cls",
-                "tier",
-                "subtype",
-                "evidence",
-                "hide_candidate",
-                "tdist",
-                "jacc",
-                "ygap",
-                "doi_same",
-                "doi_conflict",
-                "pub_doi_conflict",
-                "series_conflict",
-                "front_matter",
-                "rule_version",
-                "build_id",
-            ],
-            pairs_out_rows,
-            work_output_dir / "pairs_all.parquet",
+            [options.rule_version, build_id],
         )
 
-        write_parquet_via_duckdb(
-            con,
-            "out_paper_groups",
+        con.execute(
+            f"""
+            COPY (SELECT * FROM out_paper_groups ORDER BY corpusid)
+            TO '{sql_quote_path(work_output_dir / "paper_groups.parquet")}'
+            (FORMAT PARQUET, COMPRESSION ZSTD)
             """
-            corpusid UBIGINT, work_group UBIGINT, record_keep UBIGINT, work_rep UBIGINT,
-            is_hidden BOOLEAN, version_kind VARCHAR, subtype VARCHAR, tier VARCHAR,
-            evidence UINTEGER, n_listings USMALLINT, n_versions USMALLINT,
-            group_retracted BOOLEAN, rule_version VARCHAR, build_id UINTEGER
-            """,
-            [
-                "corpusid",
-                "work_group",
-                "record_keep",
-                "work_rep",
-                "is_hidden",
-                "version_kind",
-                "subtype",
-                "tier",
-                "evidence",
-                "n_listings",
-                "n_versions",
-                "group_retracted",
-                "rule_version",
-                "build_id",
-            ],
-            paper_groups_rows,
-            work_output_dir / "paper_groups.parquet",
         )
 
-        write_parquet_via_duckdb(
-            con,
-            "out_paper_links",
+        con.execute(
+            f"""
+            COPY out_paper_links
+            TO '{sql_quote_path(work_output_dir / "paper_links.parquet")}'
+            (FORMAT PARQUET, COMPRESSION ZSTD)
             """
-            corpusid UBIGINT, other_corpusid UBIGINT, relation VARCHAR, subtype VARCHAR,
-            is_source BOOLEAN, tier VARCHAR, evidence UINTEGER,
-            rule_version VARCHAR, build_id UINTEGER
-            """,
-            [
-                "corpusid",
-                "other_corpusid",
-                "relation",
-                "subtype",
-                "is_source",
-                "tier",
-                "evidence",
-                "rule_version",
-                "build_id",
-            ],
-            paper_links_rows,
-            work_output_dir / "paper_links.parquet",
         )
 
-        _stage_flags(con, papers, scored_pairs, options.rule_version, build_id)
+        _stage_flags_from_db(con, options.rule_version, build_id)
         con.execute(
             "COPY out_paper_flags TO ? (FORMAT PARQUET, COMPRESSION ZSTD)",
             [str(work_output_dir / "paper_flags.parquet")],
@@ -3031,16 +4942,32 @@ def run_detection(options: DetectOptions) -> DetectResult:
             "unique_series": unique_series,
         }
 
-        judge_summary = write_judge_sample(
-            papers, scored_pairs, work_output_dir, options.sample_seed
+        judge_summary = _write_judge_sample_streaming(con, work_output_dir, options.sample_seed)
+        counts, paper_links_count = _build_counts_from_db(
+            con=con,
+            build_id=build_id,
+            rule_version=options.rule_version,
+            input_counts=input_counts,
+            pass_stats=pass_stats,
+            p5_lsh_filtered=p5_lsh_filtered,
+            closure_stats=closure_stats,
+            flag_counts=flag_counts,
+            judge_summary=judge_summary,
         )
         phases["write_outputs"] = round(time.perf_counter() - t0, 3)
         _sample_spill()
+        _record_phase_rss("write_outputs")
+
         spill_end = _dir_bytes(duck_temp_path)
         spill_peak = max(spill_peak, spill_end)
         total_wall = round(time.perf_counter() - started, 3)
         phases["total"] = total_wall
         rss = _peak_rss_bytes()
+        worker_rss = max(
+            _worker_peak_rss_bytes(),
+            int(guard.report.get("worker_peak_rss_bytes", 0)),
+        )
+        paper_groups_count = int(closure_stats["paper_groups_rows"])
 
         telemetry = DetectTelemetry(
             phases_seconds=phases,
@@ -3052,29 +4979,51 @@ def run_detection(options: DetectOptions) -> DetectResult:
                 candidate_papers=int(guard.report.get("candidate_papers", 0)),
                 candidate_pairs_bound=int(guard.report.get("candidate_pair_bound", 0)),
                 candidate_pairs=int(guard.report.get("candidate_pairs", 0)),
-                scored_pairs=len(scored_pairs),
+                scored_pairs=scored_pairs_count,
                 p5_lsh_filtered=p5_lsh_filtered,
                 hidden_records=int(closure_stats["hidden_records"]),
                 work_groups=int(closure_stats["work_groups"]),
-                links_rows=len(paper_links_rows),
+                links_rows=paper_links_count,
                 flags_rows=total_flags,
             ),
             subset=subset_info,
+            stage_workers=stage_workers_used,
+            phase_peak_rss_mb=phase_peak_rss_mb,
+            worker_peak_rss_bytes=worker_rss,
         )
 
-        counts = build_counts(
-            build_id=build_id,
-            rule_version=options.rule_version,
-            input_counts=input_counts,
-            pass_stats=pass_stats,
-            p5_lsh_filtered=p5_lsh_filtered,
-            scored_pairs=scored_pairs,
-            closure_stats=closure_stats,
-            paper_links_rows=paper_links_rows,
-            flag_counts=flag_counts,
-            judge_summary=judge_summary,
+        output_sha256: dict[str, str] = {
+            name: _file_sha256(work_output_dir / name)
+            for name in (
+                "pairs_all.parquet",
+                "paper_groups.parquet",
+                "paper_links.parquet",
+                "paper_flags.parquet",
+            )
+        }
+        final_items_path = work_output_dir / "final_items.json"
+        if "final_audit" in gate and final_items_path.is_file():
+            output_sha256["final_items.json"] = _file_sha256(final_items_path)
+
+        strata_obj: object = gate.get("strata")
+        any_stratum_passed = isinstance(strata_obj, Mapping) and any(
+            isinstance(entry, Mapping) and cast(Mapping[str, object], entry).get("passed") is True
+            for entry in cast(Mapping[str, object], strata_obj).values()
         )
+        human_required = int(gate.get("human_required", 0))
+        human_answered = int(gate.get("human_answered", 0))
+        human_complete = human_required > 0 and human_answered == human_required
+
         export_summary = {k: v for k, v in export.items() if k != "selected_files"}
+        counts["release_ready"] = bool(
+            release_mode
+            and not subset_mode
+            and not options.check_sample
+            and "final_audit" in gate
+            and human_complete
+            and any_stratum_passed
+        )
+        counts["output_sha256"] = output_sha256
         counts["export"] = export_summary
         counts["memory_preflight"] = guard.report
         counts["quality_gate"] = gate
@@ -3082,15 +5031,16 @@ def run_detection(options: DetectOptions) -> DetectResult:
         (work_output_dir / "counts.json").write_text(json.dumps(counts, indent=2), encoding="utf-8")
 
         log.info(
-            "[ok-dup-v2] build_id=%s rule_version=%s subset=%s papers=%s pairs=%s "
+            "[ok-dup-v2] build_id=%s rule_version=%s subset=%s workers=%s papers=%s pairs=%s "
             "groups_rows=%s links_rows=%s flags_rows=%s wall_s=%.2f rss_mib=%.1f spill_mib=%.1f",
             build_id,
             options.rule_version,
             subset_mode,
+            stage_workers_used,
             subset_papers,
-            len(scored_pairs),
-            len(paper_groups_rows),
-            len(paper_links_rows),
+            scored_pairs_count,
+            paper_groups_count,
+            paper_links_count,
             total_flags,
             total_wall,
             rss / 2**20,
@@ -3110,10 +5060,10 @@ def run_detection(options: DetectOptions) -> DetectResult:
             papers_parts_used=papers_parts_used,
             papers_parts_total=papers_parts_total,
             papers=subset_papers,
-            scored_pairs=len(scored_pairs),
+            scored_pairs=scored_pairs_count,
             filtered_lsh_non_matches=p5_lsh_filtered,
-            paper_groups_rows=len(paper_groups_rows),
-            paper_links_rows=len(paper_links_rows),
+            paper_groups_rows=paper_groups_count,
+            paper_links_rows=paper_links_count,
             paper_flags_rows=total_flags,
             hidden_records=int(closure_stats["hidden_records"]),
             wall_seconds=total_wall,
