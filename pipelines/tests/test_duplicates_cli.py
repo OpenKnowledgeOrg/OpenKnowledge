@@ -17,9 +17,14 @@ import pytest
 from click.testing import CliRunner
 
 from openknowledge_contracts.manifests import ObjectPath
-from openknowledge_core.duplicates import DuplicateBatchDetection
-from openknowledge_pipelines import bootstrap, cli
-from openknowledge_pipelines.settings import CommonSettings
+from openknowledge_core.duplicates import (
+    DuplicateBatchDetection,
+    DuplicatePublishService,
+    PublishedTable,
+    PublishPlan,
+)
+from openknowledge_pipelines import admission, bootstrap, cli, deployments
+from openknowledge_pipelines.settings import CommonSettings, DuplicatesPublishSettings
 from tests.fakes.ports import FakeStore, crc32c_b64
 
 TITLE_A = "Adaptive finite element methods for nonlinear elliptic equations"
@@ -388,3 +393,218 @@ def test_cli_detect_spec_prints_spot_highmem_batch_job_without_submitting() -> N
     cmds = task["runnables"][0]["container"]["commands"]
     assert cmds[:3] == ["okp", "duplicates", "detect-batch"]
     assert "--max-papers-parts" in cmds and "2" in cmds
+
+
+def _make_publish_dir(
+    root: Path,
+    *,
+    stage1_passed: bool = True,
+    stage2_passed: bool = True,
+    answers_filename: str = "final_answers.jsonl",
+) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    output_sha256: dict[str, str] = {}
+    for name in ("paper_groups.parquet", "paper_links.parquet", "paper_flags.parquet"):
+        path = root / name
+        path.write_bytes(b"PAR1DATAxxxx" + name.encode() + b"PAR1")
+        output_sha256[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    manifest_sha = "a" * 64
+    decision_sha = "b" * 64
+    excl_sha = "c" * 64
+    sample_seed = 20261207
+    sampled = 200
+    seed = f"final-v1/{manifest_sha}/v2.2/{sample_seed}"
+    decision_bytes = bytes.fromhex(decision_sha)
+    items: list[dict[str, object]] = []
+    pids: list[str] = []
+    for idx in range(1, sampled + 1):
+        cid_a, cid_b = idx * 2, idx * 2 + 1
+        rank = hashlib.sha256(f"{seed}/{cid_a}/{cid_b}".encode()).digest()
+        pid = hashlib.sha256(decision_bytes + rank).hexdigest()[:24]
+        pids.append(pid)
+        items.append(
+            {
+                "idx": idx,
+                "pid": pid,
+                "bucket": "final",
+                "reveal": None,
+                "paper_a": {"corpusid": cid_a},
+                "paper_b": {"corpusid": cid_b},
+            }
+        )
+    final_items_path = root / "final_items.json"
+    final_items_path.write_text(json.dumps(items), encoding="utf-8")
+    output_sha256["final_items.json"] = hashlib.sha256(final_items_path.read_bytes()).hexdigest()
+
+    answers_path = root / answers_filename
+    answers_path.write_text(
+        "".join(json.dumps({"pid": pid, "label": "same_record"}) + "\n" for pid in pids),
+        encoding="utf-8",
+    )
+    answers_sha = hashlib.sha256(answers_path.read_bytes()).hexdigest()
+
+    (root / "counts.json").write_text(
+        json.dumps(
+            {
+                "build_id": 20261207,
+                "rule_version": "v2.2",
+                "release_ready": True,
+                "output_sha256": output_sha256,
+                "export": {
+                    "export_id": "20261207",
+                    "manifest_sha256": manifest_sha,
+                    "subset_mode": False,
+                },
+                "groups": {"paper_groups_rows": 400, "hidden_records": 200},
+                "links": {"bidirectional_rows": 6},
+                "flags": {"total_rows": 2},
+                "quality_gate": {
+                    "release_exclusions_sha256": excl_sha,
+                    "sample_seed": sample_seed,
+                    "strata": {"P1": {"passed": True}, "P2": {"passed": False}},
+                    "final_audit": {
+                        "decision_sha256": decision_sha,
+                        "sampled": sampled,
+                        "independent_review_required": True,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (root / "gate_report.json").write_text(
+        json.dumps(
+            {
+                "export_id": "20261207",
+                "build_id": 20261207,
+                "rule_version": "v2.2",
+                "manifest_sha256": manifest_sha,
+                "stage1_passed": stage1_passed,
+                "stage2_passed": stage2_passed,
+                "approved_hide_passes": ["P1"],
+                "decision_sha256": decision_sha,
+                "final_audit_answers_sha256": answers_sha,
+                "paper_groups_rows": 400,
+                "paper_links_rows": 6,
+                "paper_flags_rows": 2,
+                "hidden_records": 200,
+                "release_exclusions_sha256": excl_sha,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return root
+
+
+def test_cli_publish_defaults_to_dry_run_and_enforces_audit_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = CliRunner()
+
+    # 1. Default --dry-run succeeds without ClickHouse credentials or Prefect load lock
+    good = _make_publish_dir(tmp_path / "good")
+    res_dry = runner.invoke(
+        cli.main, ["duplicates", "publish", "--source-dir", str(good), "--export-id", "20261207"]
+    )
+    assert res_dry.exit_code == 0, res_dry.output
+    body = json.loads(res_dry.output)
+    assert body["dry_run"] is True
+    assert body["applied"] is False
+    assert [t["staging_table"] for t in body["plan"]["tables"]] == [
+        "paper_groups__stage_20261207",
+        "paper_links__stage_20261207",
+        "paper_flags__stage_20261207",
+    ]
+
+    # 1b. --final-audit-answers allows pointing to an explicit Stage 2 answers path
+    custom = _make_publish_dir(tmp_path / "custom", answers_filename="audit_b.jsonl")
+    res_custom = runner.invoke(
+        cli.main,
+        [
+            "duplicates",
+            "publish",
+            "--source-dir",
+            str(custom),
+            "--final-audit-answers",
+            str(custom / "audit_b.jsonl"),
+        ],
+    )
+    assert res_custom.exit_code == 0, res_custom.output
+
+    # 2. Failed Stage 2 gate is refused with exit code 1
+    bad = _make_publish_dir(tmp_path / "bad", stage2_passed=False)
+    res_bad = runner.invoke(cli.main, ["duplicates", "publish", "--source-dir", str(bad)])
+    assert res_bad.exit_code == 1
+    assert "stage2_passed is False" in res_bad.output
+
+    # 3. --apply executes ClickHouse publisher adapter through _run_load (holds LOAD_LIMIT)
+    applied_plans: list[PublishPlan] = []
+    events: list[str] = []
+
+    class _FakePort:
+        async def publish(self, plan: PublishPlan) -> tuple[PublishedTable, ...]:
+            events.append("publish")
+            applied_plans.append(plan)
+            return tuple(
+                PublishedTable(
+                    table=spec.table,
+                    staging_table=spec.staging_table,
+                    loaded_rows=spec.expected_rows,
+                    live_rows=spec.expected_rows,
+                    table_uuid=UUID(int=i),
+                    projections_materialized=spec.materialize_projections,
+                )
+                for i, spec in enumerate(plan.tables, 1)
+            )
+
+    def fake_require_managed(limits: tuple[str, ...]) -> None:
+        assert limits == (deployments.LOAD_LIMIT,)
+        events.append("require_managed")
+
+    @asynccontextmanager
+    async def fake_loader(*, wait: bool = True) -> AsyncGenerator[None, None]:
+        assert wait is False
+        events.append("load_limit_acquired")
+        try:
+            yield
+        finally:
+            events.append("load_limit_released")
+
+    @asynccontextmanager
+    async def fake_open(
+        _settings: DuplicatesPublishSettings,
+    ) -> AsyncGenerator[DuplicatePublishService, None]:
+        yield DuplicatePublishService(_FakePort())
+
+    @asynccontextmanager
+    async def noop_admission(**_kwargs: object) -> AsyncGenerator[None, None]:
+        events.append("admission_acquired")
+        yield
+
+    monkeypatch.setattr(cli, "_require_managed_server", fake_require_managed)
+    monkeypatch.setattr(deployments, "one_clickhouse_loader", fake_loader)
+    monkeypatch.setattr(bootstrap, "open_duplicate_publish", fake_open)
+    monkeypatch.setattr(admission, "execution", noop_admission)
+
+    res_apply = runner.invoke(
+        cli.main,
+        ["duplicates", "publish", "--source-dir", str(good), "--apply"],
+        env={
+            "OKP_CLICKHOUSE_URL": "http://127.0.0.1:8123",
+            "CLICKHOUSE_PASSWORD": "test",
+        },
+    )
+    assert res_apply.exit_code == 0, res_apply.output
+    applied_body = json.loads(res_apply.output)
+    assert applied_body["dry_run"] is False
+    assert applied_body["applied"] is True
+    assert len(applied_plans) == 1
+    assert [t["live_rows"] for t in applied_body["published"]] == [400, 6, 2]
+    assert events == [
+        "require_managed",
+        "load_limit_acquired",
+        "admission_acquired",
+        "publish",
+        "load_limit_released",
+    ]

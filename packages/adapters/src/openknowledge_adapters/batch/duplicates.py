@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, PositiveFloat, PositiveInt
 
 from openknowledge_adapters.batch.config import BatchConfig
 from openknowledge_adapters.batch.jobs import ENDED, CloudBatchJobs
-from openknowledge_core.duplicates.models import DETECT_FAMILY, DetectJob
+from openknowledge_core.duplicates.models import DETECT_FAMILY, DetectJob, DetectMachineType
 from openknowledge_core.ingestion.errors import BatchRejected
 
 # Batch's exit code for a task whose Spot VM was preempted.
@@ -29,8 +29,8 @@ class DetectBatchConfig(BaseModel):
     subnetwork: str
     image_repository: str
     """The pipelines image's repository; each job names its digest."""
-    machine_type: str = "n2-highmem-16"
-    """128 GB RAM default for full-corpus DuckDB detection."""
+    machine_type: DetectMachineType = "n2-highmem-16"
+    """128 GB RAM default for full-corpus DuckDB detection; restricted to approved highmem types."""
     provisioning_model: Literal["SPOT", "STANDARD"] = "SPOT"
     max_run_seconds: PositiveInt = 12 * 60 * 60
     max_retries: Annotated[int, Field(ge=0, le=10)] = 3

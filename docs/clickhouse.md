@@ -135,6 +135,68 @@ It needs `OKP_CLICKHOUSE_URL`, `CLICKHOUSE_PASSWORD` and `OKP_DUPLICATES_BUCKET`
 control VM's service account must create, read and overwrite objects under `duplicates/` in
 that bucket. Infra grants none of this yet.
 
+## Duplicate detection outputs and publication
+
+Migration `00054_create_duplicate_tables.sql` adds the three immutable duplicate-detection tables
+consumed by the reader and API:
+- `paper_groups` (`ORDER BY corpusid`, with `PROJECTION by_work (SELECT * ORDER BY (work_group, corpusid))` for fast work-group expansion without a full scan)
+- `paper_links` (`ORDER BY (corpusid, relation, other_corpusid)`)
+- `paper_flags` (`ORDER BY corpusid`)
+
+Publishing a verified detection build is strictly audit-gated and defaults to dry-run:
+
+```sh
+# 1. Dry-run (default): validates gate_report.json, counts.json, Stage 2 final-audit answers,
+#    release_ready, and Parquet SHA-256 digests without touching ClickHouse.
+uv run okp duplicates publish --source-dir /path/to/build --export-id 20261207
+
+# 2. Live publish: acquires the shared Prefect `clickhouse` load limit and admission slot,
+#    streams Parquet files into __stage_<export_id> tables, verifies row counts and invariants,
+#    synchronously materializes PROJECTION by_work, and swaps each table via EXCHANGE TABLES.
+uv run okp duplicates publish --source-dir /path/to/build --export-id 20261207 --apply
+```
+
+Before touching ClickHouse, `DuplicatePublishService` refuses unless `counts.json` sets
+`release_ready: true`, every Parquet file (and `final_items.json` when rows are hidden) matches its
+lowercase SHA-256 in `counts.output_sha256`, both `stage1_passed` and `stage2_passed` are true,
+approved hiding passes match `counts.json`, and (whenever `hidden_records > 0`)
+`release_exclusions_sha256` and `decision_sha256` match, `final_items.json` matches
+`min(300, hidden_records)` items with cryptographically verified `pid`s, and the independent
+Stage 2 answers JSONL (`--final-audit-answers`, defaulting to `<source-dir>/final_answers.jsonl`)
+matches `final_audit_answers_sha256`, is 100% complete, and achieves a 95% Wilson lower bound of at
+least `0.98` on `same_record` (requiring at least 189/189 `same_record` at zero misses, or 299/300
+at one miss).
+
+`--apply` runs under the shared `clickhouse` concurrency limit (same as S2 and OpenAlex loads) so
+no concurrent load or second publish can race on staging tables. Each table swap uses per-table
+atomic `EXCHANGE TABLES`; readers (`ClickHouseMemberships`) verify table UUIDs and row counts before
+and after every query and reject mixed builds mid-swap. Before any `EXCHANGE TABLES`,
+`ClickHouseDuplicatePublisher` refuses if live tables hold mixed `build_id`s or if a non-empty
+target `__stage_<export_id>` table already exists, snapshots all live and staging UUIDs from
+`system.tables`, and verifies post-swap UUIDs and exact row counts inside the same rollback-protected
+block. On any error, rollback reconciles actual state from `system.tables` by UUID, reverses only
+tables that actually swapped, and never drops any staging table holding a pre-swap live UUID (or any
+staging table after an uncertain transport error on `EXCHANGE`, so an in-flight server swap can
+never race with `DROP`). Non-empty stale `__stage_*` tables are also preserved for inspection rather
+than auto-dropped. ClickHouse 26.8 requires `GRANT SELECT ON system.mutations` on the publish user
+in addition to `ALL ON openknowledge.*` (matching the export user grant above).
+
+If an interrupted swap leaves preserved `__stage_<export_id>` tables behind, inspect UUIDs and
+build IDs before manually completing rollback and cleanup:
+
+```sql
+SELECT name, uuid, total_rows
+FROM system.tables
+WHERE database = currentDatabase()
+  AND (name IN ('paper_groups', 'paper_links', 'paper_flags') OR name LIKE '%\_\_stage\_%')
+ORDER BY name;
+
+-- If a table is still swapped to the failed build, swap it back:
+EXCHANGE TABLES paper_groups AND paper_groups__stage_<export_id>;
+-- Once all three live tables agree on the desired build_id, drop the leftover staging tables:
+DROP TABLE paper_groups__stage_<export_id> SYNC;
+```
+
 ## Serving, diffs and lineage
 
 `tests/test_load_e2e.py` runs it against ClickHouse and a fake GCS in Docker.

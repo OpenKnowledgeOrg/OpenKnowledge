@@ -1,4 +1,4 @@
-"""Duplicate detection inputs, rules, quality gate, verified projection, and evidence badges."""
+"""Duplicate detection: inputs, rules, quality gate, Batch, publication and evidence."""
 
 from openknowledge_core.duplicates.commands import (
     DetectBatch,
@@ -6,12 +6,15 @@ from openknowledge_core.duplicates.commands import (
     DetectResult,
     ExportDuplicateInputs,
     ExportResult,
+    PublishDuplicates,
+    PublishResult,
 )
 from openknowledge_core.duplicates.detect_service import DuplicateBatchDetection
 from openknowledge_core.duplicates.errors import (
     DetectionMemoryError,
     DetectionRefused,
     ExportRefused,
+    PublishRefused,
 )
 from openknowledge_core.duplicates.evidence import (
     EV_AUTHOR_CONFLICT,
@@ -49,37 +52,49 @@ from openknowledge_core.duplicates.evidence import (
     decode_evidence,
 )
 from openknowledge_core.duplicates.models import (
+    ALLOWED_DETECT_MACHINE_TYPES,
     DATASETS,
     DEFAULT_RULE_VERSION,
     DEFAULT_SAMPLE_SEED,
     DETECT_FAMILY,
+    DUPLICATE_TABLES,
     OUTPUT_PREFIX,
     PREFIX,
     DetectCandidateCounts,
     DetectJob,
+    DetectMachineType,
     DetectOptions,
     DetectPaths,
     DetectSubsetInfo,
     DetectTelemetry,
+    DuplicateTableName,
     ExportDataset,
     ExportFile,
     ExportManifest,
     KeyRange,
     LiveTable,
+    PublishedTable,
+    PublishGateEvidence,
+    PublishPlan,
+    TablePublishSpec,
     default_output_tag,
     key_ranges,
+    safe_stage_suffix,
     select_subset_parts,
 )
 from openknowledge_core.duplicates.ports import (
     DetectJobs,
     DuplicateDetector,
+    DuplicatePublishPort,
     ExportSource,
     ExportStore,
 )
 from openknowledge_core.duplicates.projection import Groups, Membership
+from openknowledge_core.duplicates.publish_service import DuplicatePublishService
 from openknowledge_core.duplicates.service import DuplicateInputExport
 
 __all__ = [
+    "ALLOWED_DETECT_MACHINE_TYPES",
     "DATASETS",
     "DEFAULT_RULE_VERSION",
     "DEFAULT_SAMPLE_SEED",
@@ -108,6 +123,7 @@ __all__ = [
     "EV_VENUE_MATCH",
     "EV_YEAR_MATCH",
     "EVIDENCE_SCHEMA_VERSION",
+    "DUPLICATE_TABLES",
     "OUTPUT_PREFIX",
     "POPULATED_EVIDENCE_BITS",
     "PREFIX",
@@ -118,6 +134,7 @@ __all__ = [
     "DetectDuplicates",
     "DetectJob",
     "DetectJobs",
+    "DetectMachineType",
     "DetectOptions",
     "DetectPaths",
     "DetectResult",
@@ -133,6 +150,9 @@ __all__ = [
     "EvidenceScope",
     "EvidenceSummary",
     "EvidenceSummaryScope",
+    "DuplicatePublishPort",
+    "DuplicatePublishService",
+    "DuplicateTableName",
     "ExportDataset",
     "ExportDuplicateInputs",
     "ExportFile",
@@ -146,7 +166,15 @@ __all__ = [
     "LiveTable",
     "Membership",
     "decode_evidence",
+    "PublishDuplicates",
+    "PublishGateEvidence",
+    "PublishPlan",
+    "PublishRefused",
+    "PublishResult",
+    "PublishedTable",
+    "TablePublishSpec",
     "default_output_tag",
     "key_ranges",
+    "safe_stage_suffix",
     "select_subset_parts",
 ]

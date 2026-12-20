@@ -39,6 +39,9 @@ DERIVED = {
     "paper_abstract_best",
     "paper_abstract_best_invalidations",
     "paper_embedding_locations",
+    "paper_groups",
+    "paper_links",
+    "paper_flags",
 }
 
 

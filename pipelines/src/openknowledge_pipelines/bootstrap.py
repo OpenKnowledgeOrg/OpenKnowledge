@@ -18,9 +18,11 @@ from openknowledge_contracts.sources import SOURCES
 from openknowledge_core.duplicates import (
     DetectJob,
     DetectJobs,
+    DetectMachineType,
     DuplicateBatchDetection,
     DuplicateDetector,
     DuplicateInputExport,
+    DuplicatePublishService,
 )
 from openknowledge_core.embedding_runs import (
     RUNS,
@@ -63,6 +65,7 @@ from openknowledge_pipelines.settings import (
     CommonSettings,
     DetectBatchSettings,
     DuplicatesExportSettings,
+    DuplicatesPublishSettings,
     EmbedBatchSettings,
     EmbedExportSettings,
     LoadSettings,
@@ -75,6 +78,7 @@ from openknowledge_pipelines.settings import (
 )
 
 if TYPE_CHECKING:
+    from openknowledge_pipelines.flows.duplicates_detect import DuplicatesDetectFlow
     from openknowledge_pipelines.flows.s2_batch_download import S2BatchDownloadFlows
     from openknowledge_pipelines.flows.s2_download import S2DownloadFlow
     from openknowledge_pipelines.flows.s2_load import S2LoadFlows
@@ -571,7 +575,17 @@ async def open_duplicate_batch_detection(
         yield DuplicateBatchDetection(store=store, detector=open_duplicate_detector())
 
 
-def _detect_batch(settings: DetectBatchSettings) -> batch.DetectBatchConfig:
+def _detect_batch(
+    settings: DetectBatchSettings,
+    *,
+    machine_type: DetectMachineType | None = None,
+    spot: bool | None = None,
+) -> batch.DetectBatchConfig:
+    provisioning = (
+        ("SPOT" if spot else "STANDARD")
+        if spot is not None
+        else settings.detect_batch_provisioning_model
+    )
     return batch.DetectBatchConfig(
         project=settings.batch_project,
         region=settings.batch_region,
@@ -579,8 +593,8 @@ def _detect_batch(settings: DetectBatchSettings) -> batch.DetectBatchConfig:
         network=settings.batch_network,
         subnetwork=settings.detect_batch_subnetwork,
         image_repository=settings.detect_batch_image_repository,
-        machine_type=settings.detect_batch_machine_type,
-        provisioning_model=settings.detect_batch_provisioning_model,
+        machine_type=machine_type or settings.detect_batch_machine_type,
+        provisioning_model=provisioning,
         max_run_seconds=settings.detect_batch_max_run_seconds,
         max_retries=settings.detect_batch_max_retries,
         boot_disk_gb=settings.detect_batch_boot_disk_gb,
@@ -589,15 +603,60 @@ def _detect_batch(settings: DetectBatchSettings) -> batch.DetectBatchConfig:
     )
 
 
-def build_detect_spec(settings: DetectBatchSettings, job: DetectJob) -> tuple[str, dict[str, Any]]:
-    config = _detect_batch(settings)
+def build_detect_spec(
+    settings: DetectBatchSettings,
+    job: DetectJob,
+    *,
+    machine_type: DetectMachineType | None = None,
+    spot: bool | None = None,
+) -> tuple[str, dict[str, Any]]:
+    config = _detect_batch(settings, machine_type=machine_type, spot=spot)
     return batch.detect_job_id(job), batch.detect_spec(config, job)
 
 
 @asynccontextmanager
-async def open_detect_jobs(settings: DetectBatchSettings) -> AsyncGenerator[DetectJobs, None]:
-    async with batch.connect_detect(_detect_batch(settings)) as jobs:
+async def open_detect_jobs(
+    settings: DetectBatchSettings,
+    *,
+    machine_type: DetectMachineType | None = None,
+    spot: bool | None = None,
+) -> AsyncGenerator[DetectJobs, None]:
+    async with batch.connect_detect(
+        _detect_batch(settings, machine_type=machine_type, spot=spot)
+    ) as jobs:
         yield jobs
+
+
+def duplicates_detect_flow(
+    jobs: DetectJobs | None,
+    settings: DetectBatchSettings,
+    *,
+    machine_type: DetectMachineType | None = None,
+    spot: bool | None = None,
+) -> DuplicatesDetectFlow:
+    from openknowledge_pipelines.flows.duplicates_detect import (
+        duplicates_detect_flow as build_flow,
+    )
+
+    return build_flow(
+        jobs,
+        partial(build_detect_spec, settings, machine_type=machine_type, spot=spot),
+        task_retries=settings.task_retries,
+        retry_delay_seconds=settings.task_retry_delay_seconds,
+    )
+
+
+def open_duplicate_publish_dry_run() -> DuplicatePublishService:
+    """Dry-run publisher validating gate reports and Parquet files without ClickHouse."""
+    return DuplicatePublishService()
+
+
+@asynccontextmanager
+async def open_duplicate_publish(
+    settings: DuplicatesPublishSettings,
+) -> AsyncGenerator[DuplicatePublishService, None]:
+    async with clickhouse.connect(_clickhouse(settings, settings.clickhouse_timeout_seconds)) as ch:
+        yield DuplicatePublishService(ch.duplicate_publisher)
 
 
 def _embed_limits(settings: EmbedExportSettings) -> clickhouse.ExportLimits:

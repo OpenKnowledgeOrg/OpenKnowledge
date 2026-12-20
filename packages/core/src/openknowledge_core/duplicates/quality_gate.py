@@ -51,27 +51,43 @@ def wilson(k: int, n: int, z: float = 1.959963984540054) -> list[float]:
     return [max(0.0, c - h), min(1.0, c + h)]
 
 
-def read_labels(path: Path | None, expected: set[str], *, human: bool = False) -> dict[str, str]:
+def wilson_low(k: int, n: int, z: float = 1.959963984540054) -> float:
+    """Lower bound of the two-sided 95% Wilson score interval."""
+    return wilson(k, n, z)[0]
+
+
+def read_labels_from_text(
+    text: str,
+    expected: set[str],
+    *,
+    human: bool = False,
+    source: str = "<memory>",
+) -> dict[str, str]:
     labels: dict[str, str] = {}
-    if path is None:
-        return labels
-    with path.open(encoding="utf-8") as fh:
-        for i, line in enumerate(fh, 1):
-            try:
-                row = json.loads(line)
-                key = row["pid" if human else "qid"]
-                label = row["label"]
-                if not isinstance(key, str) or not isinstance(label, str):
-                    raise TypeError("review ID and label must be strings")
-                if key not in expected or label not in LABELS:
-                    raise ValueError("unknown review ID or label")
-                if key in labels and not human:
-                    raise ValueError("duplicate judgment")
-                # The human review server appends corrections. Only the latest counts.
-                labels[key] = label
-            except (KeyError, TypeError, ValueError) as exc:
-                raise ValueError(f"{path}:{i}: invalid review ({exc})") from exc
+    for i, line in enumerate(text.splitlines(), 1):
+        try:
+            row = json.loads(line)
+            key = row["pid" if human else "qid"]
+            label = row["label"]
+            if not isinstance(key, str) or not isinstance(label, str):
+                raise TypeError("review ID and label must be strings")
+            if key not in expected or label not in LABELS:
+                raise ValueError("unknown review ID or label")
+            if key in labels and not human:
+                raise ValueError("duplicate judgment")
+            # The human review server appends corrections. Only the latest counts.
+            labels[key] = label
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"{source}:{i}: invalid review ({exc})") from exc
     return labels
+
+
+def read_labels(path: Path | None, expected: set[str], *, human: bool = False) -> dict[str, str]:
+    if path is None:
+        return {}
+    return read_labels_from_text(
+        path.read_text(encoding="utf-8"), expected, human=human, source=str(path)
+    )
 
 
 def review_paper(rec: Mapping[str, Any]) -> dict[str, Any]:

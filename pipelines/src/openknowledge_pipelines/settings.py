@@ -15,6 +15,7 @@ from pydantic import (
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from openknowledge_contracts.manifests import BucketName, ImageDigest
+from openknowledge_core.duplicates import DetectMachineType
 from openknowledge_core.ingestion.coordinator import SyncCommand
 from openknowledge_core.ingestion.models import ApiKey
 
@@ -73,6 +74,8 @@ class DuplicatesExportSettings(ClickHouseSettings):
 class DetectBatchSettings(CommonSettings):
     """Cloud Batch job settings for duplicate detection."""
 
+    duplicates_bucket: BucketName | None = None
+    """Default curated bucket holding ``duplicates/input/`` and ``duplicates/output/``."""
     batch_project: str
     batch_region: str
     batch_network: str
@@ -81,8 +84,8 @@ class DetectBatchSettings(CommonSettings):
     """A subnet with NAT: tasks run without external IPs."""
     detect_batch_image_repository: str
     """The pipelines image's repository; each job names its digest."""
-    detect_batch_machine_type: str = "n2-highmem-16"
-    """128 GB RAM default for full-corpus DuckDB detection."""
+    detect_batch_machine_type: DetectMachineType = "n2-highmem-16"
+    """128 GB RAM default for full-corpus DuckDB detection; restricted to approved highmem types."""
     detect_batch_provisioning_model: Literal["SPOT", "STANDARD"] = "SPOT"
     detect_batch_max_run_seconds: PositiveInt = 12 * 60 * 60
     detect_batch_max_retries: int = Field(3, ge=0, le=10)
@@ -91,6 +94,12 @@ class DetectBatchSettings(CommonSettings):
     detect_batch_scratch_disk_gb: PositiveInt = 500
     """Attached pd-balanced scratch disk for staged Parquet inputs, DuckDB spill, and outputs."""
     detect_batch_scratch_mount_path: str = "/mnt/disks/scratch"
+
+
+class DuplicatesPublishSettings(ClickHouseSettings):
+    """``okp duplicates publish --apply``: stage, verify, and exchange duplicate tables."""
+
+    clickhouse_timeout_seconds: PositiveFloat = 3600.0
 
 
 class EmbedExportSettings(ClickHouseSettings):

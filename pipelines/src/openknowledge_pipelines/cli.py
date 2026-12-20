@@ -22,6 +22,7 @@ from openknowledge_core.duplicates import (
     DetectBatch,
     DetectDuplicates,
     DetectJob,
+    PublishDuplicates,
 )
 from openknowledge_core.embedding_runs import (
     RUNS,
@@ -62,6 +63,7 @@ from openknowledge_pipelines.settings import (
     ClickHouseSettings,
     CommonSettings,
     DetectBatchSettings,
+    DuplicatesPublishSettings,
     EmbedBatchSettings,
     EmbedExportSettings,
     LoadSettings,
@@ -1335,6 +1337,76 @@ def duplicates_detect_spec(
     settings = _settings(DetectBatchSettings)
     job_id, spec = bootstrap.build_detect_spec(settings, job)
     click.echo(json.dumps({"job_id": job_id, "spec": spec}, indent=2))
+
+
+@duplicates.command(
+    "publish",
+    help=(
+        "Audit-gated ClickHouse publication for duplicate tables. Defaults to --dry-run; "
+        "pass --apply to stage, verify, materialize projections, and EXCHANGE TABLES."
+    ),
+)
+@click.option(
+    "--source-dir",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    required=True,
+    help="Directory holding counts.json, paper_groups/links/flags Parquet files, and gate report.",
+)
+@click.option(
+    "--gate-report",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Path to audited gate_report.json (defaults to <source-dir>/gate_report.json).",
+)
+@click.option(
+    "--final-audit-answers",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help=(
+        "Path to Stage 2 independent human audit answers JSONL "
+        "(defaults to <source-dir>/final_answers.jsonl)."
+    ),
+)
+@click.option(
+    "--export-id",
+    default=None,
+    help="Optional YYYYMMDD export id asserted to match gate_report.json and counts.json.",
+)
+@click.option(
+    "--apply/--dry-run",
+    "apply_changes",
+    default=False,
+    show_default=True,
+    help="Execute ClickHouse staging load and atomic swap; default is --dry-run.",
+)
+def duplicates_publish(
+    source_dir: Path,
+    gate_report: Path | None,
+    final_audit_answers: Path | None,
+    export_id: str | None,
+    apply_changes: bool,
+) -> None:
+    command = _command(
+        PublishDuplicates,
+        DETECT_RULES,
+        source_dir=source_dir,
+        gate_report=gate_report,
+        final_audit_answers=final_audit_answers,
+        export_id=export_id,
+        dry_run=not apply_changes,
+    )
+    if command.dry_run:
+        service = bootstrap.open_duplicate_publish_dry_run()
+        _run(lambda: service.publish(command), admission_required=False)
+        return
+
+    settings = _settings(DuplicatesPublishSettings)
+
+    async def run() -> BaseModel:
+        async with bootstrap.open_duplicate_publish(settings) as service:
+            return await service.publish(command)
+
+    _run_load(run)
 
 
 @main.group("admission")
