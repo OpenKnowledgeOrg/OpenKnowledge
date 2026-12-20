@@ -8,6 +8,7 @@ import json
 import math
 import random
 import re
+from array import array
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -98,18 +99,19 @@ def review_paper(rec: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _prior_families(
-    papers: Mapping[int, PaperRecord],
-    pairs: Sequence[ScoredPair],
-    config: GateConfig,
-    lookup: StagedLookup | None = None,
-) -> tuple[dict[int, str], str | None]:
-    """Withhold exposed candidates from the hiding audit, never infer a merge.
+EXCLUSION_COLUMNS: dict[str, str] = {
+    "work": "work_id",
+    "doi": "doi",
+    "arxiv": "arxiv",
+    "pmid": "pmid",
+    "mag": "mag",
+}
 
-    ``lookup(ids, keys)`` returns the identifiers of staged listings with those ids
-    or sharing those keys (``tn`` for explicit titles), so listings without
-    candidate pairs still link a family.
-    """
+
+def parse_exclusion_seeds(
+    config: GateConfig,
+) -> tuple[dict[int, str], defaultdict[str, set[str]], set[str], str | None]:
+    """Validate and parse ``prior_items`` and ``release_exclusions`` without scanning papers."""
     blocked: dict[int, str] = {}
     output = config.output_dir / "human_items.json"
     path = config.release_exclusions
@@ -126,13 +128,6 @@ def _prior_families(
 
     # Only explicit historical titles count. Propagating a newly encountered
     # title like "Editorial" would join unrelated publication families.
-    columns = {
-        "work": "work_id",
-        "doi": "doi",
-        "arxiv": "arxiv",
-        "pmid": "pmid",
-        "mag": "mag",
-    }
     digest: str | None = None
     keys: defaultdict[str, set[str]] = defaultdict(set)
     titles: set[str] = set()
@@ -145,7 +140,7 @@ def _prior_families(
             value = value.strip()
             if kind == "corpusid" and value.isascii() and value.isdecimal() and int(value) > 0:
                 blocked.setdefault(int(value), "identifier")
-            elif (kind in columns or kind == "title") and value and value != "0":
+            elif (kind in EXCLUSION_COLUMNS or kind == "title") and value and value != "0":
                 # Staged values are normalized, so another spelling would silently miss.
                 if (
                     (kind in ("doi", "arxiv") and value != value.lower())
@@ -158,7 +153,7 @@ def _prior_families(
                     or (kind == "title" and value != norm_title(value))
                 ):
                     raise ValueError(f"Non-canonical release exclusion key: {kind}")
-                keys[columns.get(kind, kind)].add(value)
+                keys[EXCLUSION_COLUMNS.get(kind, kind)].add(value)
             else:
                 raise ValueError("Invalid release exclusion key")
             lines.add(f"{kind}:{value}")
@@ -167,6 +162,24 @@ def _prior_families(
         canonical = "".join(line + "\n" for line in sorted(lines))
         digest = hashlib.sha256(canonical.encode()).hexdigest()
         titles = keys.pop("title", set())
+    return blocked, keys, titles, digest
+
+
+def _prior_families(
+    papers: Mapping[int, PaperRecord],
+    pairs: Sequence[ScoredPair],
+    config: GateConfig,
+    lookup: StagedLookup | None = None,
+) -> tuple[dict[int, str], str | None]:
+    """Withhold exposed candidates from the hiding audit, never infer a merge.
+
+    ``lookup(ids, keys)`` returns the identifiers of staged listings with those ids
+    or sharing those keys (``tn`` for explicit titles), so listings without
+    candidate pairs still link a family.
+    """
+    blocked, keys, titles, digest = parse_exclusion_seeds(config)
+    path = config.release_exclusions
+    if path is not None:
         for cid, paper in papers.items():
             if any(paper.get(k) and str(paper[k]) in values for k, values in keys.items()):
                 blocked.setdefault(cid, "identifier")
@@ -193,7 +206,7 @@ def _prior_families(
                 outside.update(lookup(sorted(missing), {}))
             for cid in pending:
                 if rec := papers.get(cid) or outside.get(cid):
-                    for k in columns.values():
+                    for k in EXCLUSION_COLUMNS.values():
                         v = rec.get(k)
                         if v and v != "0" and str(v) not in keys[k]:
                             keys[k].add(str(v))
@@ -228,24 +241,24 @@ def _prior_families(
     return blocked, digest
 
 
-def final_audit(
-    papers: Mapping[int, PaperRecord],
-    rows: Sequence[Mapping[str, Any]],
+def final_audit_streaming(
+    hidden_decisions: Iterable[tuple[int, int]],
+    fetch_papers: Callable[[Iterable[int]], dict[int, PaperRecord]],
     config: GateConfig,
 ) -> dict[str, Any]:
-    """Sample actual hidden-to-kept decisions, never feed these votes back into the draw."""
+    """Streaming equivalent of ``final_audit`` that loads metadata only for <=300 sampled pairs."""
     seed = f"final-v1/{config.manifest_sha256}/{config.rule_version}/{config.sample_seed}"
     digest = hashlib.sha256(seed.encode())
 
     def decisions() -> Iterable[tuple[bytes, int, int]]:
-        for row in rows:
-            if row["is_hidden"]:
-                a, b = int(row["corpusid"]), int(row["record_keep"])
-                digest.update(f"{a}/{b};".encode())
-                rank = hashlib.sha256(f"{seed}/{a}/{b}".encode()).digest()
-                yield rank, a, b
+        for a, b in hidden_decisions:
+            digest.update(f"{a}/{b};".encode())
+            rank = hashlib.sha256(f"{seed}/{a}/{b}".encode()).digest()
+            yield rank, a, b
 
     sample = heapq.nsmallest(300, decisions())
+    needed = {cid for _, a, b in sample for cid in (a, b)}
+    papers = fetch_papers(needed) if needed else {}
     items: list[dict[str, Any]] = []
     for rank, a, b in sample:
         pid = hashlib.sha256(digest.digest() + rank).hexdigest()[:24]
@@ -267,6 +280,22 @@ def final_audit(
         "sampled": len(items),
         "independent_review_required": bool(items),
     }
+
+
+def final_audit(
+    papers: Mapping[int, PaperRecord],
+    rows: Sequence[Mapping[str, Any]],
+    config: GateConfig,
+) -> dict[str, Any]:
+    """Sample actual hidden-to-kept decisions, never feed these votes back into the draw."""
+    decisions = (
+        (int(row["corpusid"]), int(row["record_keep"])) for row in rows if row["is_hidden"]
+    )
+    return final_audit_streaming(
+        decisions,
+        lambda cids: {cid: papers[cid] for cid in cids},
+        config,
+    )
 
 
 def oversized_cluster(members: Iterable[int], papers: Mapping[int, PaperRecord]) -> bool:
@@ -315,50 +344,123 @@ def apply_gate(
 ) -> dict[str, Any]:
     """Sample before closure. A human verdict corroborates a pair, never adds a trial."""
     blocked, exclusions_sha = _prior_families(papers, pairs, config, lookup)
+    hide_pairs = [p for p in pairs if p["hide_candidate"]]
+    for p in hide_pairs:
+        p["tier"] = "likely"
+    hide_candidates = sorted(
+        (int(p["primary_pass"]), int(p["cid_a"]), int(p["cid_b"])) for p in hide_pairs
+    )
+    report, passed_passes, rejected = apply_gate_streaming(
+        hide_candidates,
+        lambda cids: {cid: papers[cid] for cid in cids},
+        blocked,
+        exclusions_sha,
+        config,
+        judge_record,
+    )
+    if passed_passes:
+        for p in hide_pairs:
+            cid_a, cid_b = int(p["cid_a"]), int(p["cid_b"])
+            if (
+                int(p["primary_pass"]) in passed_passes
+                and cid_a not in blocked
+                and cid_b not in blocked
+                and cid_a not in rejected
+                and cid_b not in rejected
+            ):
+                p["tier"] = "sure"
+    return report
+
+
+def apply_gate_streaming(
+    hide_candidates: Iterable[tuple[int, int, int]],
+    fetch_papers: Callable[[Iterable[int]], dict[int, PaperRecord]],
+    blocked: Mapping[int, str],
+    exclusions_sha: str | None,
+    config: GateConfig,
+    judge_record: JudgeFormatter,
+) -> tuple[dict[str, Any], set[int], set[int]]:
+    """Streaming equivalent of ``apply_gate`` over pre-sorted ``(primary_pass, cid_a, cid_b)``.
+
+    Loads full paper metadata only for the <=300 sampled pairs per pass and returns
+    ``(gate_report, passed_passes, rejected_corpusids)`` so the caller can update
+    ``scored_pairs.tier`` directly in DuckDB.
+    """
     excluded: dict[str, int] = {
         "prior_items": 0,
         "identifier": 0,
         "title": 0,
         "related": 0,
     }
-    strata: defaultdict[int, list[ScoredPair]] = defaultdict(list)
-    for p in pairs:
-        if p["hide_candidate"]:
-            p["tier"] = "likely"
-            cid_a, cid_b = int(p["cid_a"]), int(p["cid_b"])
-            if cid_a in blocked or cid_b in blocked:
-                reasons = (blocked.get(cid_a), blocked.get(cid_b))
-                excluded[next(k for k in excluded if k in reasons)] += 1
-                continue
-            strata[int(p["primary_pass"])].append(p)
-
     rng = random.Random(config.sample_seed)
-    sample: dict[str, tuple[ScoredPair, PaperRecord, PaperRecord]] = {}
-    by_pass: defaultdict[int, list[str]] = defaultdict(list)
     context: tuple[Any, ...] = (config.build_id, config.rule_version, config.sample_seed)
     manifest = config.manifest_sha256
     if manifest:
         context += (manifest,)
     if exclusions_sha:
         context += (exclusions_sha,)
+
     fingerprints: dict[int, str] = {}
-    for ps, pool in sorted(strata.items()):
-        pool.sort(key=lambda p: (p["cid_a"], p["cid_b"]))
-        digest = hashlib.sha256(str((context, ps)).encode())
-        for p in pool:
-            digest.update(f"{p['cid_a']}-{p['cid_b']};".encode())
-        fingerprints[ps] = digest.hexdigest()
+    stratum_counts: dict[int, int] = {}
+    # (ps, digest_copy, cid_a, cid_b, swapped) in exact draw order
+    drawn_records: list[tuple[int, Any, int, int, bool]] = []
+
+    current_ps: int | None = None
+    cids_a: array[int] = array("q")
+    cids_b: array[int] = array("q")
+    cur_digest: Any = None
+
+    def _flush_pass() -> None:
+        nonlocal rng, cids_a, cids_b, cur_digest
+        if current_ps is None or len(cids_a) == 0:
+            cids_a = array("q")
+            cids_b = array("q")
+            cur_digest = None
+            return
+        n = len(cids_a)
+        stratum_counts[current_ps] = n
+        fp = cur_digest.hexdigest()
+        fingerprints[current_ps] = fp
         if manifest:
-            rng = random.Random(fingerprints[ps])
-        for p in rng.sample(pool, min(len(pool), 300)):
-            a, b = papers[int(p["cid_a"])], papers[int(p["cid_b"])]
-            if rng.getrandbits(1):
-                a, b = b, a
-            key = digest.copy()
-            key.update(json.dumps([a, b], sort_keys=True).encode())
-            qid = key.hexdigest()[:24]
-            sample[qid] = (p, a, b)
-            by_pass[ps].append(qid)
+            rng = random.Random(fp)
+        for idx in rng.sample(range(n), min(n, 300)):
+            swapped = bool(rng.getrandbits(1))
+            drawn_records.append(
+                (current_ps, cur_digest.copy(), int(cids_a[idx]), int(cids_b[idx]), swapped)
+            )
+        cids_a = array("q")
+        cids_b = array("q")
+        cur_digest = None
+
+    for ps, cid_a, cid_b in hide_candidates:
+        if cid_a in blocked or cid_b in blocked:
+            reasons = (blocked.get(cid_a), blocked.get(cid_b))
+            excluded[next(k for k in excluded if k in reasons)] += 1
+            continue
+        if ps != current_ps:
+            _flush_pass()
+            current_ps = ps
+            cur_digest = hashlib.sha256(str((context, ps)).encode())
+        cur_digest.update(f"{cid_a}-{cid_b};".encode())
+        cids_a.append(cid_a)
+        cids_b.append(cid_b)
+    _flush_pass()
+
+    needed_cids = {cid for _, _, a_id, b_id, _ in drawn_records for cid in (a_id, b_id)}
+    papers_sub = fetch_papers(needed_cids) if needed_cids else {}
+
+    sample: dict[str, tuple[ScoredPair, PaperRecord, PaperRecord]] = {}
+    by_pass: defaultdict[int, list[str]] = defaultdict(list)
+    for ps, digest_obj, cid_a, cid_b, swapped in drawn_records:
+        a, b = papers_sub[cid_a], papers_sub[cid_b]
+        if swapped:
+            a, b = b, a
+        key = digest_obj.copy()
+        key.update(json.dumps([a, b], sort_keys=True).encode())
+        qid = key.hexdigest()[:24]
+        pair_stub: ScoredPair = {"cid_a": cid_a, "cid_b": cid_b, "primary_pass": ps}
+        sample[qid] = (pair_stub, a, b)
+        by_pass[ps].append(qid)
 
     order = list(sample)
     rng.shuffle(order)
@@ -383,9 +485,9 @@ def apply_gate(
         "strata": strata_report,
     }
     rejected: set[int] = set()
+    passed_passes: set[int] = set()
     for ps, ids in by_pass.items():
         answered = sum(q in judged for q in ids)
-        # Any judge or the latest human answer can reject a pair before the other labels arrive.
         misses = {
             q
             for q in ids
@@ -399,7 +501,6 @@ def apply_gate(
         reviewed = sum(q in human for q in ids)
         human_matches = sum(human.get(q) == "same_record" for q in ids)
         human_lower = wilson(human_matches, reviewed)[0]
-        # Neither model agreement nor a different pass can fill in missing human decisions.
         passed = (
             bool(manifest)
             and reviewed == answered == len(ids)
@@ -407,7 +508,7 @@ def apply_gate(
         )
         row: dict[str, Any] = {
             "pool_sha256": fingerprints[ps],
-            "candidates": len(strata[ps]),
+            "candidates": stratum_counts[ps],
             "sampled": len(ids),
             "sample_large_enough": wilson(len(ids), len(ids))[0] >= MIN_LOWER95,
             "judged": answered,
@@ -421,7 +522,7 @@ def apply_gate(
         }
         strata_report[f"P{ps}"] = row
         if exclusions_sha:
-            components = _release_components(ids, sample, papers)
+            components = _release_components(ids, sample, papers_sub)
             clean = (judged.keys() & human.keys()) - misses
             n = len(components)
             bound = wilson(sum(group <= clean for group in components), n)[0]
@@ -431,12 +532,8 @@ def apply_gate(
                 sample_large_enough=wilson(n, n)[0] >= MIN_LOWER95,
                 passed=passed and bound >= MIN_LOWER95,
             )
-    for ps, pool in strata.items():
-        if strata_report[f"P{ps}"]["passed"]:
-            for p in pool:
-                # Avoid re-merging a rejected pair via a third listing.
-                if int(p["cid_a"]) not in rejected and int(p["cid_b"]) not in rejected:
-                    p["tier"] = "sure"
+        if row["passed"]:
+            passed_passes.add(ps)
 
     with (config.output_dir / "hide_sample.jsonl").open("w", encoding="utf-8") as out:
         for q in order:
@@ -459,4 +556,4 @@ def apply_gate(
             }
         )
     (config.output_dir / "human_items.json").write_text(json.dumps(items), encoding="utf-8")
-    return report
+    return report, passed_passes, rejected

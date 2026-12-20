@@ -93,9 +93,28 @@ __all__ = [
     "OutputTag",
     "RuleVersion",
     "Sha256Hex",
+    "default_output_tag",
     "key_ranges",
     "select_subset_parts",
 ]
+
+
+def default_output_tag(
+    *,
+    output_tag: OutputTag | None,
+    max_papers_parts: int | None,
+    sample_only: bool,
+) -> OutputTag | None:
+    """Isolate non-full runs under a mode-specific prefix when no explicit tag is given."""
+    if output_tag is not None:
+        return output_tag
+    if max_papers_parts is not None and sample_only:
+        return f"subset-{max_papers_parts}-sample-only"
+    if max_papers_parts is not None:
+        return f"subset-{max_papers_parts}"
+    if sample_only:
+        return "sample-only"
+    return None
 
 
 class ExportFile(BaseModel):
@@ -164,6 +183,7 @@ class DetectJob(BaseModel):
     memory_limit: str | None = None
     python_memory_budget: str | None = None
     threads: PositiveInt | None = None
+    stage_workers: PositiveInt | None = None
     operation_id: UUID = Field(default_factory=uuid4)
 
     @property
@@ -173,6 +193,22 @@ class DetectJob(BaseModel):
         if self.sample_only:
             return "sample"
         return "full"
+
+    @property
+    def effective_output_tag(self) -> OutputTag | None:
+        return default_output_tag(
+            output_tag=self.output_tag,
+            max_papers_parts=self.max_papers_parts,
+            sample_only=self.sample_only,
+        )
+
+    @property
+    def paths(self) -> DetectPaths:
+        return DetectPaths(
+            bucket=self.bucket,
+            export_id=self.export_id,
+            output_tag=self.effective_output_tag,
+        )
 
 
 class DetectSubsetInfo(BaseModel):
@@ -221,6 +257,9 @@ class DetectTelemetry(BaseModel):
     downloaded_bytes: NonNegativeInt | None = None
     uploaded_files: NonNegativeInt | None = None
     uploaded_bytes: NonNegativeInt | None = None
+    stage_workers: NonNegativeInt | None = None
+    phase_peak_rss_mb: dict[str, NonNegativeFloat] | None = None
+    worker_peak_rss_bytes: NonNegativeInt | None = None
 
 
 @dataclass(frozen=True)
@@ -238,6 +277,7 @@ class DetectOptions:
     memory_limit: str | None = None
     python_memory_budget: str | None = None
     threads: int | None = None
+    stage_workers: int | None = None
     temp_dir: Path | None = None
     prev_groups: Path | None = None
     sample_seed: int = DEFAULT_SAMPLE_SEED

@@ -17,6 +17,7 @@ from openknowledge_core.duplicates import (
     DetectCandidateCounts,
     DetectDuplicates,
     DetectionRefused,
+    DetectJob,
     DetectOptions,
     DetectResult,
     DetectSubsetInfo,
@@ -27,6 +28,7 @@ from openknowledge_core.duplicates import (
     select_subset_parts,
 )
 from openknowledge_core.duplicates.quality_gate import GateConfig, apply_gate, final_audit
+from openknowledge_core.ingestion.models import StoredObject
 from tests.fakes.ports import PRODUCER, FakeStore, crc32c_b64
 
 
@@ -392,3 +394,235 @@ async def test_batch_detection_refuses_bad_manifest_pin_and_missing_manifest() -
             DetectBatch(bucket="curated", export_id="20261207", manifest_sha256="0" * 64)
         )
     assert not detector.calls
+
+
+def test_apply_gate_negative_paths_disagreement_human_different_and_missing(
+    tmp_path: Path,
+) -> None:
+    """Verify apply_gate (wrapping apply_gate_streaming) enforces judge disagreement & missing."""
+    papers = {i: _base_paper(i) for i in range(1, 603)}
+    pairs: list[dict[str, Any]] = [
+        {"cid_a": i, "cid_b": i + 1, "hide_candidate": True, "primary_pass": 1}
+        for i in range(1, 601, 2)
+    ]
+    cfg = GateConfig(
+        output_dir=tmp_path,
+        build_id=20261207,
+        rule_version="v2.2",
+        sample_seed=20261207,
+        manifest_sha256="a" * 64,
+    )
+    apply_gate(papers, pairs, cfg, _judge_rec)
+    ids = [
+        it["pid"] for it in json.loads((tmp_path / "human_items.json").read_text(encoding="utf-8"))
+    ]
+    assert len(ids) == 300
+
+    j1, j2, hum = tmp_path / "j1.jsonl", tmp_path / "j2.jsonl", tmp_path / "h.jsonl"
+    # Case 1: Judge disagreement on one pair -> recorded as disagreement and lowers Wilson bound
+    j1.write_text(
+        "".join(json.dumps({"qid": q, "label": "same_record"}) + "\n" for q in ids),
+        encoding="utf-8",
+    )
+    j2.write_text(
+        "".join(
+            json.dumps({"qid": q, "label": "different" if idx == 0 else "same_record"}) + "\n"
+            for idx, q in enumerate(ids)
+        ),
+        encoding="utf-8",
+    )
+    hum.write_text(
+        "".join(json.dumps({"pid": q, "label": "same_record"}) + "\n" for q in ids),
+        encoding="utf-8",
+    )
+    rep_disagree = apply_gate(
+        papers,
+        pairs,
+        GateConfig(
+            output_dir=tmp_path,
+            build_id=20261207,
+            rule_version="v2.2",
+            sample_seed=20261207,
+            manifest_sha256="a" * 64,
+            judgments=(j1, j2),
+            human_answers=hum,
+        ),
+        _judge_rec,
+    )
+    assert rep_disagree["strata"]["P1"]["disagreements"] == 1
+    assert rep_disagree["strata"]["P1"]["same_record"] == 299
+
+    # Case 2: Missing one human answer -> stratum cannot pass even when judges agree 100%
+    j2.write_text(
+        "".join(json.dumps({"qid": q, "label": "same_record"}) + "\n" for q in ids),
+        encoding="utf-8",
+    )
+    hum.write_text(
+        "".join(json.dumps({"pid": q, "label": "same_record"}) + "\n" for q in ids[:-1]),
+        encoding="utf-8",
+    )
+    rep_missing = apply_gate(
+        papers,
+        pairs,
+        GateConfig(
+            output_dir=tmp_path,
+            build_id=20261207,
+            rule_version="v2.2",
+            sample_seed=20261207,
+            manifest_sha256="a" * 64,
+            judgments=(j1, j2),
+            human_answers=hum,
+        ),
+        _judge_rec,
+    )
+    assert rep_missing["strata"]["P1"]["passed"] is False
+    assert all(p["tier"] == "likely" for p in pairs)
+
+    # Case 3: Human marks one pair 'different' -> human_non_matches == 1 & pair stays likely
+    hum.write_text(
+        "".join(
+            json.dumps({"pid": q, "label": "different" if idx == 0 else "same_record"}) + "\n"
+            for idx, q in enumerate(ids)
+        ),
+        encoding="utf-8",
+    )
+    rep_human_diff = apply_gate(
+        papers,
+        pairs,
+        GateConfig(
+            output_dir=tmp_path,
+            build_id=20261207,
+            rule_version="v2.2",
+            sample_seed=20261207,
+            manifest_sha256="a" * 64,
+            judgments=(j1, j2),
+            human_answers=hum,
+        ),
+        _judge_rec,
+    )
+    assert rep_human_diff["strata"]["P1"]["human_non_matches"] == 1
+    assert rep_human_diff["strata"]["P1"]["passed"] is True
+    assert sum(1 for p in pairs if p["tier"] == "likely") == 1
+    assert sum(1 for p in pairs if p["tier"] == "sure") == 299
+
+
+def test_non_full_modes_isolate_default_output_paths() -> None:
+    digest = "sha256:" + "a" * 64
+    full_cmd = DetectBatch(bucket="curated", export_id="20261207")
+    sub_cmd = DetectBatch(bucket="curated", export_id="20261207", max_papers_parts=2)
+    sample_cmd = DetectBatch(bucket="curated", export_id="20261207", sample_only=True)
+    both_cmd = DetectBatch(
+        bucket="curated", export_id="20261207", max_papers_parts=2, sample_only=True
+    )
+    explicit_cmd = DetectBatch(
+        bucket="curated", export_id="20261207", max_papers_parts=2, output_tag="custom-tag"
+    )
+
+    assert full_cmd.paths.output("counts.json").name == "duplicates/output/20261207/counts.json"
+    assert (
+        sub_cmd.paths.output("counts.json").name
+        == "duplicates/output/20261207/subset-2/counts.json"
+    )
+    assert (
+        sample_cmd.paths.output("counts.json").name
+        == "duplicates/output/20261207/sample-only/counts.json"
+    )
+    assert (
+        both_cmd.paths.output("counts.json").name
+        == "duplicates/output/20261207/subset-2-sample-only/counts.json"
+    )
+    assert (
+        explicit_cmd.paths.output("counts.json").name
+        == "duplicates/output/20261207/custom-tag/counts.json"
+    )
+
+    full_job = DetectJob(bucket="curated", export_id="20261207", image_digest=digest)
+    sub_job = DetectJob(
+        bucket="curated", export_id="20261207", image_digest=digest, max_papers_parts=4
+    )
+    sample_job = DetectJob(
+        bucket="curated", export_id="20261207", image_digest=digest, sample_only=True
+    )
+    assert full_job.effective_output_tag is None
+    assert sub_job.effective_output_tag == "subset-4"
+    assert sample_job.effective_output_tag == "sample-only"
+    assert (
+        sub_job.paths.output("counts.json").name
+        == "duplicates/output/20261207/subset-4/counts.json"
+    )
+
+
+async def test_non_full_runs_do_not_clobber_full_output_and_stale_counts_cleared_first() -> None:
+    store = FakeStore()
+    pin, _ = _seed_store_export(store)
+    full_counts = ObjectPath.under("curated", "duplicates/output", "20261207", "counts.json")
+    full_groups = ObjectPath.under(
+        "curated", "duplicates/output", "20261207", "paper_groups.parquet"
+    )
+    store.put(full_counts, b'{"full": true}')
+    store.put(full_groups, b"FULL_PARQUET")
+
+    detector = _FakeDetector()
+    service = DuplicateBatchDetection(store=store, detector=detector, retry_delays=(0.0,))
+
+    # Subset and sample-only runs without --output-tag isolate themselves away from full output
+    sub_res = await service.run(
+        DetectBatch(bucket="curated", export_id="20261207", manifest_sha256=pin, max_papers_parts=1)
+    )
+    assert sub_res.counts_object == ObjectPath(
+        bucket="curated", name="duplicates/output/20261207/subset-1/counts.json"
+    )
+    sample_res = await service.run(
+        DetectBatch(bucket="curated", export_id="20261207", manifest_sha256=pin, sample_only=True)
+    )
+    assert sample_res.counts_object == ObjectPath(
+        bucket="curated", name="duplicates/output/20261207/sample-only/counts.json"
+    )
+    assert sample_res.counts_object is not None
+    sample_counts_body = json.loads(store.data(sample_res.counts_object))
+    assert sample_counts_body["release_ready"] is False
+
+    # Full run artifacts remain completely untouched!
+    assert store.data(full_counts) == b'{"full": true}'
+    assert store.data(full_groups) == b"FULL_PARQUET"
+
+    # Re-running the full prefix deletes stale counts.json BEFORE uploading any Parquet file
+    counts_present_during_parquet_upload: list[bool] = []
+    orig_replace = store.replace_file
+
+    async def spy_replace(path: ObjectPath, file: Path, *, content_type: str) -> StoredObject:
+        if path.name.endswith(".parquet"):
+            counts_present_during_parquet_upload.append(str(full_counts) in store.objects)
+        return await orig_replace(path, file, content_type=content_type)
+
+    store.replace_file = spy_replace  # type: ignore[method-assign]
+    await service.run(DetectBatch(bucket="curated", export_id="20261207", manifest_sha256=pin))
+    assert counts_present_during_parquet_upload == [False]
+    assert str(full_counts) in store.objects
+
+    # If a Parquet upload fails midway, stale counts.json has already been removed
+    async def failing_replace(path: ObjectPath, file: Path, *, content_type: str) -> StoredObject:
+        if path.name.endswith(".parquet"):
+            raise RuntimeError("upload boom")
+        return await orig_replace(path, file, content_type=content_type)
+
+    store.replace_file = failing_replace  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="upload boom"):
+        await service.run(DetectBatch(bucket="curated", export_id="20261207", manifest_sha256=pin))
+    assert str(full_counts) not in store.objects
+
+    # If a concurrent run replaces counts.json between stat and delete, refuse to overwrite
+    store.replace_file = orig_replace  # type: ignore[method-assign]
+    store.put(full_counts, b'{"old": true}')
+    orig_delete = store.delete
+
+    async def raced_delete(path: ObjectPath, generation: int) -> bool:
+        if path == full_counts:
+            store.put(full_counts, b'{"concurrent_winner": true}')
+            return await orig_delete(path, generation)
+        return await orig_delete(path, generation)
+
+    store.delete = raced_delete  # type: ignore[method-assign]
+    with pytest.raises(DetectionRefused, match="Concurrent run replaced"):
+        await service.run(DetectBatch(bucket="curated", export_id="20261207", manifest_sha256=pin))
+    assert store.data(full_counts) == b'{"concurrent_winner": true}'

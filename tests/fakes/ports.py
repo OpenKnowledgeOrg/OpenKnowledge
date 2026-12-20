@@ -345,6 +345,13 @@ class FakeStore:
         self.content_types[str(path)] = content_type
         return self._stored(path)
 
+    async def delete(self, path: ObjectPath, generation: int) -> bool:
+        stored = self.objects.get(str(path))
+        if stored is None or stored.generation != generation:
+            return False
+        self.remove(path)
+        return True
+
     async def open_read(self, ref: ObjectRef) -> ByteStream:
         stored = self.objects.get(str(ref.path))
         if stored is None or stored.generation != ref.generation:

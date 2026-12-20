@@ -106,6 +106,34 @@ def test_subset_mode_spec_passes_flags_and_labels() -> None:
     assert spec["labels"]["okp-output-tag"] == "subset-2p"
 
 
+def test_non_full_jobs_without_explicit_tag_get_isolated_output_tag() -> None:
+    sub = DetectJob(
+        bucket="curated",
+        export_id="20261207",
+        image_digest="sha256:" + "b" * 64,
+        max_papers_parts=3,
+        operation_id=UUID(int=101),
+    )
+    spec_sub = detect_spec(CONFIG, sub)
+    cmds_sub = spec_sub["taskGroups"][0]["taskSpec"]["runnables"][0]["container"]["commands"]
+    assert ["--output-tag", "subset-3"] == cmds_sub[
+        cmds_sub.index("--output-tag") : cmds_sub.index("--output-tag") + 2
+    ]
+    assert spec_sub["labels"]["okp-output-tag"] == "subset-3"
+    assert detect_job_id(sub).startswith("dup-20261207-subset-3-")
+
+    sample = DetectJob(
+        bucket="curated",
+        export_id="20261207",
+        image_digest="sha256:" + "b" * 64,
+        sample_only=True,
+        operation_id=UUID(int=102),
+    )
+    spec_sample = detect_spec(CONFIG, sample)
+    assert spec_sample["labels"]["okp-output-tag"] == "sample-only"
+    assert detect_job_id(sample).startswith("dup-20261207-sample-only-")
+
+
 def test_detect_job_id_is_short_lowercase_and_stable() -> None:
     tagged = JOB.model_copy(update={"output_tag": "a-very-long-subset-smoke-test-tag-name"})
     for j in (JOB, tagged):

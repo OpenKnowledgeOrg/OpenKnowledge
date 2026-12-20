@@ -26,6 +26,7 @@ from openknowledge_core.duplicates.models import (
     OutputTag,
     RuleVersion,
     Sha256Hex,
+    default_output_tag,
 )
 
 
@@ -60,6 +61,7 @@ class DetectDuplicates(BaseModel):
     memory_limit: str | None = None
     python_memory_budget: str | None = None
     threads: PositiveInt | None = None
+    stage_workers: PositiveInt | None = None
     temp_dir: Path | None = None
     prev_groups: Path | None = None
     sample_seed: int = DEFAULT_SAMPLE_SEED
@@ -104,6 +106,7 @@ class DetectDuplicates(BaseModel):
             memory_limit=self.memory_limit,
             python_memory_budget=self.python_memory_budget,
             threads=self.threads,
+            stage_workers=self.stage_workers,
             temp_dir=self.temp_dir,
             prev_groups=self.prev_groups,
             sample_seed=self.sample_seed,
@@ -129,15 +132,24 @@ class DetectBatch(BaseModel):
     memory_limit: str | None = None
     python_memory_budget: str | None = None
     threads: PositiveInt | None = None
+    stage_workers: PositiveInt | None = None
     work_dir: Path | None = None
     temp_dir: Path | None = None
+
+    @property
+    def effective_output_tag(self) -> OutputTag | None:
+        return default_output_tag(
+            output_tag=self.output_tag,
+            max_papers_parts=self.max_papers_parts,
+            sample_only=self.sample_only,
+        )
 
     @property
     def paths(self) -> DetectPaths:
         return DetectPaths(
             bucket=self.bucket,
             export_id=self.export_id,
-            output_tag=self.output_tag,
+            output_tag=self.effective_output_tag,
         )
 
 
