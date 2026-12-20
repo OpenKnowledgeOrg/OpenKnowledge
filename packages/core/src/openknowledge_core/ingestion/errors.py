@@ -76,6 +76,10 @@ class BatchRejected(IngestionError):
     """Cloud Batch refused a call in a way a retry will not fix."""
 
 
+class BatchRequestRejected(BatchRejected):
+    """Cloud Batch answered with a client error, so it did not act on the request."""
+
+
 class BatchTimedOut(IngestionError):
     """The job may still be running, so an automatic retry could start a concurrent download."""
 

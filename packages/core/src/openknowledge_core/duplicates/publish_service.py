@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+from collections.abc import Iterator
+from contextlib import ExitStack
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, BinaryIO, cast
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 from pydantic import ValidationError
 
 from openknowledge_core.duplicates.commands import PublishDuplicates, PublishResult
@@ -23,6 +28,7 @@ from openknowledge_core.duplicates.models import (
 from openknowledge_core.duplicates.ports import DuplicatePublishPort
 from openknowledge_core.duplicates.quality_gate import (
     MIN_LOWER95,
+    final_sample,
     read_labels_from_text,
     wilson_low,
 )
@@ -80,24 +86,27 @@ def _read_bytes_with_sha256(path: Path, *, label: str) -> tuple[bytes, str]:
     return raw, hashlib.sha256(raw).hexdigest()
 
 
-def _expected_final_pids(
-    *,
-    decision_sha256: str,
-    manifest_sha256: str,
-    rule_version: str,
-    sample_seed: int,
-    cid_a: int,
-    cid_b: int,
-) -> tuple[str, str]:
-    """Compute both valid final-audit pids for ``(cid_a, cid_b)`` (accounting for coin-flip)."""
-    seed = f"final-v1/{manifest_sha256}/{rule_version}/{sample_seed}"
-    decision_bytes = bytes.fromhex(decision_sha256)
-    rank_ab = hashlib.sha256(f"{seed}/{cid_a}/{cid_b}".encode()).digest()
-    rank_ba = hashlib.sha256(f"{seed}/{cid_b}/{cid_a}".encode()).digest()
-    return (
-        hashlib.sha256(decision_bytes + rank_ab).hexdigest()[:24],
-        hashlib.sha256(decision_bytes + rank_ba).hexdigest()[:24],
-    )
+def _hidden_decisions(groups: BinaryIO, path: Path) -> Iterator[tuple[int, int]]:
+    """Yield ``(corpusid, record_keep)`` of every hidden ``paper_groups`` row in file order."""
+    previous = -1
+    try:
+        reader = pq.ParquetFile(groups)
+        for batch in reader.iter_batches(columns=["corpusid", "record_keep", "is_hidden"]):  # pyright: ignore[reportUnknownMemberType]
+            hidden = batch.filter(batch.column("is_hidden"))  # pyright: ignore[reportUnknownArgumentType]
+            cids = cast(list[int], hidden.column("corpusid").to_pylist())
+            keeps = cast(list[int], hidden.column("record_keep").to_pylist())
+            for cid, keep in zip(cids, keeps, strict=True):
+                if cid <= previous:
+                    raise PublishRefused(
+                        f"Refusing to publish: row order changed in {path}; hidden corpusid "
+                        f"{cid} follows {previous}, but the audit digests them in corpusid order"
+                    )
+                previous = cid
+                yield cid, keep
+    except (pa.ArrowException, OSError, KeyError) as exc:
+        raise PublishRefused(f"Refusing to publish: unreadable hidden rows in {path}: {exc}") from (
+            None
+        )
 
 
 def _require_lower_sha256(parent: dict[str, Any], key: str, *, label: str) -> str:
@@ -109,36 +118,37 @@ def _require_lower_sha256(parent: dict[str, Any], key: str, *, label: str) -> st
     return value
 
 
-def _file_sha256(path: Path, *, label: str) -> str:
-    if not path.is_file():
-        raise PublishRefused(f"Refusing to publish: missing {label} at {path}")
-    digest = hashlib.sha256()
-    try:
-        with path.open("rb") as fh:
-            while chunk := fh.read(HASH_CHUNK_BYTES):
-                digest.update(chunk)
-    except OSError as exc:
-        raise PublishRefused(f"Refusing to publish: unreadable {label} at {path}: {exc}") from None
-    return digest.hexdigest()
+def _open_parquet(files: ExitStack, path: Path) -> tuple[BinaryIO, str, tuple[int, ...]]:
+    """Open ``path`` once, check its Parquet magic and hash it from that open file.
 
-
-def _verify_parquet_file(path: Path) -> None:
+    Returns the file, its SHA-256 and its size and times, to see later whether it was rewritten
+    in place while the gate read it.
+    """
     if not path.is_file():
         raise PublishRefused(f"Refusing to publish: missing Parquet output {path}")
+    digest = hashlib.sha256()
     try:
-        size = path.stat().st_size
-        if size < len(PARQUET_MAGIC) * 2:
+        fh = files.enter_context(path.open("rb"))
+        identity = _identity(fh)
+        if identity[1] < len(PARQUET_MAGIC) * 2:
             raise PublishRefused(f"Refusing to publish: truncated Parquet output {path}")
-        with path.open("rb") as fh:
-            head = fh.read(len(PARQUET_MAGIC))
-            fh.seek(-len(PARQUET_MAGIC), 2)
-            tail = fh.read(len(PARQUET_MAGIC))
+        head = fh.read(len(PARQUET_MAGIC))
+        fh.seek(-len(PARQUET_MAGIC), 2)
+        if (head, fh.read(len(PARQUET_MAGIC))) != (PARQUET_MAGIC, PARQUET_MAGIC):
+            raise PublishRefused(f"Refusing to publish: {path} is not a valid Parquet file")
+        fh.seek(0)
+        while chunk := fh.read(HASH_CHUNK_BYTES):
+            digest.update(chunk)
     except OSError as exc:
         raise PublishRefused(f"Refusing to publish: unreadable Parquet output {path}: {exc}") from (
             None
         )
-    if head != PARQUET_MAGIC or tail != PARQUET_MAGIC:
-        raise PublishRefused(f"Refusing to publish: {path} is not a valid Parquet file")
+    return fh, digest.hexdigest(), identity
+
+
+def _identity(fh: BinaryIO) -> tuple[int, ...]:
+    stat = os.fstat(fh.fileno())
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
 class DuplicatePublishService:
@@ -152,7 +162,15 @@ class DuplicatePublishService:
         self._publisher = publisher
 
     def plan(self, command: PublishDuplicates) -> PublishPlan:
-        """Validate the audit gate, ``counts.json``, and Parquet files and build a publish plan."""
+        """Validate the audit gate, ``counts.json``, and Parquet files and build a publish plan.
+
+        Each Parquet file is opened once: its digest, which the publisher checks the uploaded
+        bytes against, and the final-audit redraw both come from that open file.
+        """
+        with ExitStack() as files:
+            return self._plan(command, files)
+
+    def _plan(self, command: PublishDuplicates, files: ExitStack) -> PublishPlan:
         source_dir = command.source_dir
         if not source_dir.is_dir():
             raise PublishRefused(f"Refusing to publish: source directory not found: {source_dir}")
@@ -282,6 +300,22 @@ class DuplicatePublishService:
                 f"{', '.join(unpassed)}"
             )
 
+        parquet_sha: dict[DuplicateTableName, str] = {}
+        opened: dict[DuplicateTableName, tuple[BinaryIO, tuple[int, ...]]] = {}
+        for table in DUPLICATE_TABLES:
+            filename = f"{table}.parquet"
+            expected_sha = _require_lower_sha256(
+                output_sha256, filename, label="counts.output_sha256"
+            )
+            fh, actual_sha, identity = _open_parquet(files, source_dir / filename)
+            opened[table] = (fh, identity)
+            if actual_sha != expected_sha:
+                raise PublishRefused(
+                    f"Refusing to publish: {filename} sha256 mismatch "
+                    f"(expected {expected_sha}, got {actual_sha})"
+                )
+            parquet_sha[table] = expected_sha
+
         if evidence.hidden_records > 0:
             if not passed_passes:
                 raise PublishRefused(
@@ -314,6 +348,7 @@ class DuplicatePublishService:
                 )
             self._verify_stage2_final_audit(
                 source_dir=source_dir,
+                groups=opened["paper_groups"][0],
                 command=command,
                 evidence=evidence,
                 gate_meta=gate_meta,
@@ -323,36 +358,30 @@ class DuplicatePublishService:
                 decision_sha256=counts_decision_sha,
             )
 
-        # 5. Parquet file checks (format + SHA-256) and staging plan construction
+        for table, (fh, identity) in opened.items():
+            if _identity(fh) != identity:
+                raise PublishRefused(
+                    f"Refusing to publish: {table}.parquet changed while the gate read it"
+                )
+
+        # 5. Staging plan over the Parquet files whose digests were validated above
         suffix = safe_stage_suffix(evidence.export_id)
         expected_by_table: dict[DuplicateTableName, int] = {
             "paper_groups": evidence.paper_groups_rows,
             "paper_links": evidence.paper_links_rows,
             "paper_flags": evidence.paper_flags_rows,
         }
-        specs: list[TablePublishSpec] = []
-        for table in DUPLICATE_TABLES:
-            filename = f"{table}.parquet"
-            expected_sha = _require_lower_sha256(
-                output_sha256, filename, label="counts.output_sha256"
+        specs = [
+            TablePublishSpec(
+                table=table,
+                staging_prefix=f"{table}__stage_{suffix}",
+                parquet_path=source_dir / f"{table}.parquet",
+                sha256=parquet_sha[table],
+                expected_rows=expected_by_table[table],
+                materialize_projections=PROJECTIONS_BY_TABLE[table],
             )
-            parquet_path = source_dir / filename
-            _verify_parquet_file(parquet_path)
-            actual_sha = _file_sha256(parquet_path, label=filename)
-            if actual_sha != expected_sha:
-                raise PublishRefused(
-                    f"Refusing to publish: {filename} sha256 mismatch "
-                    f"(expected {expected_sha}, got {actual_sha})"
-                )
-            specs.append(
-                TablePublishSpec(
-                    table=table,
-                    staging_table=f"{table}__stage_{suffix}",
-                    parquet_path=parquet_path,
-                    expected_rows=expected_by_table[table],
-                    materialize_projections=PROJECTIONS_BY_TABLE[table],
-                )
-            )
+            for table in DUPLICATE_TABLES
+        ]
 
         return PublishPlan(
             export_id=evidence.export_id,
@@ -368,6 +397,7 @@ class DuplicatePublishService:
         self,
         *,
         source_dir: Path,
+        groups: BinaryIO,
         command: PublishDuplicates,
         evidence: PublishGateEvidence,
         gate_meta: dict[str, Any],
@@ -419,6 +449,32 @@ class DuplicatePublishService:
                 f"Refusing to publish: final_items.json item count mismatch "
                 f"(expected {sampled}, got {len(items)})"
             )
+        hidden_rows = 0
+
+        def hidden() -> Iterator[tuple[int, int]]:
+            nonlocal hidden_rows
+            for decision in _hidden_decisions(groups, source_dir / "paper_groups.parquet"):
+                hidden_rows += 1
+                yield decision
+
+        # Redraw the sample from the build's own hidden rows, so the audit covers this build.
+        drawn_sha256, drawn = final_sample(
+            hidden(),
+            manifest_sha256=manifest_sha256,
+            rule_version=evidence.rule_version,
+            sample_seed=sample_seed,
+        )
+        if hidden_rows != evidence.hidden_records:
+            raise PublishRefused(
+                f"Refusing to publish: paper_groups.parquet hides {hidden_rows} records, "
+                f"gate report says {evidence.hidden_records}"
+            )
+        if drawn_sha256 != decision_sha256:
+            raise PublishRefused(
+                "Refusing to publish: decision_sha256 does not match the hidden rows of "
+                "paper_groups.parquet"
+            )
+        drawn_pairs = {pid: frozenset((a, b)) for pid, a, b in drawn}
         expected_pids: set[str] = set()
         for idx, item in enumerate(items):
             if not isinstance(item, dict):
@@ -447,22 +503,12 @@ class DuplicatePublishService:
                 raise PublishRefused(
                     f"Refusing to publish: final_items.json[{idx}] papers must carry int corpusid"
                 )
-            valid_pids = _expected_final_pids(
-                decision_sha256=decision_sha256,
-                manifest_sha256=manifest_sha256,
-                rule_version=evidence.rule_version,
-                sample_seed=sample_seed,
-                cid_a=cid_a,
-                cid_b=cid_b,
-            )
-            if pid not in valid_pids:
+            # len(items) == min(300, hidden records) == len(drawn), so distinct drawn pids are
+            # exactly the sample; a census then covers every hidden record of the build.
+            if pid in expected_pids or drawn_pairs.get(pid) != frozenset((cid_a, cid_b)):
                 raise PublishRefused(
-                    f"Refusing to publish: final_items.json[{idx}] pid {pid!r} does not match "
-                    "decision_sha256/manifest/rule_version/sample_seed binding"
-                )
-            if pid in expected_pids:
-                raise PublishRefused(
-                    f"Refusing to publish: duplicate pid {pid!r} in final_items.json"
+                    f"Refusing to publish: final_items.json[{idx}] (pid {pid!r}, corpusids "
+                    f"{cid_a}/{cid_b}) is not a distinct pair of this build's final audit sample"
                 )
             expected_pids.add(pid)
 
@@ -498,8 +544,10 @@ class DuplicatePublishService:
                 f"({len(answers)}/{len(expected_pids)} answered)"
             )
         same_count = sum(label == "same_record" for label in answers.values())
+        # Below 189 hidden records no sample reaches the bound, so a clean census passes.
+        census = sampled == evidence.hidden_records and same_count == len(expected_pids)
         lower95 = wilson_low(same_count, len(expected_pids))
-        if lower95 < MIN_LOWER95:
+        if not census and lower95 < MIN_LOWER95:
             raise PublishRefused(
                 f"Refusing to publish: Stage 2 final audit Wilson 95% lower bound "
                 f"{lower95:.4f} < {MIN_LOWER95:.2f} "

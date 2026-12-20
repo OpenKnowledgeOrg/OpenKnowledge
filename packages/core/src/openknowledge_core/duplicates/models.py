@@ -376,8 +376,11 @@ class TablePublishSpec(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     table: DuplicateTableName
-    staging_table: str
+    staging_prefix: str
+    """Each publish attempt stages into ``<staging_prefix>_<attempt id>``."""
     parquet_path: Path
+    sha256: Sha256Hex
+    """The digest the audit gate validated; the publisher checks the bytes it streams against it."""
     expected_rows: NonNegativeInt
     materialize_projections: tuple[str, ...] = ()
 

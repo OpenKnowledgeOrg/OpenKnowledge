@@ -24,7 +24,8 @@ from openknowledge_adapters import clickhouse
 from openknowledge_adapters.clickhouse.client import ClickHouseClient
 from openknowledge_adapters.clickhouse.duplicates_publish import ClickHouseDuplicatePublisher
 from openknowledge_core.duplicates import DuplicatePublishService, PublishDuplicates
-from openknowledge_core.ingestion.errors import TableUnavailable
+from openknowledge_core.duplicates.quality_gate import final_sample
+from openknowledge_core.ingestion.errors import TableRejected, TableUnavailable
 from tests.clickhouse_local import up
 
 E2E = Path(__file__).parent / "e2e"
@@ -166,7 +167,8 @@ def _write_release_dir(
             [rule_version, build_id, works],
         )
         con.execute(
-            f"COPY out_paper_groups TO '{out_dir / 'paper_groups.parquet'}' "
+            f"COPY (SELECT * FROM out_paper_groups ORDER BY corpusid) "
+            f"TO '{out_dir / 'paper_groups.parquet'}' "
             "(FORMAT PARQUET, COMPRESSION ZSTD)"
         )
 
@@ -217,31 +219,29 @@ def _write_release_dir(
         output_sha256[filename] = hashlib.sha256((out_dir / filename).read_bytes()).hexdigest()
 
     manifest_sha = "a" * 64
-    decision_sha = "b" * 64
     excl_sha = "c" * 64
     sample_seed = 20261207
     groups_rows = works * 2
     hidden_records = works
-    sampled = min(300, hidden_records)
-    seed = f"final-v1/{manifest_sha}/{rule_version}/{sample_seed}"
-    decision_bytes = bytes.fromhex(decision_sha)
-    items: list[dict[str, object]] = []
-    pids: list[str] = []
-    for i in range(1, sampled + 1):
-        cid_a, cid_b = i * 10 + 1, i * 10
-        rank = hashlib.sha256(f"{seed}/{cid_a}/{cid_b}".encode()).digest()
-        pid = hashlib.sha256(decision_bytes + rank).hexdigest()[:24]
-        pids.append(pid)
-        items.append(
-            {
-                "idx": i,
-                "pid": pid,
-                "bucket": "final",
-                "reveal": None,
-                "paper_a": {"corpusid": cid_a},
-                "paper_b": {"corpusid": cid_b},
-            }
-        )
+    decision_sha, drawn = final_sample(
+        [(w * 10 + 1, w * 10) for w in range(1, works + 1)],
+        manifest_sha256=manifest_sha,
+        rule_version=rule_version,
+        sample_seed=sample_seed,
+    )
+    sampled = len(drawn)
+    pids = [pid for pid, _, _ in drawn]
+    items = [
+        {
+            "idx": i,
+            "pid": pid,
+            "bucket": "final",
+            "reveal": None,
+            "paper_a": {"corpusid": a},
+            "paper_b": {"corpusid": b},
+        }
+        for i, (pid, a, b) in enumerate(drawn, 1)
+    ]
     final_items_path = out_dir / "final_items.json"
     final_items_path.write_text(json.dumps(items), encoding="utf-8")
     output_sha256["final_items.json"] = hashlib.sha256(final_items_path.read_bytes()).hexdigest()
@@ -327,16 +327,39 @@ async def _staging_tables(client: ClickHouseClient) -> list[str]:
 
 
 class _LostResponseClient:
-    """Forwards every query to a real ClickHouseClient, then drops the response on one EXCHANGE."""
+    """Forwards every query to a real ClickHouseClient, but loses the answer of one EXCHANGE.
 
-    def __init__(self, inner: ClickHouseClient, *, lose_exchange_on: str) -> None:
+    With ``late_before`` the EXCHANGE is held back instead and reaches ClickHouse just before the
+    first later query starting with that text, as a request stuck in a proxy would.
+    """
+
+    def __init__(
+        self, inner: ClickHouseClient, *, lose_exchange_on: str, late_before: str | None = None
+    ) -> None:
         self._inner = inner
         self._lose_exchange_on = lose_exchange_on
+        self._late_before = late_before
         self._lost_once = False
+        self.late: tuple[str, str | None] | None = None
+        self.late_error: Exception | None = None
+
+    async def land_late(self) -> None:
+        if self.late is not None:
+            query, query_id = self.late
+            self.late = None
+            try:
+                await self._inner.post(query, query_id=query_id)
+            except TableRejected as exc:
+                self.late_error = exc
+
+    async def _before(self, query: str) -> None:
+        if self._late_before is not None and query.startswith(self._late_before):
+            await self.land_late()
 
     async def rows(
         self, query: str, *, query_id: str | None = None, **parameters: str
     ) -> list[dict[str, Any]]:
+        await self._before(query)
         return await self._inner.rows(query, query_id=query_id, **parameters)
 
     async def written(
@@ -357,8 +380,16 @@ class _LostResponseClient:
         query_id: str | None = None,
         **parameters: str,
     ) -> httpx.Response:
+        await self._before(query)
+        lose = not self._lost_once and query.startswith(
+            f"EXCHANGE TABLES `{self._lose_exchange_on}` "
+        )
+        if lose and self._late_before is not None:
+            self._lost_once = True
+            self.late = (query, query_id)
+            raise TableUnavailable("simulated lost HTTP response; EXCHANGE still in flight")
         response = await self._inner.post(query, data=data, query_id=query_id, **parameters)
-        if not self._lost_once and query.startswith(f"EXCHANGE TABLES `{self._lose_exchange_on}` "):
+        if lose:
             self._lost_once = True
             raise TableUnavailable("simulated lost HTTP response after server-side EXCHANGE")
         return response
@@ -370,6 +401,7 @@ async def test_duplicate_publisher_real_clickhouse_publish_replace_and_lost_resp
     rel1 = _write_release_dir(tmp_path / "build_1", export_id="20261207", works=500)
     rel2 = _write_release_dir(tmp_path / "build_2", export_id="20261214", works=600)
     rel3 = _write_release_dir(tmp_path / "build_3", export_id="20261221", works=700)
+    rel4 = _write_release_dir(tmp_path / "build_4", export_id="20261228", works=800)
 
     async with (
         clickhouse.connect(_ch_config(clickhouse_url)) as ch,
@@ -414,9 +446,9 @@ async def test_duplicate_publisher_real_clickhouse_publish_replace_and_lost_resp
         builds2 = await probe.rows("SELECT DISTINCT build_id FROM paper_groups")
         assert builds2 == [{"build_id": 20261214}]
 
-        # 3. Lost response after real server-side EXCHANGE on paper_links:
-        #    UUID reconciliation must roll back BOTH paper_links and paper_groups on ClickHouse,
-        #    restoring exact build 2 UUIDs and rows and leaving zero stale staging tables.
+        # 3. Lost response after real server-side EXCHANGE on paper_links: UUID reconciliation
+        #    rolls back BOTH paper_links and paper_groups, restoring exact build 2 UUIDs and rows
+        #    and leaving no staging tables.
         plan3 = service.plan(
             PublishDuplicates(source_dir=rel3, export_id="20261221", dry_run=False)
         )
@@ -428,12 +460,70 @@ async def test_duplicate_publisher_real_clickhouse_publish_replace_and_lost_resp
 
         state_after_rollback = await _live_state(probe)
         assert state_after_rollback == state2
-        # Staging tables are preserved after an uncertain EXCHANGE transport error.
-        assert sorted(await _staging_tables(probe)) == [
-            "paper_flags__stage_20261221",
-            "paper_groups__stage_20261221",
-            "paper_links__stage_20261221",
-        ]
+        assert await _staging_tables(probe) == []
         for tbl in ("paper_groups", "paper_links", "paper_flags"):
             rows = await probe.rows(f"SELECT DISTINCT build_id FROM {tbl}")
             assert rows == [{"build_id": 20261214}]
+
+        # 4. The lost EXCHANGE reaches ClickHouse late: before the fence it swaps and is rolled
+        #    back; after it, between the UUID read and the DROP or after recovery, it fails.
+        for late_before, lands in (
+            ("RENAME TABLE", True),
+            ("DROP TABLE", False),
+            ("no query starts so", False),
+        ):
+            late_client = _LostResponseClient(
+                probe, lose_exchange_on="paper_links", late_before=late_before
+            )
+            with pytest.raises(TableUnavailable, match="still in flight"):
+                await ClickHouseDuplicatePublisher(late_client).publish(plan3)  # type: ignore[arg-type]
+            await late_client.land_late()
+            assert (late_client.late_error is None) is lands
+            assert await _live_state(probe) == state2
+            assert await _staging_tables(probe) == []
+
+        # 5. A retry stages under names of its own: the first attempt's EXCHANGE, landing after
+        #    the retry's cleanup has read its UUIDs, fails instead of swapping the new build out.
+        first = _LostResponseClient(
+            probe, lose_exchange_on="paper_links", late_before="no query starts so"
+        )
+        with pytest.raises(TableUnavailable, match="still in flight"):
+            await ClickHouseDuplicatePublisher(first).publish(plan3)  # type: ignore[arg-type]
+        retry = _LostResponseClient(probe, lose_exchange_on="none", late_before="DROP TABLE")
+        retry.late = first.late
+        published = await ClickHouseDuplicatePublisher(retry).publish(plan3)  # type: ignore[arg-type]
+        assert retry.late is None and isinstance(retry.late_error, TableRejected)
+        state3 = await _live_state(probe)
+        assert {t.table: (t.table_uuid, t.live_rows) for t in published} == state3
+        assert state3["paper_groups"][1] == 1400
+        for tbl in ("paper_groups", "paper_links", "paper_flags"):
+            rows = await probe.rows(f"SELECT DISTINCT build_id FROM {tbl}")
+            assert rows == [{"build_id": 20261221}]
+        assert await _staging_tables(probe) == []
+
+        # 6. A killed attempt left an empty staging table that its unanswered EXCHANGE still
+        #    targets. The next publish fences it first, so the EXCHANGE fails whether it lands
+        #    during that publish or after it, and the live tables keep one build.
+        plan4 = service.plan(
+            PublishDuplicates(source_dir=rel4, export_id="20261228", dry_run=False)
+        )
+        for plan, late_before, build_id in (
+            (plan4, "DROP TABLE", 20261228),
+            (plan3, "no query starts so", 20261221),
+        ):
+            stale = "paper_flags__stage_20261207_0123456789abcdef"
+            await probe.post(f"CREATE TABLE {stale} AS paper_flags")
+            late_client = _LostResponseClient(
+                probe, lose_exchange_on="none", late_before=late_before
+            )
+            late_client.late = (f"EXCHANGE TABLES `paper_flags` AND `{stale}`", None)
+            published = await ClickHouseDuplicatePublisher(late_client).publish(plan)  # type: ignore[arg-type]
+            await late_client.land_late()
+            assert isinstance(late_client.late_error, TableRejected)
+            live = await _live_state(probe)
+            assert {t.table: (t.table_uuid, t.live_rows) for t in published} == live
+            assert live["paper_flags"][1] == 2
+            for tbl in ("paper_groups", "paper_links", "paper_flags"):
+                rows = await probe.rows(f"SELECT DISTINCT build_id FROM {tbl}")
+                assert rows == [{"build_id": build_id}]
+            assert await _staging_tables(probe) == []

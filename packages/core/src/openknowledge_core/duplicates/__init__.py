@@ -15,6 +15,7 @@ from openknowledge_core.duplicates.errors import (
     DetectionRefused,
     ExportRefused,
     PublishRefused,
+    PublishUnrecovered,
 )
 from openknowledge_core.duplicates.evidence import (
     EV_AUTHOR_CONFLICT,
@@ -171,6 +172,7 @@ __all__ = [
     "PublishPlan",
     "PublishRefused",
     "PublishResult",
+    "PublishUnrecovered",
     "PublishedTable",
     "TablePublishSpec",
     "default_output_tag",

@@ -15,4 +15,14 @@ class PublishRefused(IngestionError):
     """Publication to ClickHouse was refused by the audit gate or integrity checks."""
 
 
-__all__ = ["DetectionMemoryError", "DetectionRefused", "ExportRefused", "PublishRefused"]
+class PublishUnrecovered(PublishRefused):
+    """A failed publish could not restore every live table, which may now hold mixed builds."""
+
+
+__all__ = [
+    "DetectionMemoryError",
+    "DetectionRefused",
+    "ExportRefused",
+    "PublishRefused",
+    "PublishUnrecovered",
+]

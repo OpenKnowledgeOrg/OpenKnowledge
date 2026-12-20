@@ -11,6 +11,7 @@ import pytest
 
 from openknowledge_core.duplicates import DetectionRefused, DetectJob, DetectJobs
 from openknowledge_core.ingestion import JobOutcome
+from openknowledge_core.ingestion.errors import BatchRejected, BatchRequestRejected, BatchTimedOut
 from openknowledge_pipelines import admission, bootstrap, deployments
 from openknowledge_pipelines.flows.duplicates_detect import duplicates_detect_flow
 from openknowledge_pipelines.settings import DetectBatchSettings
@@ -32,25 +33,32 @@ class _FakeDetectJobs:
     def __init__(
         self,
         *,
-        active: list[str] | None = None,
-        outcome: JobOutcome = JobOutcome.SUCCEEDED,
+        active: list[str] | Exception | None = None,
+        outcome: JobOutcome | Exception = JobOutcome.SUCCEEDED,
     ) -> None:
-        self.active = list(active or [])
+        self.active = active or []
         self.outcome = outcome
+        self.submit_error: Exception | None = None
         self.submitted: list[DetectJob] = []
         self.waited: list[str] = []
         self.checked_exports: list[str] = []
 
     async def submit_detect(self, job: DetectJob) -> str:
         self.submitted.append(job)
+        if self.submit_error is not None:
+            raise self.submit_error
         return f"projects/proj-1/locations/europe-west4/jobs/dup-{job.export_id}"
 
     async def active_detect_jobs(self, export_id: str) -> list[str]:
         self.checked_exports.append(export_id)
+        if isinstance(self.active, Exception):
+            raise self.active
         return list(self.active)
 
     async def wait(self, name: str) -> JobOutcome:
         self.waited.append(name)
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
         return self.outcome
 
 
@@ -250,3 +258,59 @@ async def test_deployment_and_settings_reject_unapproved_machine_type(
     monkeypatch.setenv("OKP_DETECT_BATCH_MACHINE_TYPE", "n2-highmem-128")
     with pytest.raises(ValidationError):
         DetectBatchSettings()  # pyright: ignore[reportCallIssue]
+
+
+@pytest.mark.usefixtures("prefect_server")
+async def test_deployment_retains_admission_unless_the_job_is_known_to_have_ended(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _settings(monkeypatch)
+    fake_jobs = _FakeDetectJobs()
+    admissions: list[str] = []
+
+    @asynccontextmanager
+    async def fake_open(
+        settings: DetectBatchSettings, **_kwargs: object
+    ) -> AsyncGenerator[DetectJobs]:
+        yield fake_jobs
+
+    @asynccontextmanager
+    async def fake_admission(**kwargs: object) -> AsyncGenerator[None]:
+        assert kwargs == {}
+        try:
+            yield
+        except BaseException:
+            admissions.append("retained")
+            raise
+        admissions.append("released")
+
+    monkeypatch.setattr(bootstrap, "open_detect_jobs", fake_open)
+    monkeypatch.setattr(admission, "execution", fake_admission)
+
+    done = await deployments.duplicates_detect(
+        export_id="20261207", max_papers_parts=2, dry_run=False
+    )
+    assert done.output_tag == "subset-2"
+
+    fake_jobs.outcome = JobOutcome.FAILED
+    with pytest.raises(DetectionRefused, match="failed"):
+        await deployments.duplicates_detect(export_id="20261207", dry_run=False)
+
+    fake_jobs.outcome = BatchTimedOut("may still be running")
+    with pytest.raises(BatchTimedOut):
+        await deployments.duplicates_detect(export_id="20261207", dry_run=False)
+
+    # A client error means Batch created no job; any other refusal may hide one.
+    fake_jobs.submit_error = BatchRequestRejected("HTTP 403: actAs denied")
+    with pytest.raises(BatchRequestRejected):
+        await deployments.duplicates_detect(export_id="20261207", dry_run=False)
+    fake_jobs.submit_error = BatchRejected("HTTP 501")
+    with pytest.raises(BatchRejected):
+        await deployments.duplicates_detect(export_id="20261207", dry_run=False)
+
+    fake_jobs.active = BatchRejected("jobs.list denied")
+    with pytest.raises(BatchRejected):
+        await deployments.duplicates_detect(export_id="20261207", dry_run=False)
+    assert len(fake_jobs.submitted) == 5
+
+    assert admissions == ["released", "released", "retained", "released", "retained", "released"]

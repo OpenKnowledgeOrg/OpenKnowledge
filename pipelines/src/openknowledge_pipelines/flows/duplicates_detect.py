@@ -102,7 +102,7 @@ def duplicates_detect_flow(
             return DetectFlowResult(
                 export_id=job.export_id,
                 mode=job.mode,
-                output_tag=job.output_tag,
+                output_tag=job.effective_output_tag,
                 max_papers_parts=job.max_papers_parts,
                 dry_run=True,
                 submitted=False,
@@ -124,7 +124,7 @@ def duplicates_detect_flow(
         return DetectFlowResult(
             export_id=job.export_id,
             mode=job.mode,
-            output_tag=job.output_tag,
+            output_tag=job.effective_output_tag,
             max_papers_parts=job.max_papers_parts,
             dry_run=False,
             submitted=True,

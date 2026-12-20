@@ -13,6 +13,8 @@ from uuid import UUID
 
 import duckdb
 import google_crc32c
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from click.testing import CliRunner
 
@@ -23,6 +25,7 @@ from openknowledge_core.duplicates import (
     PublishedTable,
     PublishPlan,
 )
+from openknowledge_core.duplicates.quality_gate import final_sample
 from openknowledge_pipelines import admission, bootstrap, cli, deployments
 from openknowledge_pipelines.settings import CommonSettings, DuplicatesPublishSettings
 from tests.fakes.ports import FakeStore, crc32c_b64
@@ -403,36 +406,45 @@ def _make_publish_dir(
     answers_filename: str = "final_answers.jsonl",
 ) -> Path:
     root.mkdir(parents=True, exist_ok=True)
-    output_sha256: dict[str, str] = {}
-    for name in ("paper_groups.parquet", "paper_links.parquet", "paper_flags.parquet"):
+    hidden = [(2 * i, 2 * i + 1) for i in range(1, 201)]
+    rows = [row for cid, keep in hidden for row in ((cid, keep), (keep, keep))]
+    groups = pa.table(  # pyright: ignore[reportUnknownMemberType]
+        {
+            "corpusid": [cid for cid, _ in rows],
+            "record_keep": [keep for _, keep in rows],
+            "is_hidden": [cid != keep for cid, keep in rows],
+        }
+    )
+    pq.write_table(groups, root / "paper_groups.parquet")  # pyright: ignore[reportUnknownMemberType]
+    output_sha256 = {
+        "paper_groups.parquet": hashlib.sha256(
+            (root / "paper_groups.parquet").read_bytes()
+        ).hexdigest()
+    }
+    for name in ("paper_links.parquet", "paper_flags.parquet"):
         path = root / name
         path.write_bytes(b"PAR1DATAxxxx" + name.encode() + b"PAR1")
         output_sha256[name] = hashlib.sha256(path.read_bytes()).hexdigest()
 
     manifest_sha = "a" * 64
-    decision_sha = "b" * 64
     excl_sha = "c" * 64
     sample_seed = 20261207
-    sampled = 200
-    seed = f"final-v1/{manifest_sha}/v2.2/{sample_seed}"
-    decision_bytes = bytes.fromhex(decision_sha)
-    items: list[dict[str, object]] = []
-    pids: list[str] = []
-    for idx in range(1, sampled + 1):
-        cid_a, cid_b = idx * 2, idx * 2 + 1
-        rank = hashlib.sha256(f"{seed}/{cid_a}/{cid_b}".encode()).digest()
-        pid = hashlib.sha256(decision_bytes + rank).hexdigest()[:24]
-        pids.append(pid)
-        items.append(
-            {
-                "idx": idx,
-                "pid": pid,
-                "bucket": "final",
-                "reveal": None,
-                "paper_a": {"corpusid": cid_a},
-                "paper_b": {"corpusid": cid_b},
-            }
-        )
+    decision_sha, drawn = final_sample(
+        hidden, manifest_sha256=manifest_sha, rule_version="v2.2", sample_seed=sample_seed
+    )
+    sampled = len(drawn)
+    pids = [pid for pid, _, _ in drawn]
+    items = [
+        {
+            "idx": idx,
+            "pid": pid,
+            "bucket": "final",
+            "reveal": None,
+            "paper_a": {"corpusid": a},
+            "paper_b": {"corpusid": b},
+        }
+        for idx, (pid, a, b) in enumerate(drawn, 1)
+    ]
     final_items_path = root / "final_items.json"
     final_items_path.write_text(json.dumps(items), encoding="utf-8")
     output_sha256["final_items.json"] = hashlib.sha256(final_items_path.read_bytes()).hexdigest()
@@ -511,7 +523,7 @@ def test_cli_publish_defaults_to_dry_run_and_enforces_audit_gate(
     body = json.loads(res_dry.output)
     assert body["dry_run"] is True
     assert body["applied"] is False
-    assert [t["staging_table"] for t in body["plan"]["tables"]] == [
+    assert [t["staging_prefix"] for t in body["plan"]["tables"]] == [
         "paper_groups__stage_20261207",
         "paper_links__stage_20261207",
         "paper_flags__stage_20261207",
@@ -549,7 +561,7 @@ def test_cli_publish_defaults_to_dry_run_and_enforces_audit_gate(
             return tuple(
                 PublishedTable(
                     table=spec.table,
-                    staging_table=spec.staging_table,
+                    staging_table=f"{spec.staging_prefix}_attempt",
                     loaded_rows=spec.expected_rows,
                     live_rows=spec.expected_rows,
                     table_uuid=UUID(int=i),

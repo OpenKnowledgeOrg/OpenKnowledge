@@ -28,6 +28,7 @@ from openknowledge_core.duplicates import (
     DEFAULT_SAMPLE_SEED,
     DetectionRefused,
     DetectJob,
+    DetectJobs,
     DetectMachineType,
     ExportDuplicateInputs,
     ExportResult,
@@ -39,6 +40,7 @@ from openknowledge_core.ingestion import (
     BatchDownloadResult,
     DownloadDataset,
     DownloadDiff,
+    JobOutcome,
     LoadDataset,
     LoadDatasetResult,
     LoadDiff,
@@ -49,7 +51,11 @@ from openknowledge_core.ingestion import (
     WatchdogResult,
 )
 from openknowledge_core.ingestion.coordinator import SyncResult
-from openknowledge_core.ingestion.errors import DatasetNotInRelease, IngestionError
+from openknowledge_core.ingestion.errors import (
+    BatchRequestRejected,
+    DatasetNotInRelease,
+    IngestionError,
+)
 from openknowledge_core.ingestion.families import ArchiveFamily, require_family
 from openknowledge_core.ingestion.read_tables import BuildReadTablesResult
 from openknowledge_pipelines import admission, bootstrap
@@ -231,13 +237,47 @@ async def duplicates_detect(
         return await bootstrap.duplicates_detect_flow(
             None, settings, machine_type=machine_type, spot=spot
         ).fn(job, True)
-    async with (
-        admission.execution(release_on_exception=True, release_on_cancel=True),
-        bootstrap.open_detect_jobs(settings, machine_type=machine_type, spot=spot) as jobs,
-    ):
-        return await bootstrap.duplicates_detect_flow(
-            jobs, settings, machine_type=machine_type, spot=spot
-        ).fn(job, False)
+    # Like a Batch download, a failure once a job may have been submitted retains admission,
+    # unless the flow refuses because that job ended. One before any submission, or after
+    # submissions Batch all refused with a client error, releases it. A cancellation retains it.
+    watched: _WatchedDetectJobs | None = None
+    async with admission.execution():
+        try:
+            async with bootstrap.open_detect_jobs(
+                settings, machine_type=machine_type, spot=spot
+            ) as jobs:
+                watched = _WatchedDetectJobs(jobs)
+                return await bootstrap.duplicates_detect_flow(
+                    watched, settings, machine_type=machine_type, spot=spot
+                ).fn(job, False)
+        except Exception as exc:
+            if watched is not None and watched.submitted and not isinstance(exc, DetectionRefused):
+                raise
+            failure = exc
+    raise failure
+
+
+class _WatchedDetectJobs:
+    """Passes calls on to ``DetectJobs``, noting once a submission may have created a job."""
+
+    def __init__(self, jobs: DetectJobs) -> None:
+        self._jobs = jobs
+        self.submitted = False
+
+    async def submit_detect(self, job: DetectJob) -> str:
+        earlier = self.submitted
+        self.submitted = True
+        try:
+            return await self._jobs.submit_detect(job)
+        except BatchRequestRejected:
+            self.submitted = earlier
+            raise
+
+    async def active_detect_jobs(self, export_id: str) -> list[str]:
+        return await self._jobs.active_detect_jobs(export_id)
+
+    async def wait(self, name: str) -> JobOutcome:
+        return await self._jobs.wait(name)
 
 
 async def _download(command: DownloadDataset, family: ArchiveFamily) -> BatchDownloadResult:

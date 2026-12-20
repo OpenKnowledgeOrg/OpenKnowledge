@@ -11,7 +11,7 @@ from pydantic import TypeAdapter
 from openknowledge_adapters.clickhouse.duplicates_publish import (
     drop_staging_statement,
     exchange_statement,
-    stage_create_statements,
+    stage_create_statement,
 )
 from openknowledge_core.duplicates.projection import CitationSnapshot, Groups, Membership
 from tests.clickhouse_local import clickhouse_local, needs_clickhouse, up
@@ -117,10 +117,7 @@ def test_duplicate_tables_parquet_load_exchange_projection_and_memberships_contr
     ]
     for table in ("paper_groups", "paper_links", "paper_flags"):
         staging = f"{table}__stage_20261207"
-        # clickhouse local lacks Atomic's background drop worker, so strip SYNC in local SQL tests.
-        statements.extend(
-            f"{s.removesuffix(' SYNC')};" for s in stage_create_statements(table, staging)
-        )
+        statements.append(f"{stage_create_statement(table, staging)};")
         parquet_file = parquet_dir / f"{table}.parquet"
         statements.append(f"INSERT INTO {staging} FROM INFILE '{parquet_file}' FORMAT Parquet;")
         if table == "paper_groups":
@@ -130,6 +127,7 @@ def test_duplicate_tables_parquet_load_exchange_projection_and_memberships_contr
                 f"GROUP BY name FORMAT JSONEachRow;"
             )
         statements.append(f"{exchange_statement(table, staging)};")
+        # clickhouse local lacks Atomic's background drop worker, so strip SYNC in local SQL tests.
         statements.append(f"{drop_staging_statement(staging).removesuffix(' SYNC')};")
 
     # ClickHouseMemberships queries (matching ok-93-reader/memberships.py 100%)

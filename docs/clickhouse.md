@@ -151,8 +151,9 @@ Publishing a verified detection build is strictly audit-gated and defaults to dr
 uv run okp duplicates publish --source-dir /path/to/build --export-id 20261207
 
 # 2. Live publish: acquires the shared Prefect `clickhouse` load limit and admission slot,
-#    streams Parquet files into __stage_<export_id> tables, verifies row counts and invariants,
-#    synchronously materializes PROJECTION by_work, and swaps each table via EXCHANGE TABLES.
+#    streams Parquet files into __stage_<export_id>_<attempt> tables, verifies row counts and
+#    invariants, synchronously materializes PROJECTION by_work, and swaps each table via
+#    EXCHANGE TABLES.
 uv run okp duplicates publish --source-dir /path/to/build --export-id 20261207 --apply
 ```
 
@@ -160,42 +161,76 @@ Before touching ClickHouse, `DuplicatePublishService` refuses unless `counts.jso
 `release_ready: true`, every Parquet file (and `final_items.json` when rows are hidden) matches its
 lowercase SHA-256 in `counts.output_sha256`, both `stage1_passed` and `stage2_passed` are true,
 approved hiding passes match `counts.json`, and (whenever `hidden_records > 0`)
-`release_exclusions_sha256` and `decision_sha256` match, `final_items.json` matches
-`min(300, hidden_records)` items with cryptographically verified `pid`s, and the independent
+`release_exclusions_sha256` and `decision_sha256` match, and the gate redraws the final audit
+from the hidden rows of `paper_groups.parquet` itself: their count must equal `hidden_records`,
+their digest `decision_sha256`, and `final_items.json` must hold exactly the
+`min(300, hidden_records)` pairs drawn from them, so every audited pair names a hidden record of
+this build and a census covers all of them. The independent
 Stage 2 answers JSONL (`--final-audit-answers`, defaulting to `<source-dir>/final_answers.jsonl`)
 matches `final_audit_answers_sha256`, is 100% complete, and achieves a 95% Wilson lower bound of at
-least `0.98` on `same_record` (requiring at least 189/189 `same_record` at zero misses, or 299/300
-at one miss).
+least `0.98` on `same_record` (at least 189/189 at zero misses, or 299/300 at one miss). A build
+hiding fewer than 189 records cannot reach that bound, so a full census passes instead: every
+hidden record sampled and every answer `same_record`. The gate hashes each Parquet file and
+redraws the audit from one open file, refusing if it was rewritten meanwhile. The publisher hashes
+the Parquet bytes it streams into staging and refuses before any swap if they differ from the
+validated digest.
 
 `--apply` runs under the shared `clickhouse` concurrency limit (same as S2 and OpenAlex loads) so
 no concurrent load or second publish can race on staging tables. Each table swap uses per-table
-atomic `EXCHANGE TABLES`; readers (`ClickHouseMemberships`) verify table UUIDs and row counts before
-and after every query and reject mixed builds mid-swap. Before any `EXCHANGE TABLES`,
-`ClickHouseDuplicatePublisher` refuses if live tables hold mixed `build_id`s or if a non-empty
-target `__stage_<export_id>` table already exists, snapshots all live and staging UUIDs from
-`system.tables`, and verifies post-swap UUIDs and exact row counts inside the same rollback-protected
-block. On any error, rollback reconciles actual state from `system.tables` by UUID, reverses only
-tables that actually swapped, and never drops any staging table holding a pre-swap live UUID (or any
-staging table after an uncertain transport error on `EXCHANGE`, so an in-flight server swap can
-never race with `DROP`). Non-empty stale `__stage_*` tables are also preserved for inspection rather
-than auto-dropped. ClickHouse 26.8 requires `GRANT SELECT ON system.mutations` on the publish user
-in addition to `ALL ON openknowledge.*` (matching the export user grant above).
+atomic `EXCHANGE TABLES`, so a reader can see a mix of builds across the three tables mid-swap.
+The only reader, `ClickHouseMemberships`, reads `paper_groups` alone and checks its pinned UUID and
+row count before and after each lookup, so it refuses a swap of that table during a read; nothing
+yet guards a reader that combines `paper_groups` with `paper_links` or `paper_flags`. Before it
+reads the live tables, `ClickHouseDuplicatePublisher` renames every leftover `__stage_*` table,
+fenced or not, to a fresh fenced name, so an `EXCHANGE` an earlier attempt left in flight fails
+even when it targets an empty table. It then refuses if a leftover holds rows or could not be
+fenced, naming each with its UUID, or if live tables hold mixed `build_id`s; empty leftovers are
+dropped under their new names, which no earlier statement knows. Each attempt stages into
+`<table>__stage_<export_id>_<attempt>` with a fresh 16-hex attempt id, so an `EXCHANGE` of an
+earlier attempt can never land on a retry's tables. It then snapshots all live and staging
+UUIDs from `system.tables`, and verifies post-swap UUIDs and exact row counts inside the same
+rollback-protected block. Each `EXCHANGE` carries its own `query_id`. ClickHouse does not cancel
+an HTTP query when the client disconnects, so an `EXCHANGE` whose answer was lost may still land
+later. Before reading any state, recovery therefore logs and then renames every staging table to
+a fresh `__stage_<export_id>_<attempt>__fenced_<id>` name, which makes any late `EXCHANGE` fail
+for want of its table; if a rename does not take, it reports the names that exist instead. It
+then reads the UUIDs, swaps back by UUID each live table that holds the new build, and repeats
+the fence and the read after each rollback `EXCHANGE`, so what it reports is always read last.
+Once every live table holds its pre-publish UUID, it drops only fenced tables holding the failed
+build, so the same export can be retried. If recovery cannot establish that state, it raises
+`PublishUnrecovered`, which says the live tables may hold mixed builds and names each table's
+pre-publish UUID, the failed build's UUID, where its counterpart sits and every `EXCHANGE`
+`query_id`; nothing is dropped then.
+The publish user needs `GRANT SELECT ON system.mutations` in addition to
+`ALL ON openknowledge.*`.
 
-If an interrupted swap leaves preserved `__stage_<export_id>` tables behind, inspect UUIDs and
-build IDs before manually completing rollback and cleanup:
+Recovery runs to completion through ordinary task cancellation, such as one Ctrl-C or a Prefect
+cancellation. A second Ctrl-C under `asyncio.run`, `SIGTERM`, `SIGKILL` or a lost VM ends it
+part-way. After `PublishUnrecovered` or such a hard stop, compare UUIDs with the log, not
+`build_id`s: a republished export gives both generations the same `build_id`. The publisher logs
+both UUIDs and the staging name of every table before its first `EXCHANGE`.
 
 ```sql
-SELECT name, uuid, total_rows
+-- Fence first: give every __stage_<export_id>_<attempt> table of the run, fenced or not, a new
+-- name that was never used before (count <n> up each round), so no EXCHANGE still in flight
+-- can swap a table you are about to touch.
+RENAME TABLE <staging_or_fenced_name> TO paper_groups__stage_<export_id>__fenced_manual_<n>;
+SELECT name, engine, uuid, total_rows
 FROM system.tables
 WHERE database = currentDatabase()
   AND (name IN ('paper_groups', 'paper_links', 'paper_flags') OR name LIKE '%\_\_stage\_%')
 ORDER BY name;
 
--- If a table is still swapped to the failed build, swap it back:
-EXCHANGE TABLES paper_groups AND paper_groups__stage_<export_id>;
--- Once all three live tables agree on the desired build_id, drop the leftover staging tables:
-DROP TABLE paper_groups__stage_<export_id> SYNC;
+-- If a live table holds the failed build's UUID, swap it with the table that holds its
+-- pre-publish UUID, then re-run the UUID query:
+EXCHANGE TABLES paper_groups AND paper_groups__stage_<export_id>__fenced_manual_<n>;
+-- Once every live table holds its pre-publish UUID, drop only tables whose UUID is the failed
+-- build's, by name:
+DROP TABLE paper_groups__stage_<export_id>__fenced_manual_<n> SYNC;
 ```
+
+If a manual `EXCHANGE` or `RENAME` times out or returns no answer, do not retry it: it may
+still run. Fence again under `<n + 1>`, re-run the UUID query and decide from that state.
 
 ## Serving, diffs and lineage
 

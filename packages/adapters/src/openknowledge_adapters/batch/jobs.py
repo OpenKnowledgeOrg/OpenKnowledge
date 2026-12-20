@@ -16,6 +16,7 @@ from openknowledge_core.embeddings import CONVERT_FAMILY, ConvertJob
 from openknowledge_core.ingestion.errors import (
     TRANSIENT_STATUSES,
     BatchRejected,
+    BatchRequestRejected,
     BatchTimedOut,
     BatchUnavailable,
     SharedCapacityError,
@@ -43,7 +44,7 @@ class _JobExists(Exception):
     """The job ID holds the operation's UUID, so an earlier attempt of it created the job."""
 
 
-class _JobGone(BatchRejected):
+class _JobGone(BatchRequestRejected):
     """Batch has no such job, for instance once it was deleted."""
 
 
@@ -175,7 +176,13 @@ class CloudBatchJobs:
         if status == 409 and method == "POST":
             raise _JobExists
         message = str(body.get("error", {}).get("message", "no message"))
-        error = _JobGone if status == 404 else BatchRejected
+        error = (
+            _JobGone
+            if status == 404
+            else BatchRequestRejected
+            if 400 <= status < 500
+            else BatchRejected
+        )
         raise error(f"Cloud Batch refused {method} {path} with HTTP {status}: {message}")
 
 
