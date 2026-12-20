@@ -96,6 +96,30 @@ class Groups:
         if any(work != min(members) for work, members in self._works.items()):
             raise ValueError("Work group must be the lowest member corpus ID")
 
+    def contains(self, paper: int) -> bool:
+        return paper in self._rows
+
+    def resolve_more(self, extra: "Groups", *, raw_limit: int) -> "Groups":
+        """Combine disjoint whole works from a single published build."""
+        if (extra.build_id, extra.snapshot) != (self.build_id, self.snapshot):
+            raise ValueError("Group build changed during traversal")
+        if len(self._rows) + len(extra._rows) > raw_limit:
+            raise ValueError("Membership cache limit exceeded")
+        return Groups(
+            self.build_id, (*self._rows.values(), *extra._rows.values()), snapshot=self.snapshot
+        )
+
+    def retain(self, papers: Iterable[int]) -> "Groups":
+        """Keep only complete works touched by the given listings or logical nodes."""
+        works = {row.work_group for paper in papers if (row := self._rows.get(paper)) is not None}
+        if len(works) == len(self._works):
+            return self
+        return Groups(
+            self.build_id,
+            (row for row in self._rows.values() if row.work_group in works),
+            snapshot=self.snapshot,
+        )
+
     def node(self, paper: int, layer: Layer) -> int:
         row = self._rows.get(paper)
         if row is None:
@@ -145,6 +169,7 @@ class Groups:
         )
 
     def project(self, citations: Iterable[Citation], layer: Layer) -> Projection:
+        """Count each logical arc once. Its citations are evidence and may include aliases."""
         external: dict[Arc, set[Citation]] = defaultdict(set)
         internal: dict[int, set[Citation]] = defaultdict(set)
         for citation in citations:

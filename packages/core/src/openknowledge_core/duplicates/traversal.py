@@ -6,7 +6,7 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from openknowledge_core.duplicates.ports import CitationSource, Direction
+from openknowledge_core.duplicates.ports import CitationSource, Direction, MembershipSource
 from openknowledge_core.duplicates.projection import Arc, Citation, CitationSnapshot, Groups, Layer
 
 type PaperId = Annotated[int, Field(strict=True, ge=0, lt=2**64)]
@@ -25,6 +25,12 @@ class Traversal(BaseModel):
 
 
 class Subgraph(BaseModel):
+    """Depth is the hop that admitted a node. It can exceed its shortest distance.
+
+    nodes_truncated means a hop skipped candidates. Even a later admission
+    can leave too few hops to expand that node and recover its neighbours.
+    """
+
     build_id: int
     snapshot: CitationSnapshot
     layer: Layer
@@ -37,31 +43,39 @@ class Subgraph(BaseModel):
 
 
 async def traverse(
-    source: CitationSource, groups: Groups, request: Traversal, *, raw_limit: int
+    source: CitationSource, groups: Groups | MembershipSource, request: Traversal, *, raw_limit: int
 ) -> Subgraph:
     """Traverse a bounded graph with validated seeds and complete group coverage.
 
-    The caller must supply memberships for all reachable works. A missing work
-    looks like unrelated listings. Caps retain the lowest logical IDs first,
+    Pass a reader for on-demand traversal, or a map covering all reachable works.
+    A seed-only map silently misses aliases. Raw reads and the membership cache
+    raise ValueError on overflow, even for one highly cited seed.
+    Display caps retain the lowest logical IDs first,
     with one shared neighbour budget when following both directions.
     """
     layer = request.layer
     if raw_limit < 1:
         raise ValueError("Expected a positive raw read limit")
 
+    if isinstance(groups, Groups):
+        reader, resolved = None, groups
+    else:
+        reader = groups
+        resolved = await reader.groups(tuple(sorted(set(request.seeds))), raw_limit=raw_limit)
+
     def listings(nodes: Iterable[int]) -> tuple[int, ...]:
         ids: list[int] = []
         for node in nodes:
-            ids.extend(groups.members(node, layer))
+            ids.extend(resolved.members(node, layer))
             if len(ids) > raw_limit:
                 raise ValueError("Listing limit exceeded during alias expansion")
         return tuple(ids)
 
-    depths = dict.fromkeys(sorted({groups.node(seed, layer) for seed in request.seeds}), 0)
+    depths = dict.fromkeys(sorted({resolved.node(seed, layer) for seed in request.seeds}), 0)
     if len(depths) > request.max_nodes:
         raise ValueError("Too many distinct seeds for the node limit")
     # Snapshot checks detect table swaps, but the source must still prevent in-place writes.
-    expected = groups.snapshot
+    expected = resolved.snapshot
     if await source.snapshot() != expected:
         raise ValueError("Citation snapshot does not match the group build")
     frontier = list(depths)
@@ -70,13 +84,26 @@ async def traverse(
         neighbours = await source.neighbours(listings(frontier), request.direction, raw_limit + 1)
         if len(neighbours) > raw_limit:
             raise ValueError("Raw neighbour limit exceeded before grouping")
-        candidates = {groups.node(paper, layer) for paper in neighbours} - depths.keys()
+        if reader is not None:
+            # Each lookup already returned every version and alias of each hit.
+            unseen = tuple(
+                sorted({n for n in neighbours if n not in depths and not resolved.contains(n)})
+            )
+            if unseen:
+                extra = await reader.groups(unseen, raw_limit=raw_limit)
+                if any(extra.contains(node) for node in depths):
+                    raise ValueError("Membership changed for an already reached node")
+                resolved = resolved.resolve_more(extra, raw_limit=raw_limit)
+        candidates = {resolved.node(paper, layer) for paper in neighbours} - depths.keys()
         limit = min(request.per_hop, request.max_nodes - len(depths))
         truncated |= len(candidates) > limit
         frontier = sorted(candidates)[:limit]
         if not frontier:
             break
         depths.update(dict.fromkeys(frontier, hop))
+        if reader is not None:
+            # Drop unadmitted works so later hops count only admitted works plus the current hop.
+            resolved = resolved.retain(depths)
 
     selected = listings(depths)
     citations = await source.induced(selected, raw_limit + 1)
@@ -90,9 +117,9 @@ async def traverse(
             raise ValueError("Citation outside the selected listings")
     if await source.snapshot() != expected:
         raise ValueError("Citation snapshot changed during traversal")
-    graph = groups.project(citations, layer)
+    graph = resolved.project(citations, layer)
     return Subgraph(
-        build_id=groups.build_id,
+        build_id=resolved.build_id,
         snapshot=expected,
         layer=layer,
         depths=depths,
