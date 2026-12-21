@@ -10,7 +10,12 @@ from gcloud.aio.auth import Token
 from openknowledge_adapters import batch
 from openknowledge_adapters.batch.jobs import job_id, job_spec
 from openknowledge_contracts.datasets import DiffPart
-from openknowledge_core.ingestion.errors import BatchRejected, BatchTimedOut, BatchUnavailable
+from openknowledge_core.ingestion.errors import (
+    BatchRejected,
+    BatchRequestRejected,
+    BatchTimedOut,
+    BatchUnavailable,
+)
 from openknowledge_core.ingestion.families import ArchiveFamily
 from openknowledge_core.ingestion.models import JobOutcome, ShardJob
 
@@ -173,7 +178,7 @@ async def test_a_refused_job_says_why() -> None:
         batch_api(refused, []) as (root, _),
         batch.connect(CONFIG, api_root=root, token=cast(Token, FakeToken())) as jobs,
     ):
-        with pytest.raises(BatchRejected, match="HTTP 403: actAs denied"):
+        with pytest.raises(BatchRequestRejected, match="HTTP 403: actAs denied"):
             await jobs.submit(JOB)
 
 

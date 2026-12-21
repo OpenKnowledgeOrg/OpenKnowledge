@@ -51,27 +51,47 @@ def wilson(k: int, n: int, z: float = 1.959963984540054) -> list[float]:
     return [max(0.0, c - h), min(1.0, c + h)]
 
 
-def read_labels(path: Path | None, expected: set[str], *, human: bool = False) -> dict[str, str]:
+def wilson_low(k: int, n: int, z: float = 1.959963984540054) -> float:
+    """Lower bound of the two-sided 95% Wilson score interval."""
+    return wilson(k, n, z)[0]
+
+
+def read_labels_from_text(
+    text: str,
+    expected: set[str],
+    *,
+    human: bool = False,
+    source: str = "<memory>",
+) -> dict[str, str]:
     labels: dict[str, str] = {}
-    if path is None:
-        return labels
-    with path.open(encoding="utf-8") as fh:
-        for i, line in enumerate(fh, 1):
-            try:
-                row = json.loads(line)
-                key = row["pid" if human else "qid"]
-                label = row["label"]
-                if not isinstance(key, str) or not isinstance(label, str):
-                    raise TypeError("review ID and label must be strings")
-                if key not in expected or label not in LABELS:
-                    raise ValueError("unknown review ID or label")
-                if key in labels and not human:
-                    raise ValueError("duplicate judgment")
-                # The human review server appends corrections. Only the latest counts.
-                labels[key] = label
-            except (KeyError, TypeError, ValueError) as exc:
-                raise ValueError(f"{path}:{i}: invalid review ({exc})") from exc
+    # Split at newlines alone: a JSON string may hold U+0085, U+2028 or U+2029 unescaped.
+    lines = text.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    for i, line in enumerate(lines, 1):
+        try:
+            row = json.loads(line.removesuffix("\r"))
+            key = row["pid" if human else "qid"]
+            label = row["label"]
+            if not isinstance(key, str) or not isinstance(label, str):
+                raise TypeError("review ID and label must be strings")
+            if key not in expected or label not in LABELS:
+                raise ValueError("unknown review ID or label")
+            if key in labels and not human:
+                raise ValueError("duplicate judgment")
+            # The human review server appends corrections. Only the latest counts.
+            labels[key] = label
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"{source}:{i}: invalid review ({exc})") from exc
     return labels
+
+
+def read_labels(path: Path | None, expected: set[str], *, human: bool = False) -> dict[str, str]:
+    if path is None:
+        return {}
+    return read_labels_from_text(
+        path.read_text(encoding="utf-8"), expected, human=human, source=str(path)
+    )
 
 
 def review_paper(rec: Mapping[str, Any]) -> dict[str, Any]:
@@ -241,13 +261,19 @@ def _prior_families(
     return blocked, digest
 
 
-def final_audit_streaming(
+def final_sample(
     hidden_decisions: Iterable[tuple[int, int]],
-    fetch_papers: Callable[[Iterable[int]], dict[int, PaperRecord]],
-    config: GateConfig,
-) -> dict[str, Any]:
-    """Streaming equivalent of ``final_audit`` that loads metadata only for <=300 sampled pairs."""
-    seed = f"final-v1/{config.manifest_sha256}/{config.rule_version}/{config.sample_seed}"
+    *,
+    manifest_sha256: str | None,
+    rule_version: str,
+    sample_seed: int,
+) -> tuple[str, list[tuple[str, int, int]]]:
+    """Digest every ``(hidden, kept)`` decision in corpusid order and draw the final audit.
+
+    Returns the decision digest and up to 300 drawn pairs as ``(pid, paper_a, paper_b)`` in
+    display order.
+    """
+    seed = f"final-v1/{manifest_sha256}/{rule_version}/{sample_seed}"
     digest = hashlib.sha256(seed.encode())
 
     def decisions() -> Iterable[tuple[bytes, int, int]]:
@@ -257,26 +283,41 @@ def final_audit_streaming(
             yield rank, a, b
 
     sample = heapq.nsmallest(300, decisions())
-    needed = {cid for _, a, b in sample for cid in (a, b)}
-    papers = fetch_papers(needed) if needed else {}
-    items: list[dict[str, Any]] = []
+    drawn: list[tuple[str, int, int]] = []
     for rank, a, b in sample:
         pid = hashlib.sha256(digest.digest() + rank).hexdigest()[:24]
-        if rank[-1] & 1:
-            a, b = b, a
-        items.append(
-            {
-                "idx": len(items) + 1,
-                "pid": pid,
-                "bucket": "final",
-                "reveal": None,
-                "paper_a": review_paper(papers[a]),
-                "paper_b": review_paper(papers[b]),
-            }
-        )
+        drawn.append((pid, b, a) if rank[-1] & 1 else (pid, a, b))
+    return digest.hexdigest(), drawn
+
+
+def final_audit_streaming(
+    hidden_decisions: Iterable[tuple[int, int]],
+    fetch_papers: Callable[[Iterable[int]], dict[int, PaperRecord]],
+    config: GateConfig,
+) -> dict[str, Any]:
+    """Streaming equivalent of ``final_audit`` that loads metadata only for <=300 sampled pairs."""
+    decision_sha256, sample = final_sample(
+        hidden_decisions,
+        manifest_sha256=config.manifest_sha256,
+        rule_version=config.rule_version,
+        sample_seed=config.sample_seed,
+    )
+    needed = {cid for _, a, b in sample for cid in (a, b)}
+    papers = fetch_papers(needed) if needed else {}
+    items = [
+        {
+            "idx": idx,
+            "pid": pid,
+            "bucket": "final",
+            "reveal": None,
+            "paper_a": review_paper(papers[a]),
+            "paper_b": review_paper(papers[b]),
+        }
+        for idx, (pid, a, b) in enumerate(sample, 1)
+    ]
     (config.output_dir / "final_items.json").write_text(json.dumps(items), encoding="utf-8")
     return {
-        "decision_sha256": digest.hexdigest(),
+        "decision_sha256": decision_sha256,
         "sampled": len(items),
         "independent_review_required": bool(items),
     }

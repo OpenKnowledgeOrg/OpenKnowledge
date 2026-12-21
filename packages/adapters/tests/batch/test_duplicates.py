@@ -6,7 +6,9 @@ from typing import Any, cast
 from uuid import UUID
 
 import aiohttp
+import pytest
 from gcloud.aio.auth import Token
+from pydantic import ValidationError
 
 from openknowledge_adapters.batch.duplicates import (
     CloudDetectJobs,
@@ -176,3 +178,9 @@ async def test_active_detect_jobs_filters_by_export_id() -> None:
     listed = _ListedDetectJobs([other, mine], [other, mine])
     assert await listed.active_detect_jobs("20261207") == ["jobs/d"]
     assert len(listed.queries) == 1
+
+
+@pytest.mark.parametrize("bad_machine", ["n2-highmem-128", "g2-standard-4", "c3-highmem-176"])
+def test_detect_batch_config_rejects_unapproved_machine_type(bad_machine: str) -> None:
+    with pytest.raises(ValidationError):
+        DetectBatchConfig.model_validate({**CONFIG.model_dump(), "machine_type": bad_machine})

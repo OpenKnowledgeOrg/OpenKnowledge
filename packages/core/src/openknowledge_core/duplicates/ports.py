@@ -13,6 +13,8 @@ from openknowledge_core.duplicates.models import (
     DetectOptions,
     ExportDataset,
     KeyRange,
+    PublishedTable,
+    PublishPlan,
 )
 from openknowledge_core.duplicates.projection import Citation, CitationSnapshot, Groups
 from openknowledge_core.ingestion.models import JobOutcome
@@ -49,6 +51,12 @@ class DetectJobs(Protocol):
     async def active_detect_jobs(self, export_id: str) -> list[str]: ...
 
     async def wait(self, name: str) -> JobOutcome: ...
+
+
+class DuplicatePublishPort(Protocol):
+    """Stage, verify, and atomically swap duplicate-detection tables into ClickHouse."""
+
+    async def publish(self, plan: PublishPlan) -> tuple[PublishedTable, ...]: ...
 
 
 type Direction = Literal["out", "in", "both"]

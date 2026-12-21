@@ -8,6 +8,7 @@ from typing import Self
 from pydantic import (
     BaseModel,
     ConfigDict,
+    Field,
     NonNegativeFloat,
     NonNegativeInt,
     PositiveInt,
@@ -24,6 +25,8 @@ from openknowledge_core.duplicates.models import (
     DetectTelemetry,
     ExportId,
     OutputTag,
+    PublishedTable,
+    PublishPlan,
     RuleVersion,
     Sha256Hex,
     default_output_tag,
@@ -178,3 +181,35 @@ class DetectResult(BaseModel):
     uploaded: tuple[str, ...] = ()
     counts_object: ObjectPath | None = None
     telemetry: DetectTelemetry
+
+
+class PublishDuplicates(BaseModel):
+    """Publish audited duplicate detection Parquet outputs to ClickHouse.
+
+    Defaults to ``dry_run=True`` so callers must opt in explicitly to mutate ClickHouse.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    source_dir: Path
+    gate_report: Path | None = None
+    final_audit_answers: Path | None = None
+    export_id: ExportId | None = None
+    dry_run: bool = True
+
+
+class PublishResult(BaseModel):
+    """Structured outcome of an audit-gated duplicate table publication."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    dry_run: bool
+    applied: bool
+    export_id: ExportId
+    build_id: PositiveInt = Field(lt=2**32)
+    rule_version: RuleVersion
+    manifest_sha256: Sha256Hex
+    approved_hide_passes: tuple[str, ...]
+    hidden_records: NonNegativeInt
+    plan: PublishPlan
+    published: tuple[PublishedTable, ...] = ()

@@ -22,7 +22,17 @@ from prefect.types.entrypoint import EntrypointType
 
 from openknowledge_contracts.datasets import ReleaseId
 from openknowledge_contracts.sources import SOURCES
-from openknowledge_core.duplicates import ExportDuplicateInputs, ExportResult
+from openknowledge_core.duplicates import (
+    ALLOWED_DETECT_MACHINE_TYPES,
+    DEFAULT_RULE_VERSION,
+    DEFAULT_SAMPLE_SEED,
+    DetectionRefused,
+    DetectJob,
+    DetectJobs,
+    DetectMachineType,
+    ExportDuplicateInputs,
+    ExportResult,
+)
 from openknowledge_core.ingestion import (
     ArchiveRelease,
     ArchiveReleaseResult,
@@ -30,6 +40,7 @@ from openknowledge_core.ingestion import (
     BatchDownloadResult,
     DownloadDataset,
     DownloadDiff,
+    JobOutcome,
     LoadDataset,
     LoadDatasetResult,
     LoadDiff,
@@ -40,15 +51,21 @@ from openknowledge_core.ingestion import (
     WatchdogResult,
 )
 from openknowledge_core.ingestion.coordinator import SyncResult
-from openknowledge_core.ingestion.errors import DatasetNotInRelease, IngestionError
+from openknowledge_core.ingestion.errors import (
+    BatchRequestRejected,
+    DatasetNotInRelease,
+    IngestionError,
+)
 from openknowledge_core.ingestion.families import ArchiveFamily, require_family
 from openknowledge_core.ingestion.read_tables import BuildReadTablesResult
 from openknowledge_pipelines import admission, bootstrap
+from openknowledge_pipelines.flows.duplicates_detect import DetectFlowResult
 from openknowledge_pipelines.flows.openalex_load import ReleaseState, check_release, load_release
 from openknowledge_pipelines.flows.s2_sync import run_sync
 from openknowledge_pipelines.flows.sync_observability import SyncObservation
 from openknowledge_pipelines.settings import (
     BatchSettings,
+    DetectBatchSettings,
     DuplicatesExportSettings,
     LoadSettings,
     OpenAlexBatchSettings,
@@ -161,6 +178,106 @@ async def duplicates_export(export_id: str) -> ExportResult:
         bootstrap.open_duplicate_export(settings) as service,
     ):
         return await service.export(command)
+
+
+@flow(name="duplicates-detect", persist_result=False, retries=0)
+async def duplicates_detect(
+    export_id: str,
+    output_tag: str | None = None,
+    max_papers_parts: int | None = None,
+    machine_type: DetectMachineType | None = None,
+    spot: bool = True,
+    dry_run: bool = True,
+    bucket: str | None = None,
+    image_digest: str | None = None,
+    rule_version: str = DEFAULT_RULE_VERSION,
+    sample_seed: int = DEFAULT_SAMPLE_SEED,
+    manifest_sha256: str | None = None,
+    sample_only: bool = False,
+    memory_limit: str | None = None,
+    python_memory_budget: str | None = None,
+    threads: int | None = None,
+) -> DetectFlowResult:
+    """Submit or dry-run a Cloud Batch duplicate-detection job over a staged GCS export.
+
+    Defaults to ``dry_run=True`` (returns the validated Batch job id and spec without submitting)
+    and supports ``max_papers_parts`` for 1-2 part smoke tests before a full-corpus Spot run.
+    """
+    if machine_type is not None and machine_type not in ALLOWED_DETECT_MACHINE_TYPES:
+        raise DetectionRefused(
+            f"Unsupported machine_type {machine_type!r}; "
+            f"allowed: {', '.join(ALLOWED_DETECT_MACHINE_TYPES)}"
+        )
+    settings = DetectBatchSettings()  # pyright: ignore[reportCallIssue]
+    resolved_bucket = bucket or settings.duplicates_bucket
+    if not resolved_bucket:
+        raise DetectionRefused(
+            "duplicates-detect requires bucket parameter or OKP_DUPLICATES_BUCKET"
+        )
+    resolved_digest = image_digest or settings.image_digest
+    if not resolved_digest:
+        raise DetectionRefused(
+            "duplicates-detect requires image_digest parameter or OKP_IMAGE_DIGEST"
+        )
+    job = DetectJob(
+        bucket=resolved_bucket,
+        export_id=export_id,
+        image_digest=resolved_digest,
+        rule_version=rule_version,
+        sample_seed=sample_seed,
+        manifest_sha256=manifest_sha256,
+        max_papers_parts=max_papers_parts,
+        sample_only=sample_only,
+        output_tag=output_tag,
+        memory_limit=memory_limit,
+        python_memory_budget=python_memory_budget,
+        threads=threads,
+    )
+    if dry_run:
+        return await bootstrap.duplicates_detect_flow(
+            None, settings, machine_type=machine_type, spot=spot
+        ).fn(job, True)
+    # Like a Batch download, a failure once a job may have been submitted retains admission,
+    # unless the flow refuses because that job ended. One before any submission, or after
+    # submissions Batch all refused with a client error, releases it. A cancellation retains it.
+    watched: _WatchedDetectJobs | None = None
+    async with admission.execution():
+        try:
+            async with bootstrap.open_detect_jobs(
+                settings, machine_type=machine_type, spot=spot
+            ) as jobs:
+                watched = _WatchedDetectJobs(jobs)
+                return await bootstrap.duplicates_detect_flow(
+                    watched, settings, machine_type=machine_type, spot=spot
+                ).fn(job, False)
+        except Exception as exc:
+            if watched is not None and watched.submitted and not isinstance(exc, DetectionRefused):
+                raise
+            failure = exc
+    raise failure
+
+
+class _WatchedDetectJobs:
+    """Passes calls on to ``DetectJobs``, noting once a submission may have created a job."""
+
+    def __init__(self, jobs: DetectJobs) -> None:
+        self._jobs = jobs
+        self.submitted = False
+
+    async def submit_detect(self, job: DetectJob) -> str:
+        earlier = self.submitted
+        self.submitted = True
+        try:
+            return await self._jobs.submit_detect(job)
+        except BatchRequestRejected:
+            self.submitted = earlier
+            raise
+
+    async def active_detect_jobs(self, export_id: str) -> list[str]:
+        return await self._jobs.active_detect_jobs(export_id)
+
+    async def wait(self, name: str) -> JobOutcome:
+        return await self._jobs.wait(name)
 
 
 async def _download(command: DownloadDataset, family: ArchiveFamily) -> BatchDownloadResult:
@@ -478,6 +595,12 @@ def serve() -> None:
         # Unscheduled: run by hand until it follows the S2 update.
         RunnerDeployment.from_flow(
             duplicates_export,
+            DEPLOYMENT,
+            entrypoint_type=EntrypointType.MODULE_PATH,
+            concurrency_limit=1,
+        ),
+        RunnerDeployment.from_flow(
+            duplicates_detect,
             DEPLOYMENT,
             entrypoint_type=EntrypointType.MODULE_PATH,
             concurrency_limit=1,

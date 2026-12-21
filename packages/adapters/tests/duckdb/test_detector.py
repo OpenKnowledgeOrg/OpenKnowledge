@@ -37,8 +37,10 @@ from openknowledge_adapters.duckdb import (
     verify_export,
 )
 from openknowledge_adapters.duckdb import detector as duckdb_detector
+from openknowledge_core.duplicates import publish_service
 from openknowledge_core.duplicates.errors import DetectionMemoryError, DetectionRefused
 from openknowledge_core.duplicates.models import DetectOptions
+from openknowledge_core.duplicates.quality_gate import final_sample
 
 
 def _write_pr125_parquet(
@@ -1698,6 +1700,20 @@ def test_counts_release_ready_and_output_sha256(tmp_path: Path) -> None:
     for fname, digest in counts_rel["output_sha256"].items():
         assert len(digest) == 64 and digest == digest.lower()
         assert digest == _sha256(out_rel / fname)
+    # The publish gate redraws the same final audit from the written paper_groups.parquet.
+    groups_path = out_rel / "paper_groups.parquet"
+    with groups_path.open("rb") as groups:
+        redrawn_sha, redrawn = final_sample(
+            publish_service._hidden_decisions(groups, groups_path),  # pyright: ignore[reportPrivateUsage]
+            manifest_sha256=pin,
+            rule_version=counts_rel["rule_version"],
+            sample_seed=counts_rel["quality_gate"]["sample_seed"],
+        )
+    assert redrawn_sha == counts_rel["quality_gate"]["final_audit"]["decision_sha256"]
+    final_items = json.loads((out_rel / "final_items.json").read_text(encoding="utf-8"))
+    assert [
+        (it["pid"], it["paper_a"]["corpusid"], it["paper_b"]["corpusid"]) for it in final_items
+    ] == redrawn
 
     # 5. Release mode with empty review files (0 answers, 0 passed strata) -> release_ready=False
     empty_j1, empty_j2, empty_hum = (

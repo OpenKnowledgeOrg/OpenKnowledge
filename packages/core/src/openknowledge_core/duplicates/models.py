@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, NamedTuple
+from typing import Annotated, Literal, NamedTuple, get_args
 from uuid import UUID, uuid4
 
 from pydantic import (
@@ -68,22 +69,41 @@ RELEASE_TARGETS = (
 # Read tables built from papers, which may lag it by a build.
 BUILT_FROM_PAPERS = ("paper_xwalk", "paper_abstract_best")
 
+DUPLICATE_TABLES: tuple[Literal["paper_groups", "paper_links", "paper_flags"], ...] = (
+    "paper_groups",
+    "paper_links",
+    "paper_flags",
+)
+type DuplicateTableName = Literal["paper_groups", "paper_links", "paper_flags"]
+
+DetectMachineType = Literal[
+    "n2-highmem-8",
+    "n2-highmem-16",
+    "n2-highmem-32",
+    "n2-highmem-48",
+]
+ALLOWED_DETECT_MACHINE_TYPES: tuple[DetectMachineType, ...] = get_args(DetectMachineType)
+
 __all__ = [
+    "ALLOWED_DETECT_MACHINE_TYPES",
     "BUILT_FROM_PAPERS",
     "DATASETS",
     "DEFAULT_RULE_VERSION",
     "DEFAULT_SAMPLE_SEED",
     "DETECT_FAMILY",
+    "DUPLICATE_TABLES",
     "OUTPUT_PREFIX",
     "PARQUET",
     "PREFIX",
     "RELEASE_TARGETS",
     "DetectCandidateCounts",
     "DetectJob",
+    "DetectMachineType",
     "DetectOptions",
     "DetectPaths",
     "DetectSubsetInfo",
     "DetectTelemetry",
+    "DuplicateTableName",
     "ExportDataset",
     "ExportFile",
     "ExportId",
@@ -91,10 +111,15 @@ __all__ = [
     "KeyRange",
     "LiveTable",
     "OutputTag",
+    "PublishGateEvidence",
+    "PublishPlan",
+    "PublishedTable",
     "RuleVersion",
     "Sha256Hex",
+    "TablePublishSpec",
     "default_output_tag",
     "key_ranges",
+    "safe_stage_suffix",
     "select_subset_parts",
 ]
 
@@ -310,3 +335,78 @@ def select_subset_parts(
         ),
         "openalex_works": manifest.files["openalex_works"],
     }
+
+
+def safe_stage_suffix(build_label: str) -> str:
+    """Sanitize a build/export identifier for ClickHouse ``__stage_<suffix>`` table names."""
+    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", build_label).strip("_")
+    if not cleaned:
+        raise ValueError(f"Cannot build safe staging suffix from {build_label!r}")
+    return cleaned
+
+
+class PublishGateEvidence(BaseModel):
+    """Audited two-stage release quality-gate report required before publishing to ClickHouse."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    export_id: ExportId
+    build_id: PositiveInt = Field(lt=2**32)
+    rule_version: RuleVersion
+    manifest_sha256: Sha256Hex
+    stage1_passed: bool
+    stage2_passed: bool
+    approved_hide_passes: tuple[str, ...] = ()
+    """Blocking passes (e.g. 'P1', 'P2') approved for hiding by Stage 1; must match counts.json."""
+    decision_sha256: Sha256Hex | None = None
+    """Required when hidden_records > 0; must match counts.json final_audit.decision_sha256."""
+    final_audit_answers_sha256: Sha256Hex | None = None
+    """Required when hidden_records > 0; lowercase SHA-256 of the Stage 2 answers JSONL."""
+    paper_groups_rows: NonNegativeInt
+    paper_links_rows: NonNegativeInt
+    paper_flags_rows: NonNegativeInt
+    hidden_records: NonNegativeInt = 0
+    release_exclusions_sha256: Sha256Hex | None = None
+    """Required when hidden_records > 0; must match counts.json release_exclusions_sha256."""
+
+
+class TablePublishSpec(BaseModel):
+    """One duplicate-detection Parquet table staged and atomically swapped into ClickHouse."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    table: DuplicateTableName
+    staging_prefix: str
+    """Each publish attempt stages into ``<staging_prefix>_<attempt id>``."""
+    parquet_path: Path
+    sha256: Sha256Hex
+    """The digest the audit gate validated; the publisher checks the bytes it streams against it."""
+    expected_rows: NonNegativeInt
+    materialize_projections: tuple[str, ...] = ()
+
+
+class PublishPlan(BaseModel):
+    """Validated publication plan passed from core to the ClickHouse publisher adapter."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    export_id: ExportId
+    build_id: PositiveInt = Field(lt=2**32)
+    rule_version: RuleVersion
+    manifest_sha256: Sha256Hex
+    approved_hide_passes: tuple[str, ...]
+    hidden_records: NonNegativeInt
+    tables: tuple[TablePublishSpec, ...]
+
+
+class PublishedTable(BaseModel):
+    """Post-swap live table state returned by ClickHouse after atomic publication."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    table: DuplicateTableName
+    staging_table: str
+    loaded_rows: NonNegativeInt
+    live_rows: NonNegativeInt
+    table_uuid: UUID
+    projections_materialized: tuple[str, ...] = ()

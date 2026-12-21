@@ -6,7 +6,7 @@ import json
 import os
 import re
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Mapping
 from contextlib import aclosing
 from pathlib import Path
 from typing import Any
@@ -161,7 +161,7 @@ class ClickHouseClient:
         self,
         query: str,
         *,
-        data: str | bytes | None = None,
+        data: str | bytes | AsyncIterable[bytes] | None = None,
         query_id: str | None = None,
         **parameters: str,
     ) -> int:
@@ -173,7 +173,7 @@ class ClickHouseClient:
         self,
         query: str,
         *,
-        data: str | bytes | None = None,
+        data: str | bytes | AsyncIterable[bytes] | None = None,
         query_id: str | None = None,
         **parameters: str,
     ) -> httpx.Response:

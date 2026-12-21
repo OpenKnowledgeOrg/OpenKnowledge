@@ -1,4 +1,4 @@
-"""Failures of duplicate input export and detection."""
+"""Failures of duplicate input export, detection, and publication."""
 
 from openknowledge_core.ingestion.errors import ExportRefused, IngestionError
 
@@ -11,4 +11,18 @@ class DetectionMemoryError(DetectionRefused):
     """Detection exceeded its Python or DuckDB memory budget."""
 
 
-__all__ = ["DetectionMemoryError", "DetectionRefused", "ExportRefused"]
+class PublishRefused(IngestionError):
+    """Publication to ClickHouse was refused by the audit gate or integrity checks."""
+
+
+class PublishUnrecovered(PublishRefused):
+    """A failed publish could not restore every live table, which may now hold mixed builds."""
+
+
+__all__ = [
+    "DetectionMemoryError",
+    "DetectionRefused",
+    "ExportRefused",
+    "PublishRefused",
+    "PublishUnrecovered",
+]
