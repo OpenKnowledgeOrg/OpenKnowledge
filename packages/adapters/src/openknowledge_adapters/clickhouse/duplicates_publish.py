@@ -31,8 +31,10 @@ RECOVERY_ROUNDS = 4
 NAME_HEX = 16
 # Reads of system.tables back off 1, 2, 4, 8, 16, then 30 poll units, about 3 minutes in all
 # at the default 1 s poll, so a ClickHouse restart mid-recovery does not exhaust the retries.
+# Each read gets its own deadline, so a server that never answers costs minutes, not hours.
 TABLES_READ_RETRIES = 10
 TABLES_READ_MAX_BACKOFF = 30
+TABLES_READ_TIMEOUT_SECONDS = 30.0
 
 
 def _try_parse_nonzero_uuid(raw: Any) -> UUID | None:  # noqa: ANN401 - raw JSON cell from CH
@@ -543,11 +545,20 @@ class ClickHouseDuplicatePublisher:
     async def _tables_info_retrying(self, names: list[str]) -> dict[str, dict[str, Any]]:
         for attempt in range(TABLES_READ_RETRIES):
             try:
-                return await self._tables_info(names)
+                return await self._tables_info_once(names)
             except TableUnavailable:
                 log.warning("system.tables read failed; retrying", exc_info=True)
                 await asyncio.sleep(self._poll_seconds * min(2**attempt, TABLES_READ_MAX_BACKOFF))
-        return await self._tables_info(names)
+        return await self._tables_info_once(names)
+
+    async def _tables_info_once(self, names: list[str]) -> dict[str, dict[str, Any]]:
+        try:
+            async with asyncio.timeout(TABLES_READ_TIMEOUT_SECONDS):
+                return await self._tables_info(names)
+        except TimeoutError as exc:
+            raise TableUnavailable(
+                f"system.tables read took over {TABLES_READ_TIMEOUT_SECONDS:g} s"
+            ) from exc
 
     async def _tables_info(self, names: list[str]) -> dict[str, dict[str, Any]]:
         array_param = "[" + ", ".join(literal(name) for name in names) + "]"
@@ -569,13 +580,15 @@ class ClickHouseDuplicatePublisher:
             return
         try:
             current = await self._tables_info_retrying(staging_tables)
-        except Exception:
+        except BaseException as exc:
             log.error(
                 "Cannot verify staging table UUIDs in system.tables; skipping cleanup of %s, "
                 "and the next publish refuses while any of them holds rows",
                 ", ".join(staging_tables),
                 exc_info=True,
             )
+            if not isinstance(exc, Exception):
+                raise
             return
 
         for name in staging_tables:

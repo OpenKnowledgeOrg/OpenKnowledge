@@ -181,40 +181,42 @@ atomic `EXCHANGE TABLES`, so a reader can see a mix of builds across the three t
 The only reader, `ClickHouseMemberships`, reads `paper_groups` alone and checks its pinned UUID and
 row count before and after each lookup, so it refuses a swap of that table during a read; nothing
 yet guards a reader that combines `paper_groups` with `paper_links` or `paper_flags`. Such a
-reader must pin the UUIDs of all three tables before and after its read and retry or refuse when
-any of them changed, since a matching `build_id` alone does not rule out a mixed read. Before it
-reads the live tables, `ClickHouseDuplicatePublisher` renames every leftover `__stage_*` table,
-fenced or not, to a fresh fenced name, so an `EXCHANGE` an earlier attempt left in flight fails
-even when it targets an empty table. It then refuses if a leftover holds rows or could not be
-fenced, naming each with its UUID, or if live tables hold mixed `build_id`s; empty leftovers are
-dropped under their new names, which no earlier statement knows. Each attempt stages into
-`<table>__stage_<export_id>_<attempt>` with a fresh 16-hex attempt id, so an `EXCHANGE` of an
-earlier attempt can never land on a retry's tables. It then snapshots all live and staging
-UUIDs from `system.tables`, and verifies post-swap UUIDs and exact row counts inside the same
-rollback-protected block. Each `EXCHANGE` carries its own `query_id`. ClickHouse does not cancel
-an HTTP query when the client disconnects, so an `EXCHANGE` whose answer was lost may still land
-later. Before reading any state, recovery therefore logs and then renames every staging table to
-a fresh `__stage_<export_id>_<attempt>__fenced_<id>` name, which makes any late `EXCHANGE` fail
-for want of its table; if a rename does not take, it reports the names that exist instead. It
-then reads the UUIDs, swaps back by UUID each live table that holds the new build, and repeats
-the fence and the read after each rollback `EXCHANGE`, so what it reports is always read last.
-Once every live table holds its pre-publish UUID, it drops only fenced tables holding the failed
-build, so the same export can be retried. If recovery cannot establish that state, it raises
-`PublishUnrecovered`, which says the live tables may hold mixed builds and names each table's
-pre-publish UUID, the failed build's UUID, where its counterpart sits and every `EXCHANGE`
-`query_id`; nothing is dropped then.
+reader must check the UUIDs of all three tables before and after its read and refuse when they
+differ from the UUIDs one publish reported, as `ClickHouseMemberships` does for `paper_groups`;
+comparing a read's own before and after UUIDs, or matching `build_id`s, does not rule out a mixed
+read. Before it reads the live tables, `ClickHouseDuplicatePublisher` renames every leftover
+`__stage_*` table, fenced or not, to a fresh fenced name, so an `EXCHANGE` an earlier attempt
+left in flight fails even when it targets an empty table. It then refuses if a leftover holds rows
+or could not be fenced, naming each with its UUID, or if live tables hold mixed `build_id`s; empty
+leftovers are dropped under their new names, which no earlier statement knows. Each attempt stages
+into `<table>__stage_<export_id>_<attempt>` with a fresh 16-hex attempt id, so an `EXCHANGE` of an
+earlier attempt can never land on a retry's tables. It then snapshots all live and staging UUIDs
+from `system.tables`, and verifies post-swap UUIDs and exact row counts inside the same
+rollback-protected block. Each `EXCHANGE` carries its own `query_id`. ClickHouse does not cancel an
+HTTP query when the client disconnects, so an `EXCHANGE` whose answer was lost may still land later.
+Before reading any state, recovery therefore logs and then renames every staging table to a fresh
+`__stage_<export_id>_<attempt>__fenced_<id>` name, which makes any late `EXCHANGE` fail for want of
+its table; if a rename does not take, it reports the names that exist instead. It then reads the
+UUIDs, swaps back by UUID each live table that holds the new build, and repeats the fence and the
+read after each rollback `EXCHANGE`, so what it reports is always read last. Once every live table
+holds its pre-publish UUID, it drops only fenced tables holding the failed build, so the same export
+can be retried. If recovery cannot establish that state, it raises `PublishUnrecovered`, which says
+the live tables may hold mixed builds and names each table's pre-publish UUID, the failed build's
+UUID, where its counterpart sits and every `EXCHANGE` `query_id`; nothing is dropped then.
 After a successful swap the superseded tables sit under the staging names and are dropped by
 UUID. A drop that fails, or a cleanup skipped because `system.tables` stayed unreadable, is
-logged as an error and leaves a non-empty `__stage_*` table behind, so the next publish refuses
-until someone compares its UUID with the log and drops it by hand.
+logged as an error and leaves the `__stage_*` tables behind. If one holds rows, the next publish
+refuses until someone compares its UUID with the log and drops it by hand.
 The publish user needs `GRANT SELECT ON system.mutations` in addition to
 `ALL ON openknowledge.*`.
 
 Recovery runs to completion through ordinary task cancellation, such as one Ctrl-C or a Prefect
 cancellation. A second Ctrl-C under `asyncio.run`, `SIGTERM`, `SIGKILL` or a lost VM ends it
-part-way. After `PublishUnrecovered` or such a hard stop, compare UUIDs with the log, not
-`build_id`s: a republished export gives both generations the same `build_id`. The publisher logs
-both UUIDs and the staging name of every table before its first `EXCHANGE`.
+part-way. While ClickHouse is unreachable, each `system.tables` read retries for about 3 minutes,
+so recovery can take several minutes; wait for it rather than pressing Ctrl-C again. After
+`PublishUnrecovered` or such a hard stop, compare UUIDs with the log, not `build_id`s: a
+republished export gives both generations the same `build_id`. The publisher logs both UUIDs and
+the staging name of every table before its first `EXCHANGE`.
 
 ```sql
 -- Fence first: give every __stage_<export_id>_<attempt> table of the run, fenced or not, a new
