@@ -213,10 +213,11 @@ The publish user needs `GRANT SELECT ON system.mutations` in addition to
 Recovery runs to completion through ordinary task cancellation, such as one Ctrl-C or a Prefect
 cancellation. A second Ctrl-C under `asyncio.run`, `SIGTERM`, `SIGKILL` or a lost VM ends it
 part-way. While ClickHouse is unreachable, each `system.tables` read retries for about 3 minutes,
-so recovery can take several minutes; wait for it rather than pressing Ctrl-C again. After
-`PublishUnrecovered` or such a hard stop, compare UUIDs with the log, not `build_id`s: a
-republished export gives both generations the same `build_id`. The publisher logs both UUIDs and
-the staging name of every table before its first `EXCHANGE`.
+or up to about 8.5 minutes when the server accepts connections but never answers, so recovery can
+take several minutes; wait for it rather than pressing Ctrl-C again. After `PublishUnrecovered` or
+such a hard stop, compare UUIDs with the log, not `build_id`s: a republished export gives both
+generations the same `build_id`. The publisher logs both UUIDs and the staging name of every table
+before its first `EXCHANGE`.
 
 ```sql
 -- Fence first: give every __stage_<export_id>_<attempt> table of the run, fenced or not, a new

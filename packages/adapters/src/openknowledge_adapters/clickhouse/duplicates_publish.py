@@ -29,9 +29,9 @@ FENCE = "__fenced_"
 RECOVERY_ROUNDS = 4
 # 64 random bits, so a name of this attempt never reuses one an earlier statement may target.
 NAME_HEX = 16
-# Reads of system.tables back off 1, 2, 4, 8, 16, then 30 poll units, about 3 minutes in all
-# at the default 1 s poll, so a ClickHouse restart mid-recovery does not exhaust the retries.
-# Each read gets its own deadline, so a server that never answers costs minutes, not hours.
+# Reads of system.tables back off 1, 2, 4, 8, 16, then 30 poll units, 181 s at the default 1 s
+# poll, so a ClickHouse restart mid-recovery does not exhaust the retries. Each of the 11 reads
+# gets its own 30 s deadline, so a server that never answers costs at most about 8.5 minutes.
 TABLES_READ_RETRIES = 10
 TABLES_READ_MAX_BACKOFF = 30
 TABLES_READ_TIMEOUT_SECONDS = 30.0
