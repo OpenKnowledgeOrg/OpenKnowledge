@@ -527,7 +527,7 @@ async def test_publisher_refuses_parquet_changed_after_validation(tmp_path: Path
             "could not fence paper_links__stage_20261207_",
         ),
         (
-            {"lost_response_exchange_on": "paper_groups", "system_tables_outage": 99},
+            {"lost_response_exchange_on": "paper_groups", "system_tables_outage": 10_000},
             "simulated system.tables outage",
         ),
     ],
@@ -592,12 +592,22 @@ async def test_publisher_post_swap_row_count_mismatch_rolls_back_all_swaps(
     _assert_pre_swap_live_restored(fake, pre_live_uuids)
 
 
-async def test_publisher_post_swap_check_rides_out_a_system_tables_blip(tmp_path: Path) -> None:
-    fake = _FakeClickHouseClient(system_tables_outage=1)
+async def test_publisher_post_swap_check_rides_out_a_system_tables_outage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sleeps: list[float] = []
 
-    published = await _publisher(fake).publish(_make_plan(tmp_path))
+    async def record(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", record)
+    fake = _FakeClickHouseClient(system_tables_outage=10)
+    publisher = ClickHouseDuplicatePublisher(fake, poll_seconds=1.0)  # type: ignore[arg-type]
+
+    published = await publisher.publish(_make_plan(tmp_path))
 
     assert [p.table_uuid for p in published] == [fake.tables[p.table].uuid for p in published]
+    assert sleeps == [1, 2, 4, 8, 16, 30, 30, 30, 30, 30]
 
 
 async def test_publisher_preflight_refuses_mixed_live_builds_and_leftover_staging(
