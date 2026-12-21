@@ -180,7 +180,9 @@ no concurrent load or second publish can race on staging tables. Each table swap
 atomic `EXCHANGE TABLES`, so a reader can see a mix of builds across the three tables mid-swap.
 The only reader, `ClickHouseMemberships`, reads `paper_groups` alone and checks its pinned UUID and
 row count before and after each lookup, so it refuses a swap of that table during a read; nothing
-yet guards a reader that combines `paper_groups` with `paper_links` or `paper_flags`. Before it
+yet guards a reader that combines `paper_groups` with `paper_links` or `paper_flags`. Such a
+reader must pin the UUIDs of all three tables before and after its read and retry or refuse when
+any of them changed, since a matching `build_id` alone does not rule out a mixed read. Before it
 reads the live tables, `ClickHouseDuplicatePublisher` renames every leftover `__stage_*` table,
 fenced or not, to a fresh fenced name, so an `EXCHANGE` an earlier attempt left in flight fails
 even when it targets an empty table. It then refuses if a leftover holds rows or could not be
@@ -201,6 +203,10 @@ build, so the same export can be retried. If recovery cannot establish that stat
 `PublishUnrecovered`, which says the live tables may hold mixed builds and names each table's
 pre-publish UUID, the failed build's UUID, where its counterpart sits and every `EXCHANGE`
 `query_id`; nothing is dropped then.
+After a successful swap the superseded tables sit under the staging names and are dropped by
+UUID. A drop that fails, or a cleanup skipped because `system.tables` stayed unreadable, is
+logged as an error and leaves a non-empty `__stage_*` table behind, so the next publish refuses
+until someone compares its UUID with the log and drops it by hand.
 The publish user needs `GRANT SELECT ON system.mutations` in addition to
 `ALL ON openknowledge.*`.
 
