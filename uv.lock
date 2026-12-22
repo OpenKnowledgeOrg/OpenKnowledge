@@ -42,7 +42,7 @@ dev = [
     { name = "openknowledge-pipelines", editable = "pipelines" },
     { name = "pyarrow-stubs", specifier = ">=20.0.0.20261214,<21" },
     { name = "pydantic-settings", specifier = ">=2,<3" },
-    { name = "pyjwt", extras = ["crypto"], specifier = ">=2.10,<3" },
+    { name = "pyjwt", extras = ["crypto"], specifier = ">=2.15.1,<3" },
     { name = "pyright", extras = ["nodejs"], specifier = ">=1.1.414,<1.2" },
     { name = "pytest", specifier = ">=9.2.0,<10" },
     { name = "pytest-asyncio", specifier = ">=1.5.0,<2" },
@@ -59,7 +59,7 @@ services = [
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "openknowledge-contracts", editable = "packages/contracts" },
     { name = "pydantic-settings", specifier = ">=2,<3" },
-    { name = "pyjwt", extras = ["crypto"], specifier = ">=2.10,<3" },
+    { name = "pyjwt", extras = ["crypto"], specifier = ">=2.15.1,<3" },
     { name = "uvicorn", specifier = ">=0.30,<1" },
 ]
 
