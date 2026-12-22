@@ -1,0 +1,44 @@
+#!/bin/bash
+# Starts one service image without network or privileges and checks what it serves.
+set -euo pipefail
+target=$1
+image=$2
+
+id=$(docker run -d --read-only --network none --cap-drop ALL --security-opt no-new-privileges "$image")
+trap 'docker logs "$id" && docker rm -f "$id" >/dev/null' EXIT
+docker exec -i "$id" .venv/bin/python - "$target" <<'PY'
+import os, re, sys
+from pathlib import Path
+import httpx
+
+assert os.getuid() != 0
+target = sys.argv[1]
+for sibling in {"app", "search", "graph"} - {target}:
+    assert not Path("services", sibling).exists()
+assert Path("web").exists() == (target == "app")
+with httpx.Client(base_url="http://127.0.0.1:8080", transport=httpx.HTTPTransport(retries=5)) as client:
+    if target == "app":
+        page = client.get("/")
+        assert page.status_code == 200 and '<div id="root">' in page.text
+        asset = client.get(re.search(r'/assets/[^"]+\.js', page.text).group())
+        assert asset.status_code == 200 and "immutable" in asset.headers["cache-control"]
+        assert client.get("/api/missing").headers["content-type"] == "application/problem+json"
+        assert client.get("/api/v1/session").json()["mode"] == "disabled"
+        assert client.get("/api/v1/papers", params={"q": "example"}).status_code == 403
+    elif target == "graph":
+        import asyncio
+        from services.graph.main import compute_in_child
+        from services.graph.main_path import Citation, GraphInput, Version
+        from services.graph.postgres import PostgresRepository
+        assert client.post("/v1/tasks/graph", json={}).status_code == 403
+        graph = GraphInput(
+            version=Version(release="2026-12-01", manifest_sha256="a" * 64,
+                            layer="raw", algorithm="spc-forward-v1"),
+            seeds=("1",),
+            citations=(Citation(citation_id=1, cited="1", citing="2"),),
+        )
+        result = asyncio.run(asyncio.wait_for(compute_in_child(graph), timeout=10))
+        assert result.version == graph.version and result.citations == graph.citations
+    else:
+        assert client.post("/v1/papers", json={"q": "example"}).status_code == 403
+PY

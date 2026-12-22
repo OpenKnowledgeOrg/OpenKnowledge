@@ -55,10 +55,10 @@ async def observe(request: Request, call_next: RequestResponseEndpoint) -> Respo
         exception = type(exc).__name__
         # Exception text and validation inputs can contain cookies, IDs or upstream bodies.
         response = failure(request, 500, "internal_error")
+    response.headers.setdefault("Cache-Control", "no-store")
     response.headers.update(
         {
             "X-Request-ID": request.state.request_id,
-            "Cache-Control": "no-store",
             "Referrer-Policy": "no-referrer",
             "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": "frame-ancestors 'none'; base-uri 'none'; object-src 'none'",

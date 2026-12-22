@@ -37,7 +37,8 @@ env:
     assert vectors.shape == (1, 768), vectors.shape
 
 concurrency:
-  group: images-${{ github.ref }}
+  # Per event, so a manual GPU run never replaces a queued push.
+  group: images-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -271,6 +272,52 @@ jobs:
             echo
             echo "An embedding run's first \`okp embeddings embed\` takes \`--image-digest ${DIGEST}\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Every push to main publishes ok-app and ok-search, so a run replaced in the queue loses
+  # nothing. Pull requests build and check them in alpha.yml. ok-graph is never published.
+  publish-services:
+    if: github.event_name == 'push' && github.repository == 'OpenKnowledgeOrg/OpenKnowledge'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [app, search]
+    env:
+      TARGET: ${{ matrix.target }}
+      SERVICE_IMAGE: europe-west4-docker.pkg.dev/openknowledge-508216/openknowledge/ok-${{ matrix.target }}:${{ github.sha }}
+    permissions:
+      contents: read
+      id-token: write # workload identity federation, to push to Artifact Registry
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build service image
+        run: >-
+          docker build -f services/alpha.Dockerfile --target "$TARGET" --platform linux/amd64
+          --provenance=false --sbom=false -t "$SERVICE_IMAGE" .
+      - name: Check isolated startup, access defaults
+        run: .github/check-service-image.sh "$TARGET" "$SERVICE_IMAGE"
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        id: auth
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_PUBLISHER_SERVICE_ACCOUNT }}
+          token_format: access_token
+          create_credentials_file: false
+      - name: Log in to Artifact Registry
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: >-
+          printf '%s' "$ACCESS_TOKEN" |
+          docker login --username oauth2accesstoken --password-stdin europe-west4-docker.pkg.dev
+      # Pushes the image that was just checked, without a second build.
+      - name: Push and write the digest to the summary
+        run: |
+          docker push --quiet "$SERVICE_IMAGE"
+          digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$SERVICE_IMAGE")
+          echo "Pin ok-$TARGET to \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
 
   # Opens or updates one rolling pull request in Infra that pins the new image.
   # Skipped until the INFRA_PIN_APP_ID variable names the GitHub App.
