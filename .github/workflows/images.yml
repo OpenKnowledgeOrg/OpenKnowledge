@@ -37,7 +37,8 @@ env:
     assert vectors.shape == (1, 768), vectors.shape
 
 concurrency:
-  group: images-${{ github.ref }}
+  # Per event, so a manual GPU run never replaces a queued push.
+  group: images-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
