@@ -2,6 +2,7 @@ from typing import Any
 
 import pytest
 
+from openknowledge_contracts.api import estimated_words
 from openknowledge_contracts.search import PAPERS, SearchField, index_body
 
 # The mapping of each type that is not mapped as its own name.
@@ -79,3 +80,23 @@ def test_invalid_field_options_are_rejected() -> None:
         SearchField(
             "invalid", "text", subfields=(SearchField("a", "text"), SearchField("a", "text"))
         )
+
+
+@pytest.mark.parametrize(
+    ("q", "terms", "estimate"),
+    [
+        ("हिन्दी भाषा विज्ञान", 3, 3),
+        ("ภาษาไทยเป็นภาษา", 1, 1),
+        ("ภาษาไทยBERT", 2, 2),
+        ("한국어 단어", 2, 2),
+        ("⼀〇字ひ", 4, 4),
+        ("CO₂ naïve cafe\u0301", 3, 3),
+        ("😀😀‼↔", 4, 4),
+        ("👨\u200d👩\u200d👧 ❤\ufe0f 👍🏽", 3, 6),
+        ("カタカナ", 1, 4),
+        ("don't 3.14", 2, 4),
+    ],
+)
+def test_estimate_is_never_below_the_standard_tokenizer(q: str, terms: int, estimate: int) -> None:
+    """The terms are the answers of `_analyze` in OpenSearch 3.9.0."""
+    assert estimated_words(q) == estimate >= terms

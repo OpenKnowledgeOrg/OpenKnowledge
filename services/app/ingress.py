@@ -7,8 +7,8 @@ from fastapi import Request
 from services.app.settings import Settings
 from services.http import Problem
 
-# Set by the load balancer, which overwrites what a browser sends.
-CLIENT_IP_HEADER = "X-OK-Client-IP"
+# Set by Cloudflare, which overwrites what a browser sends.
+CLIENT_IP_HEADER = "CF-Connecting-IP"
 _LOOPBACK = ("127.0.0.1", "::1")
 
 type Client = IPv4Address | IPv6Network

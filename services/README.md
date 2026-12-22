@@ -82,20 +82,21 @@ login. These two routes then never read a session or call WorkOS, and results en
 Abstracts and TLDRs stay null there, with `text_hidden` true, until `OK_PUBLIC_ABSTRACTS=true`.
 The TLS, `FORWARDED_ALLOW_IPS` and Host rules for WorkOS apply here too.
 
-Every deployment, public or not, needs a load balancer that sets `X-OK-Client-IP` to the
-address of the connecting client and overwrites any value the browser sent. Search, paper
-pages, login start and callback answer `403` if the header is missing, repeated or not one
-IP address. The app cannot tell a forged header from a real one, so nothing but the load
-balancer may reach it. IPv6 clients are grouped by /64. Addresses stay in memory and never
-reach the logs.
+Every deployment, public or not, runs behind the Cloudflare proxy. It sets `CF-Connecting-IP`
+to the address of the connecting client and overwrites any value the browser sent. Search,
+paper pages, login start and callback answer `403` if the header is missing, repeated or not
+one IP address, so the public edge comes before hosted login. The app cannot tell a forged
+header from a real one, so only Cloudflare may reach `ok-app`. IPv6 clients are grouped by
+/64. Addresses stay in memory and never reach the logs.
 
 The limits are defined in `services/app/limits.py`: a request rate per client, slots for
 running requests, and a short queue that serves waiting clients in turn. They also apply to
-signed-in and dev use. Every `429` carries `Retry-After` in seconds. A search keeps its slot
-until the search service has answered or timed out, even if the browser is gone. The limits
-count within one process, so they need the single instance and worker described above.
+signed-in and dev use. Every `429` carries `Retry-After` in seconds. A request keeps its slot
+until the search service has answered or timed out, even if the browser is gone. That service
+stops first, after `READ_SECONDS`, and closing its connection cancels the work in OpenSearch.
+The limits count within one process, so they need the single instance and worker described above.
 
-Still open before switching this on: the load balancer with its own limits and the cost of
+Still open before switching this on: the public edge with its own limits and the cost of
 common-word searches under load. `OK_PUBLIC_ABSTRACTS` also waits for a legal check.
 Pending logins still share one table, which many addresses together can fill.
 

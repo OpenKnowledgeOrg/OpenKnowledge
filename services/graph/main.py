@@ -12,7 +12,7 @@ from pydantic import UUID4, BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from services.graph.main_path import Digest, GraphInput, MainPath
-from services.http import Origin, Problem, api, read_json
+from services.http import Origin, Problem, RateLimited, api, read_json
 from services.service_auth import GOOGLE_KEYS, require_google_caller
 from services.signing import SigningKeys
 
@@ -130,7 +130,7 @@ def create_app(*, repository: Repository | None = None) -> FastAPI:
         if repository is None:
             raise Problem(503, "graph_unavailable")
         if slot.locked():
-            raise Problem(429, "rate_limited")
+            raise RateLimited()
         try:
             async with asyncio.timeout(DEADLINE), slot:
                 if request.query_params:

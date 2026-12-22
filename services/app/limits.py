@@ -8,8 +8,9 @@ from dataclasses import dataclass, field
 from math import ceil
 from time import monotonic
 
-from openknowledge_contracts.api import CONCURRENT_READS
+from openknowledge_contracts.api import CONCURRENT_READS, READ_SECONDS
 from services.problem import RateLimited
+from services.service_auth import TOKEN_SECONDS
 
 
 # Compared by identity: two policies with equal numbers still have separate budgets.
@@ -29,20 +30,37 @@ class Work(Rate):
 
     slots: int
     slots_per_client: int
+    wait_seconds: float
 
 
 @dataclass(frozen=True)
 class Bounds:
+    # Holds exactly as long as it exceeds the clients that can run or wait, about 20.
     clients: int = 10_000
     waiting: int = 16
     waiting_per_client: int = 6
-    wait_seconds: float = 1.5
 
+
+# Outlasts search, so a slot becomes free only after its work in the store has ended.
+UPSTREAM_SECONDS = READ_SECONDS + 2
 
 # One sign-in spends two, so ten people behind one address can start together.
 LOGIN = Rate(per_minute=40, burst=20)
-DETAIL = Work(per_minute=240, burst=60, slots=1, slots_per_client=1)
-SEARCH = Work(per_minute=120, burst=30, slots=CONCURRENT_READS - DETAIL.slots, slots_per_client=2)
+DETAIL = Work(
+    per_minute=240,
+    burst=60,
+    slots=1,
+    slots_per_client=1,
+    # As long as one request can hold the only slot, so that the next client gets its turn.
+    wait_seconds=TOKEN_SECONDS + UPSTREAM_SECONDS,
+)
+SEARCH = Work(
+    per_minute=120,
+    burst=30,
+    slots=CONCURRENT_READS - DETAIL.slots,
+    slots_per_client=2,
+    wait_seconds=1.5,
+)
 
 
 @dataclass
@@ -133,7 +151,7 @@ class Limiter:
     async def _wait(self, client: Hashable, pool: _Pool) -> None:
         """Return with a slot, or raise without one."""
         queues = [p.waiting for p in self._pools.values()]
-        refused = RateLimited(ceil(self._bounds.wait_seconds))
+        refused = RateLimited(ceil(pool.work.wait_seconds))
         if (
             sum(len(waiters) for queue in queues for waiters in queue.values())
             >= self._bounds.waiting
@@ -144,7 +162,7 @@ class Limiter:
         waiter = pool.enqueue(client)
         try:
             # Unlike wait_for, this never cancels the waiter: it is done only if it has a slot.
-            await wait((waiter,), timeout=self._bounds.wait_seconds)
+            await wait((waiter,), timeout=pool.work.wait_seconds)
         except CancelledError:
             if waiter.done():
                 pool.release(client)

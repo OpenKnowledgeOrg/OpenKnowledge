@@ -14,8 +14,8 @@ from openknowledge_contracts.api import (
     SearchRequest,
     SearchResponse,
 )
-from services.app.ingress import identify, require_origin
-from services.app.limits import DETAIL, SEARCH, Limiter
+from services.app.ingress import Client, identify, require_origin
+from services.app.limits import DETAIL, SEARCH, UPSTREAM_SECONDS, Limiter
 from services.app.settings import Settings
 from services.app.user.sessions import Sessions
 from services.http import Problem, fetch
@@ -57,13 +57,15 @@ def _without_text[T: Paper](paper: T) -> T:
 
 
 def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
-    async def require_access(request: Request) -> None:
+    # A dependency, so that it runs before the parameters are validated.
+    async def admitted(request: Request) -> Client:
         if config.ok_public_search:
             require_origin(request, config)
         else:
             await sessions.require_access(request)
+        return identify(request, config)
 
-    router = APIRouter(dependencies=[Depends(require_access)])
+    router = APIRouter(dependencies=[Depends(admitted)])
 
     def visible[T: Paper](paper: T) -> T:
         hidden = config.ok_public_search and not config.ok_public_abstracts
@@ -84,15 +86,18 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
             json=query.model_dump(exclude_none=True) if query else None,
             headers=headers,
         )
-        payload = await fetch(upstream, seconds=8, internal=True)
+        payload = await fetch(upstream, seconds=UPSTREAM_SECONDS, internal=True)
         try:
             return model.model_validate_json(payload, strict=True)
         except ValidationError:
             raise Problem(503, "upstream_unavailable") from None
 
     @router.get("/papers")
-    async def papers(request: Request, query: Annotated[SearchRequest, Query()]) -> SearchResponse:
-        client = identify(request, config)
+    async def papers(
+        request: Request,
+        client: Annotated[Client, Depends(admitted)],
+        query: Annotated[SearchRequest, Query()],
+    ) -> SearchResponse:
         if config.ok_public_search and query.offset + query.limit > PUBLIC_WINDOW:
             raise Problem(400, "invalid_parameter")
         async with limiter.admit(client, SEARCH):
@@ -104,8 +109,10 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
         return page
 
     @router.get("/papers/{paper_id}")
-    async def detail(request: Request, paper_id: CorpusId) -> PaperDetail:
-        async with limiter.admit(identify(request, config), DETAIL):
+    async def detail(
+        request: Request, client: Annotated[Client, Depends(admitted)], paper_id: CorpusId
+    ) -> PaperDetail:
+        async with limiter.admit(client, DETAIL):
             result = await read(request, f"papers/{paper_id}", PaperLookup)
         if result.data is None:
             raise Problem(404, "paper_not_found")

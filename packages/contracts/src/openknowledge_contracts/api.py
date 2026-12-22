@@ -2,6 +2,7 @@
 
 import re
 from typing import Annotated, Literal, Self
+from unicodedata import category, east_asian_width, name
 
 from pydantic import (
     AfterValidator,
@@ -24,19 +25,39 @@ WINDOW = 10_000
 MAX_WORDS = 100
 # Reads that search runs at once. It refuses more, so the app shares these out.
 CONCURRENT_READS = 4
+# Search ends every read, with its work in the store, within this time.
+READ_SECONDS = 6
 
-# The standard tokenizer (Unicode UAX #29) makes a term of each Han and Hiragana character,
-# but keeps a Korean word whole. Katakana runs are counted by character to stay on the high side.
-_CJK = (
-    r"\u3040-\u30ff\u31f0-\u31ff\uff66-\uff9f"  # Kana
-    r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003ffff"  # Han
-)
-_WORD = re.compile(rf"[{_CJK}]|[^\W_{_CJK}]+")
+# Written without spaces, so the tokenizer keeps a run whole but starts a term where it meets
+# another script.
+_UNSPACED = ("THAI", "LAO", "KHMER", "MYANMAR", "TAI ", "NEW TAI")
+_HANGUL = ("HANGUL", "HALFWIDTH HANGUL")
+_TERM = re.compile(r"1m*|[wm]+|[tm]+")
+
+
+def _role(c: str) -> str:
+    """1: a term of its own, w: part of a word, t: the same without spaces, m: joins either."""
+    kind = category(c)
+    if (kind[0] == "S" and not c.isascii()) or c in "‼⁉〰":
+        return "1"
+    if kind[0] == "M" or c in "\u200c\u200d":
+        return "m"
+    if kind[0] == "L" or kind in ("Nd", "Nl"):
+        script = name(c, "")
+        if east_asian_width(c) in "WH" and not script.startswith(_HANGUL):
+            return "1"
+        return "t" if script.startswith(_UNSPACED) else "w"
+    return " "
 
 
 def estimated_words(q: str) -> int:
-    """Estimate how many terms an analyzer makes of a query, erring on the high side."""
-    return len(_WORD.findall(q))
+    """Count the terms Lucene's standard tokenizer makes of a query, or somewhat more.
+
+    Each Han and Hiragana character and each emoji is a term. Katakana, emoji sequences, other
+    symbols and words with inner punctuation (3.14, don't) count higher than their terms. Only
+    rare characters newer than Lucene's Unicode version can count lower.
+    """
+    return len(_TERM.findall("".join(map(_role, q))))
 
 
 class SearchRequest(BaseModel):

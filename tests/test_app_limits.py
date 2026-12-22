@@ -4,13 +4,22 @@ import asyncio
 
 import pytest
 
-from services.app.limits import DETAIL, SEARCH, Bounds, Limiter, Rate
+from services.app.limits import DETAIL, LOGIN, SEARCH, Bounds, Limiter, Rate, Work
 from services.problem import RateLimited
 
 
 async def turn() -> None:
     for _ in range(5):
         await asyncio.sleep(0)
+
+
+def test_policies() -> None:
+    assert [(p.per_minute, p.burst) for p in (SEARCH, DETAIL, LOGIN)] == [
+        (120, 30),
+        (240, 60),
+        (40, 20),
+    ]
+    assert [(p.slots, p.slots_per_client) for p in (SEARCH, DETAIL)] == [(3, 2), (1, 1)]
 
 
 def test_budget_refills_and_state_stays_bounded() -> None:
@@ -85,6 +94,12 @@ async def test_slots_are_shared_in_turn_and_never_leak() -> None:
         finish["a1"].set()
         await turn()
         assert greedy[3].cancelled() and served[6:] == ["a4"]
+        # a5 leaves while it still waits, so the next slot goes to a6.
+        greedy[5].cancel()
+        await turn()
+        finish["a2"].set()
+        await turn()
+        assert greedy[5].cancelled() and served[7:] == ["a6"]
         for task in (*greedy, *others):
             task.cancel()
         await asyncio.gather(*greedy, *others, return_exceptions=True)
@@ -98,12 +113,29 @@ async def test_slots_are_shared_in_turn_and_never_leak() -> None:
 
 
 async def test_waiting_ends_without_keeping_a_place() -> None:
-    limiter = Limiter(bounds=Bounds(waiting=1, wait_seconds=0.01), clock=lambda: 0)
-    async with limiter.admit("a", DETAIL):
+    limiter = Limiter(bounds=Bounds(waiting=1), clock=lambda: 0)
+    brief = Work(per_minute=60, burst=9, slots=1, slots_per_client=1, wait_seconds=0.01)
+    async with limiter.admit("a", brief):
         for _ in range(2):
             with pytest.raises(RateLimited) as refused:
-                async with limiter.admit("b", DETAIL):
+                async with limiter.admit("b", brief):
                     pass
             assert refused.value.retry_after == 1
-    async with limiter.admit("b", DETAIL):
+    async with limiter.admit("b", brief):
         pass
+
+
+async def test_only_sixteen_requests_wait() -> None:
+    limiter = Limiter(clock=lambda: 0)
+
+    async def look_up(client: int) -> None:
+        async with limiter.admit(client, DETAIL):
+            pass
+
+    async with limiter.admit("busy", DETAIL):
+        waiting = [asyncio.create_task(look_up(client)) for client in range(17)]
+        await turn()
+        assert [task.done() for task in waiting] == [False] * 16 + [True]
+        assert isinstance(waiting[16].exception(), RateLimited)
+    async with asyncio.timeout(1):
+        await asyncio.gather(*waiting[:16])
