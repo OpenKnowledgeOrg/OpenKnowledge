@@ -21,14 +21,14 @@ opensearch = ["opensearch-py[async]>=3.2.0,<4"]
 # from_pretrained(dtype=...) needs transformers 5; older ones would load float32.
 encoder-gpu = [
     "torch==2.14.1",
-    "transformers>=5,<6",
+    "transformers>=5.25.0,<6",
     "huggingface-hub>=0.30,<3",
     "nvidia-ml-py>=12,<14",
     "numpy>=2,<3",
 ]
 encoder-cpu = [
     "torch==2.14.1",
-    "transformers>=5,<6",
+    "transformers>=5.25.0,<6",
     "huggingface-hub>=0.30,<3",
     "nvidia-ml-py>=12,<14",
     "numpy>=2,<3",
