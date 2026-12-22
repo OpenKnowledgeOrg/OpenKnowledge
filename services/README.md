@@ -111,8 +111,8 @@ Receiving a search body has its own slots, so slow senders never take search slo
 documents only the `Full` mode of [Request Body Buffering](https://developers.cloudflare.com/rules/configuration-rules/settings/#request-body-buffering)
 as holding a request back until its body is complete, and that is not the default. Searches and
 paper pages together run or wait with at most 25 requests per client, 48 for two clients and 64
-in total. A Cloud Run concurrency of 40 therefore keeps one client from filling the instance,
-but not two.
+in total. With a Cloud Run concurrency of 40, two clients can therefore fill the instance. Session
+checks run before these limits and are not counted.
 
 The limits also apply to signed-in and dev use. Every `429` carries `Retry-After` in
 seconds. A request keeps its slot until the search service has answered or timed out, even if

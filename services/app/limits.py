@@ -113,7 +113,7 @@ class _Pool:
 
     def displace(self, client: Hashable) -> bool:
         """Free a place for the client, unless it would then hold more than the one losing it."""
-        most = max(self.waiting.values(), key=len)
+        most = max(self.waiting.values(), key=len, default=deque[Future[bool]]())
         if len(self.waiting.get(client, ())) + 1 > len(most) - 1:
             return False
         most.pop().set_result(False)
