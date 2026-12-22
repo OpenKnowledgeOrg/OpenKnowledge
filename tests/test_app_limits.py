@@ -131,19 +131,19 @@ async def test_a_few_clients_cannot_keep_others_out_of_a_full_queue() -> None:
     async with asyncio.timeout(1):
         greedy = {f"{c}{n}": start(f"{c}{n}")[0] for c in "abc" for n in range(10)}
         await turn()
-        # Twelve run. a and b wait with six each and c with four, which fills the queue.
-        refused = {"c8", "c9"}
+        # Twelve run and sixteen wait: six of b, and five each of a and c after c8 took a place.
+        refused = {"a9", "c9"}
         assert len(served) == 12 and {n for n, t in greedy.items() if t.done()} == refused
         others = start("d0")
         await turn()
-        refused.add("a9")
+        refused.add("b9")
         assert {n for n, t in greedy.items() if t.done()} == refused
         assert all(isinstance(greedy[name].exception(), RateLimited) for name in refused)
-        # b9 loses its place in the same step in which it is cancelled.
+        # a8 loses its place in the same step in which it is cancelled.
         others += start("e0")
-        greedy["b9"].cancel()
+        greedy["a8"].cancel()
         await turn()
-        assert greedy["b9"].cancelled() and not others[1].done()
+        assert greedy["a8"].cancelled() and not others[1].done()
         # d gets two more places. A fourth would leave it with more than the client losing one.
         others += start("d1", "d2", "d3")
         await turn()

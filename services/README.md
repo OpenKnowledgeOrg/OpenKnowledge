@@ -103,7 +103,7 @@ login. IPv6 clients are grouped by /64. Addresses stay in memory and never reach
 
 The limits are defined in `services/app/limits.py`: a request rate per client, slots for
 running requests, and a short queue that serves waiting clients in turn. When the queue is
-full, a client with at least three fewer waiting requests than the client with the most takes
+full, a client with at least two fewer waiting requests than the client with the most takes
 the place of its newest one, which gets the `429`. Many addresses together can still fill the
 queue, which only limits at the public edge can prevent.
 
