@@ -55,12 +55,10 @@ async def observe(request: Request, call_next: RequestResponseEndpoint) -> Respo
         exception = type(exc).__name__
         # Exception text and validation inputs can contain cookies, IDs or upstream bodies.
         response = failure(request, 500, "internal_error")
-    # Only the web build's content-hashed files may be cached.
-    hashed = request.url.path.startswith("/assets/") and response.status_code == 200
+    response.headers.setdefault("Cache-Control", "no-store")
     response.headers.update(
         {
             "X-Request-ID": request.state.request_id,
-            "Cache-Control": "public, max-age=31536000, immutable" if hashed else "no-store",
             "Referrer-Policy": "no-referrer",
             "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": "frame-ancestors 'none'; base-uri 'none'; object-src 'none'",

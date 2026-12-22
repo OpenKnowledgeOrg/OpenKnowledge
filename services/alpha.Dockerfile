@@ -23,7 +23,8 @@ RUN uv export --locked --only-group graph --no-emit-workspace -o graph.txt && \
 FROM node:26.15.0-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS web-build
 ADD https://github.com/OpenKnowledgeOrg/OpenKnowledgeWeb.git#14ef6b5ea677595c49b2d6865373945ff8796127 /src
 WORKDIR /src
-RUN npm ci --ignore-scripts && npm run build
+RUN npm ci --ignore-scripts
+RUN --network=none npm run build
 
 FROM python AS runtime
 WORKDIR /app

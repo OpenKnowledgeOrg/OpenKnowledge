@@ -25,11 +25,6 @@ env:
     pipelines/src/openknowledge_pipelines/bootstrap.py
     pipelines/src/openknowledge_pipelines/cli.py
     pipelines/src/openknowledge_pipelines/settings.py
-  # What the ok-app and ok-search images run: a change here publishes them from main.
-  SERVICE_INPUTS: >-
-    .github/workflows/images.yml .github/check-service-image.sh services packages/contracts
-    uv.lock pyproject.toml .python-version packages/core/pyproject.toml
-    packages/adapters/pyproject.toml pipelines/pyproject.toml
   # The baked weights load offline and give one 768-number vector on the CPU.
   GPU_SMOKE: |
     import asyncio
@@ -277,44 +272,19 @@ jobs:
             echo "An embedding run's first \`okp embeddings embed\` takes \`--image-digest ${DIGEST}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # ok-app and ok-search are published only when one of SERVICE_INPUTS changed. Pull requests
-  # build and check them in alpha.yml. ok-graph is never published.
-  service-changes:
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      changed: ${{ steps.diff.outputs.changed }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - id: diff
-        env:
-          BASE: ${{ github.event.before }}
-        run: |
-          # shellcheck disable=SC2086 # SERVICE_INPUTS is a list of paths
-          if ! git cat-file -e "${BASE}^{commit}" 2>/dev/null || ! git diff --quiet "$BASE" HEAD -- $SERVICE_INPUTS; then
-            echo changed=true >> "$GITHUB_OUTPUT"
-          else
-            echo changed=false >> "$GITHUB_OUTPUT"
-          fi
-
-  # Smoke-tests each image, then pushes it tagged with the commit.
+  # Every push to main publishes ok-app and ok-search, so a run replaced in the queue loses
+  # nothing. Pull requests build and check them in alpha.yml. ok-graph is never published.
   publish-services:
-    needs: service-changes
-    if: >-
-      github.event_name == 'push' && github.repository == 'OpenKnowledgeOrg/OpenKnowledge'
-      && needs.service-changes.outputs.changed == 'true'
+    if: github.event_name == 'push' && github.repository == 'OpenKnowledgeOrg/OpenKnowledge'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
+      fail-fast: false
       matrix:
         target: [app, search]
     env:
       TARGET: ${{ matrix.target }}
-      IMAGE_NAME: europe-west4-docker.pkg.dev/openknowledge-508216/openknowledge/ok-${{ matrix.target }}
+      SERVICE_IMAGE: europe-west4-docker.pkg.dev/openknowledge-508216/openknowledge/ok-${{ matrix.target }}:${{ github.sha }}
     permissions:
       contents: read
       id-token: write # workload identity federation, to push to Artifact Registry
@@ -322,19 +292,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: services/alpha.Dockerfile
-          target: ${{ matrix.target }}
-          platforms: linux/amd64
-          tags: ok-${{ matrix.target }}:smoke
-          load: true
-          provenance: false
-          sbom: false
+      - name: Build service image
+        run: >-
+          docker build -f services/alpha.Dockerfile --target "$TARGET" --platform linux/amd64
+          --provenance=false --sbom=false -t "$SERVICE_IMAGE" .
       - name: Check isolated startup, access defaults
-        run: .github/check-service-image.sh "$TARGET" "ok-$TARGET:smoke"
+        run: .github/check-service-image.sh "$TARGET" "$SERVICE_IMAGE"
       - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         id: auth
         with:
@@ -348,28 +311,12 @@ jobs:
         run: >-
           printf '%s' "$ACCESS_TOKEN" |
           docker login --username oauth2accesstoken --password-stdin europe-west4-docker.pkg.dev
-      # Same inputs as the smoke build, so every layer comes from its cache.
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        id: push
-        with:
-          context: .
-          file: services/alpha.Dockerfile
-          target: ${{ matrix.target }}
-          platforms: linux/amd64
-          tags: ${{ env.IMAGE_NAME }}:${{ github.sha }}
-          push: true
-          provenance: false
-          sbom: false
-      - name: Write the digest to the summary
-        env:
-          DIGEST: ${{ steps.push.outputs.digest }}
+      # Pushes the image that was just checked, without a second build.
+      - name: Push and write the digest to the summary
         run: |
-          {
-            echo "Pushed \`${IMAGE_NAME}:${GITHUB_SHA}\`"
-            echo
-            echo "Pin deployments to \`${IMAGE_NAME}@${DIGEST}\`"
-            echo
-          } >> "$GITHUB_STEP_SUMMARY"
+          docker push --quiet "$SERVICE_IMAGE"
+          digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$SERVICE_IMAGE")
+          echo "Pin ok-$TARGET to \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
 
   # Opens or updates one rolling pull request in Infra that pins the new image.
   # Skipped until the INFRA_PIN_APP_ID variable names the GitHub App.

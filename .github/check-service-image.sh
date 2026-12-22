@@ -15,6 +15,7 @@ assert os.getuid() != 0
 target = sys.argv[1]
 for sibling in {"app", "search", "graph"} - {target}:
     assert not Path("services", sibling).exists()
+assert Path("web").exists() == (target == "app")
 with httpx.Client(base_url="http://127.0.0.1:8080", transport=httpx.HTTPTransport(retries=5)) as client:
     if target == "app":
         page = client.get("/")

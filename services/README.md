@@ -45,7 +45,7 @@ use `web/` at the repository root locally. The `app` image target builds it in i
 stage from the commit pinned in `services/alpha.Dockerfile` (`ADD ...OpenKnowledgeWeb.git#<sha>`,
 `npm ci --ignore-scripts`, `npm run build`) and copies only `dist` to `/app/web`. To ship a new
 web version, review it and change that SHA. `search` and `graph` have no web files. Files under
-`/assets/` are cached for a year, everything else is `no-store`. Only mount reviewed public assets. Never use the Pages preview
+`/assets/` are cached for a year, everything else is `no-store`. Never use the Pages preview
 build for authenticated requests. For local development, open `http://127.0.0.1:8110/` directly and choose **Dev login**.
 
 ```sh
