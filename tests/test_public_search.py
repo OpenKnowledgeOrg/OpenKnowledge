@@ -12,6 +12,14 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
+from openknowledge_contracts.api import (
+    Paper,
+    PaperDetail,
+    PaperIds,
+    PaperLookup,
+    SearchMeta,
+    SearchResponse,
+)
 from services.app.limits import LOGIN, SEARCH, Bounds, Limiter
 from services.app.main import create_app as web
 from services.app.settings import Settings as AppSettings
@@ -157,3 +165,69 @@ async def test_sessions_and_sender(monkeypatch: pytest.MonkeyPatch) -> None:
             late = await c.get(callback, params=answer, headers=sender("192.0.2.1"))
             assert late.status_code == status
         assert (await c.get(SIGN_IN, headers=sender("192.0.2.2"))).status_code == 303
+
+
+@pytest.mark.parametrize("shown", [False, True])
+async def test_public_text_needs_its_own_switch(
+    monkeypatch: pytest.MonkeyPatch, shown: bool
+) -> None:
+    detail = PaperDetail(
+        id="42",
+        ids=PaperIds(doi="10.1000/x", arxiv=None, pmid=None),
+        title="Title",
+        abstract="withheld",
+        abstract_source="s2",
+        abstract_truncated=True,
+        tldr="withheld",
+        tldr_truncated=True,
+        reference_count=1,
+        authors=["A. Doe"],
+        author_count=1,
+        venue="Venue",
+        year=2026,
+        citation_count=1,
+        open_access=True,
+        retracted=False,
+        source="s2",
+        release="2026-11-01",
+        licence="CC-BY",
+        snapshot="papers-test",
+    )
+    meta = SearchMeta(
+        flow="paper",
+        interpretation="paper",
+        total=1,
+        total_relation="eq",
+        limit=10,
+        offset=0,
+        next_offset=None,
+        snapshot="papers-test",
+    )
+    page = SearchResponse(data=[Paper.model_validate(detail.model_dump())], meta=meta)
+
+    async def upstream(request: httpx.Request, **_: object) -> bytes:
+        found = PaperLookup(data=detail) if request.url.path.endswith("/42") else page
+        return found.model_dump_json().encode()
+
+    monkeypatch.setattr("services.app.papers.fetch", upstream)
+    monkeypatch.setenv("OK_SEARCH_URL", "https://search.example")
+    monkeypatch.setenv("OK_SEARCH_TOKEN", secrets.token_urlsafe())
+    if shown:
+        monkeypatch.setenv("OK_PUBLIC_ABSTRACTS", "true")
+    no_text = {
+        "abstract": None,
+        "abstract_source": None,
+        "abstract_truncated": False,
+        "tldr": None,
+        "tldr_truncated": False,
+        "text_hidden": True,
+    }
+    async with browser() as c:
+        c.headers.update(sender("192.0.2.1"))
+        found = (await c.get(PAPERS, params={"q": "x"})).json()["data"][0]
+        opened = (await c.get(PAPERS + "/42")).json()
+    for answer, original in ((found, page.data[0]), (opened, detail)):
+        expected = original.model_dump()
+        if not shown:
+            expected |= {name: value for name, value in no_text.items() if name in expected}
+        assert answer == expected

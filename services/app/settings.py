@@ -12,6 +12,7 @@ class Settings(CallerSettings):
     ok_app_origin: Origin | None = None
     ok_search_url: Origin | None = None
     ok_public_search: bool = False
+    ok_public_abstracts: bool = False
     workos_client_id: str | None = Field(default=None, pattern=r"^client_[A-Za-z0-9]+$")
     workos_issuer: str | None = Field(
         default=None, pattern=r"^https://[a-zA-Z0-9.-]+(/[a-zA-Z0-9_/-]*)?$"

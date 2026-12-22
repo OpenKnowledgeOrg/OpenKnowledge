@@ -79,6 +79,7 @@ persistence, libraries and history require separate storage.
 login. These two routes then never read a session or call WorkOS, and results end at
 `PUBLIC_WINDOW` in `services/app/papers.py`. The switch is off by default, needs an HTTPS
 `OK_APP_ORIGIN`, works with login `disabled` or `workos`, and is refused in `dev`.
+Abstracts and TLDRs stay null there, with `text_hidden` true, until `OK_PUBLIC_ABSTRACTS=true`.
 The TLS, `FORWARDED_ALLOW_IPS` and Host rules for WorkOS apply here too.
 
 Every deployment, public or not, needs a load balancer that sets `X-OK-Client-IP` to the
@@ -94,8 +95,8 @@ signed-in and dev use. Every `429` carries `Retry-After` in seconds. A search ke
 until the search service has answered or timed out, even if the browser is gone. The limits
 count within one process, so they need the single instance and worker described above.
 
-Still open before switching this on: the load balancer with its own limits, the cost of
-common-word searches under load, and the legal check for showing abstracts and TLDRs.
+Still open before switching this on: the load balancer with its own limits and the cost of
+common-word searches under load. `OK_PUBLIC_ABSTRACTS` also waits for a legal check.
 Pending logins still share one table, which many addresses together can fill.
 
 ## Private graph worker

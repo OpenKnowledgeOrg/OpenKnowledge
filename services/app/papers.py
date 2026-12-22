@@ -8,6 +8,7 @@ from pydantic import BaseModel, ValidationError
 
 from openknowledge_contracts.api import (
     CorpusId,
+    Paper,
     PaperDetail,
     PaperLookup,
     SearchRequest,
@@ -23,6 +24,37 @@ from services.service_auth import authorization
 # How far anonymous visitors can page. The contract's window stays for signed-in use.
 PUBLIC_WINDOW = 200
 
+# Named one by one, so a field added to the contract stays hidden until it is listed here.
+_METADATA = {
+    "id",
+    "ids",
+    "title",
+    "reference_count",
+    "authors",
+    "author_count",
+    "venue",
+    "year",
+    "citation_count",
+    "open_access",
+    "retracted",
+    "source",
+    "release",
+    "licence",
+    "snapshot",
+}
+_NO_TEXT = {
+    "abstract": None,
+    "abstract_source": None,
+    "abstract_truncated": False,
+    "tldr": None,
+    "tldr_truncated": False,
+    "text_hidden": True,
+}
+
+
+def _without_text[T: Paper](paper: T) -> T:
+    return type(paper).model_validate({**paper.model_dump(include=_METADATA), **_NO_TEXT})
+
 
 def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
     async def require_access(request: Request) -> None:
@@ -32,6 +64,10 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
             await sessions.require_access(request)
 
     router = APIRouter(dependencies=[Depends(require_access)])
+
+    def visible[T: Paper](paper: T) -> T:
+        hidden = config.ok_public_search and not config.ok_public_abstracts
+        return _without_text(paper) if hidden else paper
 
     async def read[T: BaseModel](
         request: Request, path: str, model: type[T], query: SearchRequest | None = None
@@ -61,6 +97,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
             raise Problem(400, "invalid_parameter")
         async with limiter.admit(client, SEARCH):
             page = await read(request, "papers", SearchResponse, query)
+        page.data = [visible(paper) for paper in page.data]
         following = page.meta.next_offset
         if config.ok_public_search and following and following + query.limit > PUBLIC_WINDOW:
             page.meta.next_offset = None
@@ -74,6 +111,6 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
             raise Problem(404, "paper_not_found")
         if result.data.id != paper_id:
             raise Problem(503, "upstream_unavailable")
-        return result.data
+        return visible(result.data)
 
     return router

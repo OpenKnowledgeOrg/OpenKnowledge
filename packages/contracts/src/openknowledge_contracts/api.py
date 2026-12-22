@@ -103,6 +103,8 @@ class Paper(BaseModel):
     abstract: str | None = Field(max_length=600)
     abstract_source: Literal["s2", "openalex"] | None
     tldr: str | None = Field(max_length=400)
+    # The abstract and TLDR are withheld, whether or not this paper has them.
+    text_hidden: bool = False
     reference_count: NonNegativeInt | None
     authors: list[str | None] | None = Field(max_length=5)
     author_count: NonNegativeInt | None
