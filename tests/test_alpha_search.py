@@ -147,8 +147,9 @@ async def test_search(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCapture
             {"q": "字" * 101},
         ):
             assert (await client.post(PAPERS, json=query)).status_code == 400
-        # Search text in a URL is refused, also next to a valid body.
-        assert (await client.get(PAPERS, params={"q": "x"})).status_code == 405
+        # Search text in a URL is refused, also next to a valid body. With a web build, the
+        # static files answer the GET.
+        assert (await client.get(PAPERS, params={"q": "x"})).status_code in {404, 405}
         in_url = await client.post(PAPERS, params={"q": "x"}, json={"q": "x"})
         assert in_url.status_code == 400
         assert not received

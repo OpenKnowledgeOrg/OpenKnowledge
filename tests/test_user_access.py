@@ -80,7 +80,8 @@ async def test_https_ingress_preserves_browser_origin(monkeypatch: pytest.Monkey
 async def test_explicit_dev_login(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OK_APP_SESSION", secrets.token_urlsafe())
     async with serving(create_app()) as url, httpx.AsyncClient(base_url=url, trust_env=False) as c:
-        assert (await c.get(SESSION)).json()["mode"] == "disabled"
+        session = (await c.get(SESSION)).json()
+        assert session["mode"] == "disabled" and session["public_search"] is False
         assert (await c.get(LOGIN)).status_code == 403
     monkeypatch.setenv("OK_APP_MODE", "dev")
     browser = {"Sec-Fetch-Site": "same-origin"}
