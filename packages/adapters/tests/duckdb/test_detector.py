@@ -719,6 +719,27 @@ def test_batched_load_and_memory_guard_helpers(
             stage_papers(db, tmp_path, MemoryGuard(10))
 
 
+def test_shared_work_metadata_uses_hashable_owner_lookup(tmp_path: Path) -> None:
+    papers = [{"corpusid": cid, "title": TITLE} for cid in range(1, 5)]
+    _write_pr125_parquet(
+        tmp_path,
+        papers,
+        [
+            {"corpusid": 1, "work_id": 9},
+            {"corpusid": 2, "work_id": 9, "match_key": "pmid"},
+            {"corpusid": 3, "work_id": 10, "shared_work": False},
+        ],
+        [],
+        [{"work_id": 9, "type": "patent"}, {"work_id": 10, "type": "dataset"}, {"work_id": 11}],
+    )
+    with duckdb.connect() as db:
+        records, counts = load_enriched_papers(db, tmp_path)
+        assert [records[i]["oa_type"] for i in range(1, 5)] == ["patent", "", "dataset", ""]
+        assert counts["openalex_works"] == 2
+        plan = db.execute("EXPLAIN SELECT corpusid, oa_type FROM enriched").fetchone()
+        assert plan and "BLOCKWISE_NL_JOIN" not in plan[1]
+
+
 def test_letters_under_one_doi_and_closure_without_chaining(tmp_path: Path) -> None:
     nejm = {"name": "The New England journal of medicine", "volume": "371", "pages": ""}
     landray, hu = ["M. Landray", "R. Haynes"], ["Miao Hu", "B. Tomlinson"]
@@ -1010,6 +1031,7 @@ def test_parallel_staging_and_streaming_closure_parity(tmp_path: Path) -> None:
         DetectOptions(
             input_dir=in_multi,
             output_dir=out_w1,
+            checkpoint_dir=tmp_path / "review",
             manifest_sha256=pin_multi,
             threads=2,
             stage_workers=1,
@@ -1084,6 +1106,8 @@ def test_parallel_staging_and_streaming_closure_parity(tmp_path: Path) -> None:
         DetectOptions(
             input_dir=in_multi,
             output_dir=out_app_w1,
+            checkpoint_dir=tmp_path / "review",
+            checkpoint_sha256=res_w1.checkpoint_sha256,
             manifest_sha256=pin_multi,
             judgments=(j1, j2),
             human_answers=hum,
@@ -1102,6 +1126,8 @@ def test_parallel_staging_and_streaming_closure_parity(tmp_path: Path) -> None:
             stage_workers=3,
         )
     )
+    assert res_w1.checkpoint_sha256 and "restore_checkpoint" in app_w1.telemetry.phases_seconds
+    assert "score_candidates" not in app_w1.telemetry.phases_seconds
     assert app_w1.paper_groups_rows >= 602
     assert app_w1.hidden_records >= 301
     assert app_w3.paper_groups_rows == app_w1.paper_groups_rows
@@ -1118,6 +1144,18 @@ def test_parallel_staging_and_streaming_closure_parity(tmp_path: Path) -> None:
     assert _logical_counts(out_app_w1 / "counts.json") == _logical_counts(
         out_app_w3 / "counts.json"
     )
+
+    (tmp_path / "review" / "scored_pairs.parquet").write_bytes(b"corrupt")
+    with pytest.raises(DetectionRefused, match="SHA-256 mismatch for scored_pairs"):
+        run_detection(
+            DetectOptions(
+                input_dir=in_multi,
+                output_dir=tmp_path / "out_corrupt",
+                manifest_sha256=pin_multi,
+                checkpoint_dir=tmp_path / "review",
+                checkpoint_sha256=res_w1.checkpoint_sha256,
+            )
+        )
 
 
 def test_worker_duckdb_memory_limit_temp_directory_and_rusage_children(

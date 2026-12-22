@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from datetime import UTC, datetime
@@ -28,6 +29,7 @@ from openknowledge_core.duplicates import (
     select_subset_parts,
 )
 from openknowledge_core.duplicates.quality_gate import GateConfig, apply_gate, final_audit
+from openknowledge_core.ingestion.errors import StoreUnavailable
 from openknowledge_core.ingestion.models import StoredObject
 from tests.fakes.ports import PRODUCER, FakeStore, crc32c_b64
 
@@ -552,7 +554,7 @@ def test_non_full_modes_isolate_default_output_paths() -> None:
     )
 
 
-async def test_non_full_runs_do_not_clobber_full_output_and_stale_counts_cleared_first() -> None:
+async def test_partial_results_and_reruns_do_not_clobber_completed_outputs() -> None:
     store = FakeStore()
     pin, _ = _seed_store_export(store)
     full_counts = ObjectPath.under("curated", "duplicates/output", "20261207", "counts.json")
@@ -586,43 +588,63 @@ async def test_non_full_runs_do_not_clobber_full_output_and_stale_counts_cleared
     assert store.data(full_counts) == b'{"full": true}'
     assert store.data(full_groups) == b"FULL_PARQUET"
 
-    # Re-running the full prefix deletes stale counts.json BEFORE uploading any Parquet file
-    counts_present_during_parquet_upload: list[bool] = []
-    orig_replace = store.replace_file
-
-    async def spy_replace(path: ObjectPath, file: Path, *, content_type: str) -> StoredObject:
-        if path.name.endswith(".parquet"):
-            counts_present_during_parquet_upload.append(str(full_counts) in store.objects)
-        return await orig_replace(path, file, content_type=content_type)
-
-    store.replace_file = spy_replace  # type: ignore[method-assign]
-    await service.run(DetectBatch(bucket="curated", export_id="20261207", manifest_sha256=pin))
-    assert counts_present_during_parquet_upload == [False]
-    assert str(full_counts) in store.objects
-
-    # If a Parquet upload fails midway, stale counts.json has already been removed
-    async def failing_replace(path: ObjectPath, file: Path, *, content_type: str) -> StoredObject:
-        if path.name.endswith(".parquet"):
-            raise RuntimeError("upload boom")
-        return await orig_replace(path, file, content_type=content_type)
-
-    store.replace_file = failing_replace  # type: ignore[method-assign]
-    with pytest.raises(RuntimeError, match="upload boom"):
+    with pytest.raises(DetectionRefused, match="fresh --output-tag"):
         await service.run(DetectBatch(bucket="curated", export_id="20261207", manifest_sha256=pin))
-    assert str(full_counts) not in store.objects
+    assert store.data(full_counts) == b'{"full": true}'
+    assert store.data(full_groups) == b"FULL_PARQUET"
 
-    # If a concurrent run replaces counts.json between stat and delete, refuse to overwrite
-    store.replace_file = orig_replace  # type: ignore[method-assign]
-    store.put(full_counts, b'{"old": true}')
-    orig_delete = store.delete
+    race = DetectBatch(bucket="curated", export_id="20261207", output_tag="race")
+    store.appears_before_create[str(race.paths.output("attempt.json"))] = b"other"
+    with pytest.raises(DetectionRefused, match="already claimed"):
+        await service.run(race)
+    assert await store.stat(race.paths.output("counts.json")) is None
+    assert await store.stat(race.paths.output("pairs_all.parquet")) is None
 
-    async def raced_delete(path: ObjectPath, generation: int) -> bool:
-        if path == full_counts:
-            store.put(full_counts, b'{"concurrent_winner": true}')
-            return await orig_delete(path, generation)
-        return await orig_delete(path, generation)
 
-    store.delete = raced_delete  # type: ignore[method-assign]
-    with pytest.raises(DetectionRefused, match="Concurrent run replaced"):
-        await service.run(DetectBatch(bucket="curated", export_id="20261207", manifest_sha256=pin))
-    assert store.data(full_counts) == b'{"concurrent_winner": true}'
+async def test_final_claim_survives_lost_create_response() -> None:
+    class LostResponse(FakeStore):
+        async def create(
+            self, path: ObjectPath, data: bytes, *, content_type: str
+        ) -> StoredObject | None:
+            result = await super().create(path, data, content_type=content_type)
+            if result and path.name.endswith("/attempt.json"):
+                raise StoreUnavailable("response lost")
+            return result
+
+    store = LostResponse()
+    _seed_store_export(store)
+    command = DetectBatch(bucket="curated", export_id="20261207", max_papers_parts=1)
+    service = DuplicateBatchDetection(store=store, detector=_FakeDetector(), retry_delays=(0,))
+    await service.run(command)
+    assert (
+        json.loads(store.data(command.paths.output("counts.json")))["attempt"]
+        == json.loads(store.data(command.paths.output("attempt.json")))["attempt"]
+    )
+
+
+async def test_failed_detector_keeps_only_partial_results() -> None:
+    store = FakeStore()
+    pin, _ = _seed_store_export(store)
+
+    class Interrupted(_FakeDetector):
+        async def detect(self, options: DetectOptions) -> DetectResult:
+            assert options.progress and options.temp_dir
+            path = options.temp_dir / "p1.parquet"
+            path.write_bytes(b"partial pairs")
+            await asyncio.to_thread(options.progress, "p1", 3, path)
+            raise RuntimeError("interrupted")
+
+    command = DetectBatch(bucket="curated", export_id="20261207", max_papers_parts=1)
+    service = DuplicateBatchDetection(store=store, detector=Interrupted(), retry_delays=())
+    with pytest.raises(RuntimeError, match="interrupted"):
+        await service.run(command)
+    objects = await store.list_objects(command.paths.output("partial"))
+    assert len(objects) == 2
+    progress = json.loads(
+        store.data(next(o.ref.path for o in objects if o.ref.path.name.endswith(".json")))
+    )
+    assert progress["manifest_sha256"] == pin and progress["release_ready"] is False
+    last = progress["events"][-1]
+    assert last["rows"] == 3 and last["sha256"] == hashlib.sha256(b"partial pairs").hexdigest()
+    assert await store.stat(command.paths.output("counts.json")) is None
+    assert await store.stat(command.paths.output("attempt.json")) is None
