@@ -1,6 +1,8 @@
 """Budgets and slots, on a clock the test controls."""
 
 import asyncio
+from collections import defaultdict
+from collections.abc import Callable
 
 import pytest
 
@@ -11,6 +13,25 @@ from services.problem import RateLimited
 async def turn() -> None:
     for _ in range(5):
         await asyncio.sleep(0)
+
+
+def requests(
+    work: Work,
+) -> tuple[Callable[..., list[asyncio.Task[None]]], list[str], defaultdict[str, asyncio.Event]]:
+    """Start requests by name, see who got a slot, and end them. The first letter is the client."""
+    limiter = Limiter(clock=lambda: 0)
+    served: list[str] = []
+    finish = defaultdict[str, asyncio.Event](asyncio.Event)
+
+    async def run(name: str) -> None:
+        async with limiter.admit(name[0], work):
+            served.append(name)
+            await finish[name].wait()
+
+    def start(*names: str) -> list[asyncio.Task[None]]:
+        return [asyncio.create_task(run(name)) for name in names]
+
+    return start, served, finish
 
 
 def test_policies() -> None:
@@ -63,19 +84,7 @@ async def test_running_client_survives_a_flood_of_addresses() -> None:
 
 
 async def test_slots_are_shared_in_turn_and_never_leak() -> None:
-    limiter = Limiter(clock=lambda: 0)
-    served: list[str] = []
-    finish: dict[str, asyncio.Event] = {}
-
-    async def search(name: str) -> None:
-        finish[name] = asyncio.Event()
-        async with limiter.admit(name[0], SEARCH):
-            served.append(name)
-            await finish[name].wait()
-
-    def start(*names: str) -> list[asyncio.Task[None]]:
-        return [asyncio.create_task(search(name)) for name in names]
-
+    start, served, finish = requests(SEARCH)
     async with asyncio.timeout(1):
         greedy = start(*(f"a{n}" for n in range(9)))
         await turn()
@@ -108,12 +117,53 @@ async def test_slots_are_shared_in_turn_and_never_leak() -> None:
             task.cancel()
         await asyncio.gather(*greedy, *others, return_exceptions=True)
         served.clear()
+        finish.clear()
         fresh = start("a0", "a1", "b0")
         await turn()
         assert served == ["a0", "a1", "b0"]
         for event in finish.values():
             event.set()
         await asyncio.gather(*fresh)
+
+
+async def test_a_few_clients_cannot_keep_others_out_of_a_full_queue() -> None:
+    start, served, finish = requests(SEARCH_BODY)
+    async with asyncio.timeout(1):
+        greedy = {f"{c}{n}": start(f"{c}{n}")[0] for c in "abc" for n in range(10)}
+        await turn()
+        # Twelve run. a and b wait with six each and c with four, which fills the queue.
+        refused = {"c8", "c9"}
+        assert len(served) == 12 and {n for n, t in greedy.items() if t.done()} == refused
+        others = start("d0")
+        await turn()
+        refused.add("a9")
+        assert {n for n, t in greedy.items() if t.done()} == refused
+        assert all(isinstance(greedy[name].exception(), RateLimited) for name in refused)
+        # b9 loses its place in the same step in which it is cancelled.
+        others += start("e0")
+        greedy["b9"].cancel()
+        await turn()
+        assert greedy["b9"].cancelled() and not others[1].done()
+        # d gets two more places. A fourth would leave it with more than the client losing one.
+        others += start("d1", "d2", "d3")
+        await turn()
+        assert [task.done() for task in others] == [False, False, False, False, True]
+        for name in ("a0", "b0"):
+            finish[name].set()
+        await turn()
+        assert served[12:] == ["d0", "e0"]
+        for task in (*greedy.values(), *others):
+            task.cancel()
+        await asyncio.gather(*greedy.values(), *others, return_exceptions=True)
+        # Exactly the twelve slots are free again.
+        served.clear()
+        finish.clear()
+        fresh = start(*(f"{c}{n}" for c in "abcd" for n in range(4)))
+        await turn()
+        assert served == [f"{c}{n}" for c in "abc" for n in range(4)]
+        for task in fresh:
+            task.cancel()
+        await asyncio.gather(*fresh, return_exceptions=True)
 
 
 async def test_waiting_ends_without_keeping_a_place() -> None:

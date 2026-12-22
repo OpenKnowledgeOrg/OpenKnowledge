@@ -64,7 +64,7 @@ SEARCH = Work(
     wait_seconds=1.5,
 )
 # Receiving a search. A slow sender holds one of these slots and never one for searching, and
-# broken bodies count too. One client gets few, so it cannot fill the app's 40 requests.
+# broken bodies count too. One client gets few, but a few clients can take all of them.
 SEARCH_BODY = Work(
     per_minute=SEARCH.per_minute,
     burst=SEARCH.burst,
@@ -80,8 +80,9 @@ class _Pool:
 
     work: Work
     running: Counter[Hashable] = field(default_factory=Counter[Hashable])
-    waiting: OrderedDict[Hashable, deque[Future[None]]] = field(
-        default_factory=OrderedDict[Hashable, deque[Future[None]]]
+    # A waiter ends with True once it has a slot, or with False if it lost its place.
+    waiting: OrderedDict[Hashable, deque[Future[bool]]] = field(
+        default_factory=OrderedDict[Hashable, deque[Future[bool]]]
     )
 
     def take(self, client: Hashable) -> bool:
@@ -107,19 +108,31 @@ class _Pool:
                 self.waiting.move_to_end(following)
                 if not queue:
                     del self.waiting[following]
-                waiter.set_result(None)
+                waiter.set_result(True)
                 return
 
-    def enqueue(self, client: Hashable) -> Future[None]:
-        waiter = get_running_loop().create_future()
+    def displace(self, client: Hashable) -> bool:
+        """Free a place for the client, unless it would then hold as many as the one losing it."""
+        most = max(self.waiting.values(), key=len)
+        if len(self.waiting.get(client, ())) + 1 >= len(most) - 1:
+            return False
+        most.pop().set_result(False)
+        return True
+
+    def enqueue(self, client: Hashable) -> Future[bool]:
+        waiter: Future[bool] = get_running_loop().create_future()
         self.waiting.setdefault(client, deque()).append(waiter)
         return waiter
 
-    def leave(self, client: Hashable, waiter: Future[None]) -> None:
+    def leave(self, client: Hashable, waiter: Future[bool]) -> bool:
+        """Stop waiting and tell whether the client has a slot."""
+        if waiter.done():
+            return waiter.result()
         queue = self.waiting[client]
         queue.remove(waiter)
         if not queue:
             del self.waiting[client]
+        return False
 
 
 class Limiter:
@@ -162,23 +175,20 @@ class Limiter:
     async def _wait(self, client: Hashable, pool: _Pool) -> None:
         """Return with a slot, or raise without one."""
         refused = RateLimited(ceil(pool.work.wait_seconds))
-        if (
-            sum(map(len, pool.waiting.values())) >= self._bounds.waiting
-            or len(pool.waiting.get(client, ())) >= self._bounds.waiting_per_client
+        full = sum(map(len, pool.waiting.values())) >= self._bounds.waiting
+        if len(pool.waiting.get(client, ())) >= self._bounds.waiting_per_client or (
+            full and not pool.displace(client)
         ):
             raise refused
         waiter = pool.enqueue(client)
         try:
-            # Unlike wait_for, this never cancels the waiter: it is done only if it has a slot.
+            # Unlike wait_for, this never cancels the waiter, so its result stays readable.
             await wait((waiter,), timeout=pool.work.wait_seconds)
         except CancelledError:
-            if waiter.done():
+            if pool.leave(client, waiter):
                 pool.release(client)
-            else:
-                pool.leave(client, waiter)
             raise
-        if not waiter.done():
-            pool.leave(client, waiter)
+        if not pool.leave(client, waiter):
             raise refused
 
     def _busy(self, client: Hashable) -> bool:

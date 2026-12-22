@@ -102,9 +102,19 @@ login. IPv6 clients are grouped by /64. Addresses stay in memory and never reach
 ### Limits
 
 The limits are defined in `services/app/limits.py`: a request rate per client, slots for
-running requests, and a short queue that serves waiting clients in turn. Receiving a search
-body has its own slots, so slow senders take neither search slots nor all requests of the
-instance. The limits also apply to signed-in and dev use. Every `429` carries `Retry-After` in
+running requests, and a short queue that serves waiting clients in turn. When the queue is
+full, a client with at least three fewer waiting requests than the client with the most takes
+the place of its newest one, which gets the `429`. Many addresses together can still fill the
+queue, which only limits at the public edge can prevent.
+
+Receiving a search body has its own slots, so slow senders never take search slots. Cloudflare
+documents only the `Full` mode of [Request Body Buffering](https://developers.cloudflare.com/rules/configuration-rules/settings/#request-body-buffering)
+as holding a request back until its body is complete, and that is not the default. Searches and
+paper pages together run or wait with at most 25 requests per client, 48 for two clients and 64
+in total. A Cloud Run concurrency of 40 therefore keeps one client from filling the instance,
+but not two.
+
+The limits also apply to signed-in and dev use. Every `429` carries `Retry-After` in
 seconds. A request keeps its slot until the search service has answered or timed out, even if
 the browser is gone. That service stops first, after `READ_SECONDS`, and closing its connection
 cancels the work in OpenSearch. The limits count within one process, so they need the single
