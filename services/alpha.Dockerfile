@@ -19,6 +19,12 @@ FROM builder AS graph-builder
 RUN uv export --locked --only-group graph --no-emit-workspace -o graph.txt && \
     uv pip install --require-hashes --only-binary :all: -r graph.txt
 
+# The public web client at one reviewed commit. BuildKit drops the .git directory.
+FROM node:26.15.0-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS web-build
+ADD https://github.com/OpenKnowledgeOrg/OpenKnowledgeWeb.git#14ef6b5ea677595c49b2d6865373945ff8796127 /src
+WORKDIR /src
+RUN npm ci --ignore-scripts && npm run build
+
 FROM python AS runtime
 WORKDIR /app
 COPY packages/contracts/src/openknowledge_contracts openknowledge_contracts
@@ -37,6 +43,7 @@ CMD ["--no-proxy-headers", "services.search.main:create_app"]
 
 FROM web AS app
 COPY services/app services/app
+COPY --from=web-build /src/dist web
 ENV FORWARDED_ALLOW_IPS=""
 CMD ["--proxy-headers", "services.app.main:create_app"]
 
