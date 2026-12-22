@@ -170,6 +170,7 @@ class Sessions:
             current = await self._current(request) if mode != "disabled" else None
             return SessionResponse(
                 mode=mode,
+                public_search=self.config.ok_public_search,
                 authenticated=current is not None,
                 csrf_token=current.csrf.get_secret_value() if current else None,
             )

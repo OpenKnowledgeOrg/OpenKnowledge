@@ -4,7 +4,7 @@ import asyncio
 
 import pytest
 
-from services.app.limits import DETAIL, LOGIN, SEARCH, Bounds, Limiter, Rate, Work
+from services.app.limits import DETAIL, LOGIN, SEARCH, SEARCH_BODY, Bounds, Limiter, Rate, Work
 from services.problem import RateLimited
 
 
@@ -19,7 +19,11 @@ def test_policies() -> None:
         (240, 60),
         (40, 20),
     ]
-    assert [(p.slots, p.slots_per_client) for p in (SEARCH, DETAIL)] == [(3, 2), (1, 1)]
+    assert [(p.slots, p.slots_per_client) for p in (SEARCH, DETAIL, SEARCH_BODY)] == [
+        (3, 2),
+        (1, 1),
+        (12, 4),
+    ]
 
 
 def test_budget_refills_and_state_stays_bounded() -> None:

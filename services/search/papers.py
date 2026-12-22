@@ -14,6 +14,7 @@ from pydantic import SecretStr, ValidationError, model_validator
 from openknowledge_contracts.api import (
     CONCURRENT_READS,
     MAX_ABSTRACT,
+    MAX_SEARCH_BODY,
     MAX_TLDR,
     READ_SECONDS,
     CorpusId,
@@ -115,8 +116,7 @@ def routes(config: Settings) -> APIRouter:
 
     @router.post("/papers")
     async def papers(request: Request) -> SearchResponse:
-        # Allow 500 escaped Unicode characters plus the filters.
-        query = await read_json(request, SearchRequest, limit=8192)
+        query = await read_json(request, SearchRequest, limit=MAX_SEARCH_BODY)
         _, page = await read(query)
         return page
 

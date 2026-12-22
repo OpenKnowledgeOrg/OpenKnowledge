@@ -9,6 +9,7 @@ from math import ceil
 from time import monotonic
 
 from openknowledge_contracts.api import CONCURRENT_READS, READ_SECONDS
+from services.http import BODY_SECONDS
 from services.problem import RateLimited
 from services.service_auth import TOKEN_SECONDS
 
@@ -35,7 +36,7 @@ class Work(Rate):
 
 @dataclass(frozen=True)
 class Bounds:
-    # Holds exactly as long as it exceeds the clients that can run or wait, under 40.
+    # Holds exactly as long as it exceeds the clients that can run or wait, under 70.
     clients: int = 10_000
     # For each kind of work, so that slow lookups never take the places of searches.
     waiting: int = 16
@@ -61,6 +62,15 @@ SEARCH = Work(
     slots=CONCURRENT_READS - DETAIL.slots,
     slots_per_client=2,
     wait_seconds=1.5,
+)
+# Receiving a search. A slow sender holds one of these slots and never one for searching, and
+# broken bodies count too. One client gets few, so it cannot fill the app's 40 requests.
+SEARCH_BODY = Work(
+    per_minute=SEARCH.per_minute,
+    burst=SEARCH.burst,
+    slots=12,
+    slots_per_client=4,
+    wait_seconds=BODY_SECONDS,
 )
 
 

@@ -2,10 +2,11 @@
 
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.staticfiles import StaticFiles
 
 from services.app import papers
+from services.app.ingress import require_edge
 from services.app.limits import Limiter
 from services.app.settings import Settings
 from services.app.user.identity import AccountLookup
@@ -24,8 +25,15 @@ def create_app(
     config = Settings()
     limiter = Limiter()
     sessions = Sessions(config, limiter, account_lookup)
-    app.include_router(sessions.routes(), prefix="/api/v1")
-    app.include_router(papers.routes(config, sessions, limiter), prefix="/api/v1")
+
+    async def through_edge(request: Request) -> None:
+        require_edge(request, config)
+
+    # Every API route belongs in this router, where the check runs before anything else.
+    router = APIRouter(prefix="/api/v1", dependencies=[Depends(through_edge)])
+    router.include_router(sessions.routes())
+    router.include_router(papers.routes(config, sessions, limiter))
+    app.include_router(router)
     if dist.is_dir():
         app.mount("/", StaticFiles(directory=dist, html=True))
     return app

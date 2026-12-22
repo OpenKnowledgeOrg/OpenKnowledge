@@ -3,10 +3,11 @@
 from typing import Annotated
 
 import httpx
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ValidationError
 
 from openknowledge_contracts.api import (
+    MAX_SEARCH_BODY,
     CorpusId,
     Paper,
     PaperDetail,
@@ -15,10 +16,10 @@ from openknowledge_contracts.api import (
     SearchResponse,
 )
 from services.app.ingress import Client, identify, require_origin
-from services.app.limits import DETAIL, SEARCH, UPSTREAM_SECONDS, Limiter
+from services.app.limits import DETAIL, SEARCH, SEARCH_BODY, UPSTREAM_SECONDS, Limiter
 from services.app.settings import Settings
 from services.app.user.sessions import Sessions
-from services.http import Problem, fetch
+from services.http import Problem, fetch, read_json
 from services.service_auth import authorization
 
 # How far anonymous visitors can page. The contract's window stays for signed-in use.
@@ -59,11 +60,11 @@ def _without_text[T: Paper](paper: T) -> T:
 def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
     # A dependency, so that it runs before the parameters are validated.
     async def admitted(request: Request) -> Client:
-        if config.ok_public_search:
-            require_origin(request, config)
-        else:
+        require_origin(request, config)
+        client = identify(request, config)
+        if not config.ok_public_search:
             await sessions.require_access(request)
-        return identify(request, config)
+        return client
 
     router = APIRouter(dependencies=[Depends(admitted)])
 
@@ -92,12 +93,15 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
         except ValidationError:
             raise Problem(503, "upstream_unavailable") from None
 
-    @router.get("/papers")
+    @router.post("/papers")
     async def papers(
-        request: Request,
-        client: Annotated[Client, Depends(admitted)],
-        query: Annotated[SearchRequest, Query()],
+        request: Request, client: Annotated[Client, Depends(admitted)]
     ) -> SearchResponse:
+        # Search text never belongs in a URL, where proxies and browsers keep it.
+        if request.url.query:
+            raise Problem(400, "invalid_parameter")
+        async with limiter.admit(client, SEARCH_BODY):
+            query = await read_json(request, SearchRequest, limit=MAX_SEARCH_BODY)
         if config.ok_public_search and query.offset + query.limit > PUBLIC_WINDOW:
             raise Problem(400, "invalid_parameter")
         async with limiter.admit(client, SEARCH):

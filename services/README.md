@@ -54,7 +54,8 @@ Dev requires direct loopback HTTP with a matching numeric host and port. Do not 
 tunnel it. Leave app origin, WorkOS settings and allowlist unset. Search is optional and
 must use a loopback IP in this mode. Keep proxy header handling disabled for dev.
 
-For `OK_APP_MODE=workos`, set `OK_APP_ORIGIN` to the external HTTPS origin. Terminate TLS
+For `OK_APP_MODE=workos`, set `OK_APP_ORIGIN` to the external HTTPS origin and
+`OK_EDGE_SECRET` as described under [public edge](#public-edge). Terminate TLS
 directly or set `FORWARDED_ALLOW_IPS` to the trusted ingress proxy addresses. The image
 defaults to trusting no proxy. Preserve the Host header. Exclude raw request URLs from
 load balancer and service request logs before enabling traffic, including OAuth callbacks.
@@ -75,26 +76,39 @@ persistence, libraries and history require separate storage.
 
 ## Public search
 
-`OK_PUBLIC_SEARCH=true` opens `GET /api/v1/papers` and `GET /api/v1/papers/{id}` without
-login. These two routes then never read a session or call WorkOS, and results end at
-`PUBLIC_WINDOW` in `services/app/papers.py`. The switch is off by default, needs an HTTPS
-`OK_APP_ORIGIN`, works with login `disabled` or `workos`, and is refused in `dev`.
+Search is `POST /api/v1/papers` with a JSON search request, so the search text never appears in
+a URL. A query string there is refused. Paper pages are `GET /api/v1/papers/{id}`.
+`OK_PUBLIC_SEARCH=true` opens both without login, and `public_search` in `GET /api/v1/session`
+tells the web client so. These two routes then never read a session or call WorkOS, and results
+end at `PUBLIC_WINDOW` in `services/app/papers.py`. The switch is off by default, needs an
+HTTPS `OK_APP_ORIGIN`, works with login `disabled` or `workos`, and is refused in `dev`.
 Abstracts and TLDRs stay null there, with `text_hidden` true, until `OK_PUBLIC_ABSTRACTS=true`.
 The TLS, `FORWARDED_ALLOW_IPS` and Host rules for WorkOS apply here too.
 
-Every deployment, public or not, runs behind the Cloudflare proxy. It sets `CF-Connecting-IP`
-to the address of the connecting client and overwrites any value the browser sent. Search,
-paper pages, login start and callback answer `403` if the header is missing, repeated or not
-one IP address, so the public edge comes before hosted login. The app cannot tell a forged
-header from a real one, so only Cloudflare may reach `ok-app`. IPv6 clients are grouped by
-/64. Addresses stay in memory and never reach the logs.
+### Public edge
+
+Every deployment, public or not, runs behind the Cloudflare proxy. A Cloudflare rule adds the
+header `X-OK-Edge-Secret` to each request, overwriting what a browser sent. The app needs the
+same value in `OK_EDGE_SECRET`, at least 32 printable ASCII characters without spaces, and does
+not start with login or public search on without it. Every API route answers `403` if the header
+is missing, repeated or wrong. Static files stay open, and `dev` refuses the setting. Changing
+the secret means refused requests until the rule and the app agree again.
+
+Cloudflare also sets `CF-Connecting-IP` to the address of the connecting client and overwrites
+any value the browser sent. Search, paper pages, login start and callback answer `403` if the
+header is missing, repeated or not one IP address, so the public edge comes before hosted
+login. IPv6 clients are grouped by /64. Addresses stay in memory and never reach the logs.
+
+### Limits
 
 The limits are defined in `services/app/limits.py`: a request rate per client, slots for
-running requests, and a short queue that serves waiting clients in turn. They also apply to
-signed-in and dev use. Every `429` carries `Retry-After` in seconds. A request keeps its slot
-until the search service has answered or timed out, even if the browser is gone. That service
-stops first, after `READ_SECONDS`, and closing its connection cancels the work in OpenSearch.
-The limits count within one process, so they need the single instance and worker described above.
+running requests, and a short queue that serves waiting clients in turn. Receiving a search
+body has its own slots, so slow senders take neither search slots nor all requests of the
+instance. The limits also apply to signed-in and dev use. Every `429` carries `Retry-After` in
+seconds. A request keeps its slot until the search service has answered or timed out, even if
+the browser is gone. That service stops first, after `READ_SECONDS`, and closing its connection
+cancels the work in OpenSearch. The limits count within one process, so they need the single
+instance and worker described above.
 
 Still open before switching this on: the public edge with its own limits and the cost of
 common-word searches under load. `OK_PUBLIC_ABSTRACTS` also waits for a legal check.
