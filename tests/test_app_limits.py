@@ -128,14 +128,24 @@ async def test_waiting_ends_without_keeping_a_place() -> None:
 async def test_only_sixteen_requests_wait() -> None:
     limiter = Limiter(clock=lambda: 0)
 
-    async def look_up(client: int) -> None:
-        async with limiter.admit(client, DETAIL):
+    async def run(client: int, work: Work) -> None:
+        async with limiter.admit(client, work):
             pass
 
     async with limiter.admit("busy", DETAIL):
-        waiting = [asyncio.create_task(look_up(client)) for client in range(17)]
+        waiting = [asyncio.create_task(run(client, DETAIL)) for client in range(17)]
         await turn()
         assert [task.done() for task in waiting] == [False] * 16 + [True]
         assert isinstance(waiting[16].exception(), RateLimited)
+        # A full queue of lookups leaves searches their own places.
+        async with (
+            limiter.admit("a", SEARCH),
+            limiter.admit("a", SEARCH),
+            limiter.admit("b", SEARCH),
+        ):
+            search = asyncio.create_task(run(0, SEARCH))
+            await turn()
+            assert not search.done()
+        await search
     async with asyncio.timeout(1):
         await asyncio.gather(*waiting[:16])

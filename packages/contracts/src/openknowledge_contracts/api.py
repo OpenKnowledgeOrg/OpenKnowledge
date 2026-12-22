@@ -38,7 +38,7 @@ _TERM = re.compile(r"1m*|[wm]+|[tm]+")
 def _role(c: str) -> str:
     """1: a term of its own, w: part of a word, t: the same without spaces, m: joins either."""
     kind = category(c)
-    if (kind[0] == "S" and not c.isascii()) or c in "‼⁉〰":
+    if (kind[0] == "S" and not c.isascii()) or c in "‼⁉〰〽":
         return "1"
     if kind[0] == "M" or c in "\u200c\u200d":
         return "m"

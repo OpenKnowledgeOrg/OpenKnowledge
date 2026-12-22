@@ -91,7 +91,7 @@ def test_invalid_field_options_are_rejected() -> None:
         ("한국어 단어", 2, 2),
         ("⼀〇字ひ", 4, 4),
         ("CO₂ naïve cafe\u0301", 3, 3),
-        ("😀😀‼↔", 4, 4),
+        ("😀😀‼〽↔", 5, 5),
         ("👨\u200d👩\u200d👧 ❤\ufe0f 👍🏽", 3, 6),
         ("カタカナ", 1, 4),
         ("don't 3.14", 2, 4),

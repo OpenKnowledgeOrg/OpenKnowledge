@@ -35,8 +35,9 @@ class Work(Rate):
 
 @dataclass(frozen=True)
 class Bounds:
-    # Holds exactly as long as it exceeds the clients that can run or wait, about 20.
+    # Holds exactly as long as it exceeds the clients that can run or wait, under 40.
     clients: int = 10_000
+    # For each kind of work, so that slow lookups never take the places of searches.
     waiting: int = 16
     waiting_per_client: int = 6
 
@@ -150,13 +151,10 @@ class Limiter:
 
     async def _wait(self, client: Hashable, pool: _Pool) -> None:
         """Return with a slot, or raise without one."""
-        queues = [p.waiting for p in self._pools.values()]
         refused = RateLimited(ceil(pool.work.wait_seconds))
         if (
-            sum(len(waiters) for queue in queues for waiters in queue.values())
-            >= self._bounds.waiting
-            or sum(len(queue.get(client, ())) for queue in queues)
-            >= self._bounds.waiting_per_client
+            sum(map(len, pool.waiting.values())) >= self._bounds.waiting
+            or len(pool.waiting.get(client, ())) >= self._bounds.waiting_per_client
         ):
             raise refused
         waiter = pool.enqueue(client)

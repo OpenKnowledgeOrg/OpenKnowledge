@@ -54,6 +54,10 @@ async def test_https_ingress_preserves_browser_origin(monkeypatch: pytest.Monkey
         serving(create_app(), proxy=True) as url,
         httpx.AsyncClient(base_url=url, headers={"Host": "app.example.org"}, trust_env=False) as c,
     ):
+        # The visitor check comes before validation: a bad request without an address is still 403.
+        for path in (LOGIN + "?return_to=a&return_to=b", CALLBACK + "?code="):
+            unknown = await c.get(path, headers={"X-Forwarded-Proto": "https"})
+            assert unknown.status_code == 403, path
         c.headers[CLIENT_IP_HEADER] = "192.0.2.1"
         assert (await c.get(LOGIN)).status_code == 403
         c.headers["X-Forwarded-Proto"] = "https"

@@ -8,7 +8,7 @@ from secrets import compare_digest, token_urlsafe
 from time import monotonic
 from typing import Annotated
 
-from fastapi import APIRouter, Query, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
@@ -93,7 +93,8 @@ class Sessions:
             raise Problem(403, "access_denied")
         return require_origin(request, self.config)
 
-    def _admit_login(self, request: Request) -> None:
+    # A dependency, so that it runs before the parameters are validated.
+    async def _admit_login(self, request: Request) -> None:
         self._origin(request)
         self.limiter.spend(identify(request, self.config), LOGIN)
 
@@ -173,11 +174,10 @@ class Sessions:
                 csrf_token=current.csrf.get_secret_value() if current else None,
             )
 
-        @router.get("/auth/login")
+        @router.get("/auth/login", dependencies=[Depends(self._admit_login)])
         async def login(
             request: Request, query: Annotated[LoginRequest, Query()]
         ) -> RedirectResponse:
-            self._admit_login(request)
             if not self.provider:
                 if request.headers.get("sec-fetch-site") != "same-origin":
                     raise Problem(403, "access_denied")
@@ -197,11 +197,10 @@ class Sessions:
             )
             return response
 
-        @router.get("/auth/callback")
+        @router.get("/auth/callback", dependencies=[Depends(self._admit_login)])
         async def callback(
             request: Request, query: Annotated[CallbackRequest, Query()]
         ) -> RedirectResponse:
-            self._admit_login(request)
             pending = self.pending.pop(request.cookies.get(_STATE_COOKIE, ""), None)
             if (
                 not self.provider
