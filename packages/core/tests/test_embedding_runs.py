@@ -432,6 +432,7 @@ async def test_a_task_writes_vectors_with_provenance_then_its_receipt() -> None:
     ]
     types = dict(zip(table.schema.names, table.schema.types, strict=True))
     assert types["vector_fp16"] == pa.list_(pa.float16(), 768)
+    assert table.schema.metadata is not None
     assert table.schema.metadata[b"config_sha256"] == GRANITE_R2_V1.sha256.encode()
     receipt = VectorReceipt.model_validate_json(store.data(paths().vector_receipt(4)))
     assert receipt.metrics.attempt == 1
