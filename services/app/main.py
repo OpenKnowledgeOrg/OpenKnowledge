@@ -43,6 +43,7 @@ def create_app(
     app.include_router(sessions.routes(), prefix="/api/v1")
     app.include_router(papers.routes(config, sessions), prefix="/api/v1")
     if dist.is_dir():
-        app.mount("/assets", HashedAssets(directory=dist / "assets"))
+        if (dist / "assets").is_dir():
+            app.mount("/assets", HashedAssets(directory=dist / "assets"))
         app.mount("/", StaticFiles(directory=dist, html=True))
     return app
