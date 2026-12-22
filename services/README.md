@@ -39,7 +39,8 @@ The physical index comes from each search hit. Only an explicit `source_release`
 
 ## Browser access
 
-`OK_APP_MODE` defaults to `disabled`. Login and protected reads are denied.
+`OK_APP_MODE` defaults to `disabled`. Login and protected reads are denied, except for
+[public search](#public-search) if that is switched on.
 To serve the [web client](https://github.com/OpenKnowledgeOrg/OpenKnowledgeWeb) on the same origin,
 mount its production build read-only under `/app/web` in the app image, or use `web/`
 at the repository root locally. Only mount reviewed public assets. Never use the Pages preview
@@ -71,6 +72,31 @@ request the app rechecks account access and the active WorkOS session within the
 browser to hosted logout even if server revocation fails. Shared transactional storage for
 sessions, refresh rotation and pending logins is required before scaling out. Account
 persistence, libraries and history require separate storage.
+
+## Public search
+
+`OK_PUBLIC_SEARCH=true` opens `GET /api/v1/papers` and `GET /api/v1/papers/{id}` without
+login. These two routes then never read a session or call WorkOS, and results end at
+`PUBLIC_WINDOW` in `services/app/papers.py`. The switch is off by default, needs an HTTPS
+`OK_APP_ORIGIN`, works with login `disabled` or `workos`, and is refused in `dev`.
+The TLS, `FORWARDED_ALLOW_IPS` and Host rules for WorkOS apply here too.
+
+Every deployment, public or not, needs a load balancer that sets `X-OK-Client-IP` to the
+address of the connecting client and overwrites any value the browser sent. Search, paper
+pages, login start and callback answer `403` if the header is missing, repeated or not one
+IP address. The app cannot tell a forged header from a real one, so nothing but the load
+balancer may reach it. IPv6 clients are grouped by /64. Addresses stay in memory and never
+reach the logs.
+
+The limits are defined in `services/app/limits.py`: a request rate per client, slots for
+running requests, and a short queue that serves waiting clients in turn. They also apply to
+signed-in and dev use. Every `429` carries `Retry-After` in seconds. A search keeps its slot
+until the search service has answered or timed out, even if the browser is gone. The limits
+count within one process, so they need the single instance and worker described above.
+
+Still open before switching this on: the load balancer with its own limits, the cost of
+common-word searches under load, and the legal check for showing abstracts and TLDRs.
+Pending logins still share one table, which many addresses together can fill.
 
 ## Private graph worker
 

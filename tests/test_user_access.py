@@ -54,7 +54,7 @@ async def test_https_ingress_preserves_browser_origin(monkeypatch: pytest.Monkey
         httpx.AsyncClient(base_url=url, headers={"Host": "app.example.org"}, trust_env=False) as c,
     ):
         assert (await c.get(LOGIN)).status_code == 403
-        c.headers["X-Forwarded-Proto"] = "https"
+        c.headers.update({"X-Forwarded-Proto": "https", "X-OK-Client-IP": "192.0.2.1"})
         assert (await c.get(LOGIN, headers={"Host": "other.test"})).status_code == 403
         response = await c.get(LOGIN)
         assert response.status_code == 303
@@ -248,7 +248,9 @@ async def test_authkit_boundary(
         return account.get(user)
 
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=create_app(account_lookup=lookup)), base_url=origin
+        transport=httpx.ASGITransport(app=create_app(account_lookup=lookup)),
+        base_url=origin,
+        headers={"X-OK-Client-IP": "192.0.2.1"},
     ) as c:
         monkeypatch.setattr(logger, "handlers", [caplog.handler])
 

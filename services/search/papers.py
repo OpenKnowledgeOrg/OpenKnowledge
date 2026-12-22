@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import SecretStr, ValidationError, model_validator
 
 from openknowledge_contracts.api import (
+    CONCURRENT_READS,
     MAX_ABSTRACT,
     MAX_TLDR,
     CorpusId,
@@ -19,7 +20,7 @@ from openknowledge_contracts.api import (
     SearchResponse,
 )
 from openknowledge_contracts.search.papers import PAPERS
-from services.http import Origin, Problem, fetch, read_json
+from services.http import Origin, Problem, RateLimited, fetch, read_json
 from services.search.query import build_query
 from services.search.result import Reply, excerpt
 from services.service_auth import CallerSettings, require_caller
@@ -56,7 +57,7 @@ class Settings(CallerSettings):
 
 def routes(config: Settings) -> APIRouter:
     tls = config.store_tls()
-    slots = asyncio.Semaphore(4)
+    slots = asyncio.Semaphore(CONCURRENT_READS)
 
     async def authenticate(request: Request) -> None:
         await require_caller(config, request)
@@ -74,7 +75,7 @@ def routes(config: Settings) -> APIRouter:
         ):
             raise Problem(503, "upstream_unavailable")
         if slots.locked():
-            raise Problem(429, "rate_limited")
+            raise RateLimited()
         async with slots:
             interpretation, body = build_query(query, detail=detail)
             request = httpx.Request(

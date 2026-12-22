@@ -13,14 +13,25 @@ from openknowledge_contracts.api import (
     SearchRequest,
     SearchResponse,
 )
+from services.app.ingress import identify, require_origin
+from services.app.limits import DETAIL, SEARCH, Limiter
 from services.app.settings import Settings
 from services.app.user.sessions import Sessions
 from services.http import Problem, fetch
 from services.service_auth import authorization
 
+# How far anonymous visitors can page. The contract's window stays for signed-in use.
+PUBLIC_WINDOW = 200
 
-def routes(config: Settings, sessions: Sessions) -> APIRouter:
-    router = APIRouter(dependencies=[Depends(sessions.require_access)])
+
+def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
+    async def require_access(request: Request) -> None:
+        if config.ok_public_search:
+            require_origin(request, config)
+        else:
+            await sessions.require_access(request)
+
+    router = APIRouter(dependencies=[Depends(require_access)])
 
     async def read[T: BaseModel](
         request: Request, path: str, model: type[T], query: SearchRequest | None = None
@@ -45,11 +56,20 @@ def routes(config: Settings, sessions: Sessions) -> APIRouter:
 
     @router.get("/papers")
     async def papers(request: Request, query: Annotated[SearchRequest, Query()]) -> SearchResponse:
-        return await read(request, "papers", SearchResponse, query)
+        client = identify(request, config)
+        if config.ok_public_search and query.offset + query.limit > PUBLIC_WINDOW:
+            raise Problem(400, "invalid_parameter")
+        async with limiter.admit(client, SEARCH):
+            page = await read(request, "papers", SearchResponse, query)
+        following = page.meta.next_offset
+        if config.ok_public_search and following and following + query.limit > PUBLIC_WINDOW:
+            page.meta.next_offset = None
+        return page
 
     @router.get("/papers/{paper_id}")
     async def detail(request: Request, paper_id: CorpusId) -> PaperDetail:
-        result = await read(request, f"papers/{paper_id}", PaperLookup)
+        async with limiter.admit(identify(request, config), DETAIL):
+            result = await read(request, f"papers/{paper_id}", PaperLookup)
         if result.data is None:
             raise Problem(404, "paper_not_found")
         if result.data.id != paper_id:

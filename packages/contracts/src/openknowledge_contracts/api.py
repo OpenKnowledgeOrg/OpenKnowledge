@@ -1,5 +1,6 @@
 """The v1 paper API shared by the app and search, independent of the index mapping."""
 
+import re
 from typing import Annotated, Literal, Self
 
 from pydantic import (
@@ -20,6 +21,22 @@ type Identifier = Literal[
 ]
 MAX_PAGE = 20
 WINDOW = 10_000
+MAX_WORDS = 100
+# Reads that search runs at once. It refuses more, so the app shares these out.
+CONCURRENT_READS = 4
+
+# The standard tokenizer (Unicode UAX #29) makes a term of each Han and Hiragana character,
+# but keeps a Korean word whole. Katakana runs are counted by character to stay on the high side.
+_CJK = (
+    r"\u3040-\u30ff\u31f0-\u31ff\uff66-\uff9f"  # Kana
+    r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003ffff"  # Han
+)
+_WORD = re.compile(rf"[{_CJK}]|[^\W_{_CJK}]+")
+
+
+def estimated_words(q: str) -> int:
+    """Estimate how many terms an analyzer makes of a query, erring on the high side."""
+    return len(_WORD.findall(q))
 
 
 class SearchRequest(BaseModel):
@@ -38,9 +55,11 @@ class SearchRequest(BaseModel):
 
     @field_validator("q")
     @classmethod
-    def printable(cls, value: str) -> str:
+    def query(cls, value: str) -> str:
         if any(ord(c) < 32 for c in value):
             raise ValueError("control character in query")
+        if estimated_words(value) > MAX_WORDS:
+            raise ValueError("too many words in query")
         return value
 
     @model_validator(mode="after")

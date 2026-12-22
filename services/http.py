@@ -13,6 +13,7 @@ from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect
 
 from services.observability import configure_logging, failure, observe
+from services.problem import Problem, RateLimited
 
 
 def _origin(url: HttpUrl) -> HttpUrl:
@@ -47,12 +48,6 @@ def matches(expected: SecretStr | None, supplied: str) -> bool:
     return bool(value.strip()) and compare_digest(value.encode(), supplied.encode())
 
 
-class Problem(Exception):
-    def __init__(self, status: int, code: str) -> None:
-        self.status = status
-        self.code = code
-
-
 def api(name: str) -> FastAPI:
     configure_logging()
     # Never reflect callback codes or private queries into slash-correction redirects.
@@ -64,7 +59,10 @@ def api(name: str) -> FastAPI:
     @app.exception_handler(HTTPException)
     async def error(request: Request, exc: Exception) -> Response:
         if isinstance(exc, Problem):
-            return failure(request, exc.status, exc.code)
+            response = failure(request, exc.status, exc.code)
+            if exc.retry_after is not None:
+                response.headers["Retry-After"] = str(exc.retry_after)
+            return response
         if isinstance(exc, HTTPException):
             return failure(
                 request, exc.status_code, "not_found" if exc.status_code == 404 else "http_error"
@@ -113,8 +111,10 @@ async def fetch(
         ):
             request.headers["Accept-Encoding"] = "identity"
             response = await client.send(request, stream=True, auth=auth)
-            if internal and response.status_code in (400, 429, 504):
-                code = {400: "invalid_identifier", 429: "rate_limited", 504: "upstream_timeout"}
+            if internal and response.status_code == 429:
+                raise RateLimited()
+            if internal and response.status_code in (400, 504):
+                code = {400: "invalid_identifier", 504: "upstream_timeout"}
                 raise Problem(response.status_code, code[response.status_code])
             if (
                 response.status_code != 200

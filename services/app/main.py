@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
 from services.app import papers
+from services.app.limits import Limiter
 from services.app.settings import Settings
 from services.app.user.identity import AccountLookup
 from services.app.user.sessions import Sessions
@@ -21,9 +22,10 @@ def create_app(
 ) -> FastAPI:
     app = api("ok-app")
     config = Settings()
-    sessions = Sessions(config, account_lookup)
+    limiter = Limiter()
+    sessions = Sessions(config, limiter, account_lookup)
     app.include_router(sessions.routes(), prefix="/api/v1")
-    app.include_router(papers.routes(config, sessions), prefix="/api/v1")
+    app.include_router(papers.routes(config, sessions, limiter), prefix="/api/v1")
     if dist.is_dir():
         app.mount("/", StaticFiles(directory=dist, html=True))
     return app
