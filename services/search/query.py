@@ -5,7 +5,14 @@ from urllib.parse import unquote
 
 from pydantic import JsonValue
 
-from openknowledge_contracts.api import MAX_ABSTRACT, MAX_TLDR, Flow, Identifier, SearchRequest
+from openknowledge_contracts.api import (
+    MAX_ABSTRACT,
+    MAX_TLDR,
+    Flow,
+    Identifier,
+    SearchRequest,
+    estimated_words,
+)
 from services.http import Problem
 
 _PREFIXES: dict[str, Identifier] = {
@@ -148,14 +155,13 @@ def build_query(
                 }
             )
         else:
-            # Five fields at 25 expansions per term approach 1,024 clauses at eight
-            # words. Count punctuation-separated words too, as an analyzer estimate.
+            # Five fields at 25 expansions per term approach 1,024 clauses at eight words.
             match: dict[str, JsonValue] = {
                 "query": q,
                 "type": "best_fields",
                 "fields": ["title^5", "title.exact^5", "tldr^2", "abstract", "authors.name^3"],
             }
-            if len(re.findall(r"[^\W_]+", q)) >= 8:
+            if estimated_words(q) >= 8:
                 # Require all but one term in a field. The phrase can boost the
                 # match, but scoring it independently times out on common words.
                 match["minimum_should_match"] = "-1"

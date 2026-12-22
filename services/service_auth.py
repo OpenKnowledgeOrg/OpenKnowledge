@@ -15,6 +15,8 @@ from services.signing import SigningKeys
 _METADATA = (
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity"
 )
+# Longest wait for a service token.
+TOKEN_SECONDS = 2
 GOOGLE_KEYS = "https://www.googleapis.com/oauth2/v3/certs"
 _GOOGLE_ISSUER = "https://accounts.google.com"
 
@@ -63,7 +65,7 @@ async def authorization(config: CallerSettings, origin: HttpUrl) -> str:
             params={"audience": str(origin).rstrip("/")},
             headers={"Metadata-Flavor": "Google"},
         )
-        body = await fetch(request, seconds=2)
+        body = await fetch(request, seconds=TOKEN_SECONDS)
         if len(body) > 8192 or not re.fullmatch(rb"[\w-]+\.[\w-]+\.[\w-]+", body):
             raise Problem(503, "upstream_unavailable")
         return f"Bearer {body.decode('ascii')}"

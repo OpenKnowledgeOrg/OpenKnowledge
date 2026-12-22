@@ -143,7 +143,13 @@ async def test_search(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCapture
     async with serving(store) as origin, search_client(origin) as client:
         monkeypatch.setattr(logger, "handlers", [caplog.handler])
         path = "/api/v1/papers"
-        for params in ("q=x&limit=21", "q=x&offset=9999", "q=x&index=other", "q=doi:"):
+        for params in (
+            "q=x&limit=21",
+            "q=x&offset=9999",
+            "q=x&index=other",
+            "q=doi:",
+            "q=" + "字" * 101,
+        ):
             invalid = await client.get(f"{path}?{params}")
             assert invalid.status_code == 400
         assert not received
@@ -195,3 +201,7 @@ async def test_search(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCapture
             del reply[key]
         query = received[-1]["query"]["function_score"]["query"]["bool"]
         assert query["should"][0]["multi_match"]["fuzziness"] == "AUTO"
+        # Eight characters are eight terms, too many for the fuzzy query.
+        await client.get(path, params={"q": "深度学习图像识别"})
+        query = received[-1]["query"]["function_score"]["query"]["bool"]
+        assert query["must"][0]["multi_match"]["minimum_should_match"] == "-1"

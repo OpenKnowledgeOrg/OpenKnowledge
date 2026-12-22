@@ -3,15 +3,19 @@
 import asyncio
 import re
 import ssl
-from typing import Self
+from collections.abc import Callable, Coroutine
+from typing import Any, Self
 
 import httpx
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
+from fastapi.routing import APIRoute
 from pydantic import SecretStr, ValidationError, model_validator
 
 from openknowledge_contracts.api import (
+    CONCURRENT_READS,
     MAX_ABSTRACT,
     MAX_TLDR,
+    READ_SECONDS,
     CorpusId,
     PaperDetail,
     PaperLookup,
@@ -19,7 +23,7 @@ from openknowledge_contracts.api import (
     SearchResponse,
 )
 from openknowledge_contracts.search.papers import PAPERS
-from services.http import Origin, Problem, fetch, read_json
+from services.http import Origin, Problem, RateLimited, fetch, read_json
 from services.search.query import build_query
 from services.search.result import Reply, excerpt
 from services.service_auth import CallerSettings, require_caller
@@ -54,9 +58,25 @@ class Settings(CallerSettings):
         return self
 
 
+class _Bounded(APIRoute):
+    """One deadline for authentication, body and store. The store stops when its caller leaves."""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handle = super().get_route_handler()
+
+        async def bounded(request: Request) -> Response:
+            try:
+                async with asyncio.timeout(READ_SECONDS):
+                    return await handle(request)
+            except TimeoutError:
+                raise Problem(504, "upstream_timeout") from None
+
+        return bounded
+
+
 def routes(config: Settings) -> APIRouter:
     tls = config.store_tls()
-    slots = asyncio.Semaphore(4)
+    slots = asyncio.Semaphore(CONCURRENT_READS)
 
     async def authenticate(request: Request) -> None:
         await require_caller(config, request)
@@ -64,7 +84,7 @@ def routes(config: Settings) -> APIRouter:
         if re.fullmatch(r"[a-f0-9]{32}", incoming):
             request.state.request_id = incoming
 
-    router = APIRouter(dependencies=[Depends(authenticate)])
+    router = APIRouter(route_class=_Bounded, dependencies=[Depends(authenticate)])
 
     async def read(query: SearchRequest, *, detail: bool = False) -> tuple[Reply, SearchResponse]:
         if (
@@ -74,7 +94,7 @@ def routes(config: Settings) -> APIRouter:
         ):
             raise Problem(503, "upstream_unavailable")
         if slots.locked():
-            raise Problem(429, "rate_limited")
+            raise RateLimited()
         async with slots:
             interpretation, body = build_query(query, detail=detail)
             request = httpx.Request(
@@ -86,7 +106,7 @@ def routes(config: Settings) -> APIRouter:
             auth = httpx.BasicAuth(
                 config.opensearch_username, config.opensearch_password.get_secret_value()
             )
-            payload = await fetch(request, seconds=6, auth=auth, tls=tls)
+            payload = await fetch(request, seconds=READ_SECONDS, auth=auth, tls=tls)
             try:
                 reply = Reply.model_validate_json(payload, strict=True)
                 return reply, reply.page(query, interpretation)

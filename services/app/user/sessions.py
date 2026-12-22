@@ -8,7 +8,7 @@ from secrets import compare_digest, token_urlsafe
 from time import monotonic
 from typing import Annotated
 
-from fastapi import APIRouter, Query, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
@@ -19,10 +19,12 @@ from openknowledge_contracts.api import (
     LogoutResponse,
     SessionResponse,
 )
+from services.app.ingress import identify, require_origin
+from services.app.limits import LOGIN, Limiter
 from services.app.settings import Settings
 from services.app.user.identity import Access, AccountLookup, Identity, Status
 from services.app.user.workos import Grant, WorkOS
-from services.http import Problem, read_json
+from services.http import Problem, RateLimited, read_json
 
 _LIFETIME = 8 * 3600
 _MAX_PENDING = 512
@@ -61,37 +63,12 @@ async def _deadline() -> AsyncGenerator[None]:
         raise Problem(503, "access_unavailable") from None
 
 
-def _origin(request: Request, config: Settings) -> str:
-    if config.ok_app_mode == "dev":
-        server = request.scope.get("server")
-        if (
-            not server
-            or server[0] not in ("127.0.0.1", "::1")
-            or not request.client
-            or request.client.host not in ("127.0.0.1", "::1")
-            or request.url.scheme != "http"
-            or any(
-                k == "forwarded" or k == "x-real-ip" or k.startswith("x-forwarded-")
-                for k in request.headers
-            )
-        ):
-            raise Problem(403, "access_denied")
-        address = "[::1]" if server[0] == "::1" else "127.0.0.1"
-        origin = f"http://{address}:{server[1]}"
-    elif config.ok_app_mode == "workos" and request.url.scheme == "https":
-        origin = str(config.ok_app_origin).rstrip("/")
-    else:
-        raise Problem(403, "access_denied")
-    if request.headers.getlist("host") != [origin.split("://")[1]] or request.headers.getlist(
-        "origin"
-    ) not in ([], [origin]):
-        raise Problem(403, "access_denied")
-    return origin
-
-
 class Sessions:
-    def __init__(self, config: Settings, lookup: AccountLookup | None = None) -> None:
+    def __init__(
+        self, config: Settings, limiter: Limiter, lookup: AccountLookup | None = None
+    ) -> None:
         self.config = config
+        self.limiter = limiter
         self.provider = WorkOS(config) if config.ok_app_mode == "workos" else None
         self.cookie = "__Host-ok_session" if self.provider else "ok_dev_session"
         self.access = Access(lookup or self._status)
@@ -110,6 +87,17 @@ class Sessions:
             return "active"
         return None
 
+    def _origin(self, request: Request) -> str:
+        # Public search accepts the app origin while login stays disabled.
+        if self.config.ok_app_mode == "disabled":
+            raise Problem(403, "access_denied")
+        return require_origin(request, self.config)
+
+    # A dependency, so that it runs before the parameters are validated.
+    async def _admit_login(self, request: Request) -> None:
+        self._origin(request)
+        self.limiter.spend(identify(request, self.config), LOGIN)
+
     def _prune(self) -> None:
         now = monotonic()
         for records in (self.pending, self.sessions, self.handoffs):
@@ -117,7 +105,7 @@ class Sessions:
                 del records[key]
 
     async def _current(self, request: Request) -> _Session | None:
-        _origin(request, self.config)
+        self._origin(request)
         key = request.cookies.get(self.cookie, "")
         session = self.sessions.get(key)
         if session is None:
@@ -156,7 +144,7 @@ class Sessions:
             await self.access.require_active(grant.identity if grant else _DEV_USER)
         self._prune()
         if len(self.sessions) >= _MAX_SESSIONS:
-            raise Problem(429, "rate_limited")
+            raise RateLimited(60)
         self.sessions.pop(request.cookies.get(self.cookie, ""), None)
         key = token_urlsafe()
         self.sessions[key] = _Session(grant=grant, expires=monotonic() + _LIFETIME)
@@ -186,11 +174,10 @@ class Sessions:
                 csrf_token=current.csrf.get_secret_value() if current else None,
             )
 
-        @router.get("/auth/login")
+        @router.get("/auth/login", dependencies=[Depends(self._admit_login)])
         async def login(
             request: Request, query: Annotated[LoginRequest, Query()]
         ) -> RedirectResponse:
-            _origin(request, self.config)
             if not self.provider:
                 if request.headers.get("sec-fetch-site") != "same-origin":
                     raise Problem(403, "access_denied")
@@ -210,11 +197,10 @@ class Sessions:
             )
             return response
 
-        @router.get("/auth/callback")
+        @router.get("/auth/callback", dependencies=[Depends(self._admit_login)])
         async def callback(
             request: Request, query: Annotated[CallbackRequest, Query()]
         ) -> RedirectResponse:
-            _origin(request, self.config)
             pending = self.pending.pop(request.cookies.get(_STATE_COOKIE, ""), None)
             if (
                 not self.provider
@@ -233,7 +219,7 @@ class Sessions:
 
         @router.post("/auth/logout")
         async def logout(request: Request, response: Response) -> LogoutResponse:
-            origin = _origin(request, self.config)
+            origin = self._origin(request)
             key = request.cookies.get(self.cookie, "")
             csrf = request.headers.get("x-csrf-token", "")
             if not key or not csrf or request.headers.get("origin") != origin:

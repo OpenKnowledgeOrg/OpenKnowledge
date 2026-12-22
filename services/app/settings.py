@@ -11,6 +11,8 @@ class Settings(CallerSettings):
     ok_app_mode: LoginMode = "disabled"
     ok_app_origin: Origin | None = None
     ok_search_url: Origin | None = None
+    ok_public_search: bool = False
+    ok_public_abstracts: bool = False
     workos_client_id: str | None = Field(default=None, pattern=r"^client_[A-Za-z0-9]+$")
     workos_issuer: str | None = Field(
         default=None, pattern=r"^https://[a-zA-Z0-9.-]+(/[a-zA-Z0-9_/-]*)?$"
@@ -22,6 +24,11 @@ class Settings(CallerSettings):
     def deployment(self) -> Self:
         if self.ok_search_auth == "cloud_run" and self.ok_search_audience != self.ok_search_url:
             raise ValueError("Cloud Run search URL must match its audience")
+        if self.ok_public_search:
+            if self.ok_app_mode == "dev":
+                raise ValueError("OK_PUBLIC_SEARCH needs a deployment, not OK_APP_MODE=dev")
+            if not self.ok_app_origin or self.ok_app_origin.scheme != "https":
+                raise ValueError("OK_PUBLIC_SEARCH requires an HTTPS OK_APP_ORIGIN")
         if self.ok_app_mode == "workos":
             if not (
                 self.ok_app_origin

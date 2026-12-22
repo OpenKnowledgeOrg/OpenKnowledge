@@ -15,6 +15,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 from pydantic import ValidationError
 
+from services.app.ingress import CLIENT_IP_HEADER
 from services.app.main import create_app
 from services.app.settings import Settings
 from services.app.user.identity import Identity, Status
@@ -53,6 +54,11 @@ async def test_https_ingress_preserves_browser_origin(monkeypatch: pytest.Monkey
         serving(create_app(), proxy=True) as url,
         httpx.AsyncClient(base_url=url, headers={"Host": "app.example.org"}, trust_env=False) as c,
     ):
+        # The visitor check comes before validation: a bad request without an address is still 403.
+        for path in (LOGIN + "?return_to=a&return_to=b", CALLBACK + "?code="):
+            unknown = await c.get(path, headers={"X-Forwarded-Proto": "https"})
+            assert unknown.status_code == 403, path
+        c.headers[CLIENT_IP_HEADER] = "192.0.2.1"
         assert (await c.get(LOGIN)).status_code == 403
         c.headers["X-Forwarded-Proto"] = "https"
         assert (await c.get(LOGIN, headers={"Host": "other.test"})).status_code == 403
@@ -248,7 +254,9 @@ async def test_authkit_boundary(
         return account.get(user)
 
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=create_app(account_lookup=lookup)), base_url=origin
+        transport=httpx.ASGITransport(app=create_app(account_lookup=lookup)),
+        base_url=origin,
+        headers={CLIENT_IP_HEADER: "192.0.2.1"},
     ) as c:
         monkeypatch.setattr(logger, "handlers", [caplog.handler])
 
