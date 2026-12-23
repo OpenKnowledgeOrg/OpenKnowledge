@@ -1,8 +1,8 @@
 -- +goose Up
--- An address in the one form that is stored and compared. "C" lowers only A to Z. Other rules
--- turn some foreign letters into plain ones, so that one person's address matches another's.
+-- An address in the one form that is stored and compared: visible ASCII in lower case, so that no
+-- hidden or foreign letter makes it look like somebody else's.
 CREATE DOMAIN app.address AS text COLLATE "C"
-CHECK (value = lower(btrim(value) COLLATE "C") AND value !~ '[\u0001-\u001f\u007f-\u009f]');
+CHECK (value = lower(value COLLATE "C") AND value ~ '^[!-~]+$');
 
 -- One row per person who signed in. The WorkOS user is the key, never the address.
 CREATE TABLE app.accounts
@@ -30,7 +30,8 @@ CREATE INDEX accounts_pending ON app.accounts (created_at) WHERE status = 'pendi
 -- Names the database user who decided, whatever the statement says. Only 'invite' is accepted
 -- instead, from the app, which alone may write the column.
 -- +goose StatementBegin
-CREATE FUNCTION app.sign_decision() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION app.sign_decision() RETURNS trigger LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
     NEW.status_at := now();
     IF NEW.status_by IS NOT DISTINCT FROM OLD.status_by

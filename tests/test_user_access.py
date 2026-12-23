@@ -542,7 +542,6 @@ async def test_an_invite_admits_one_verified_address_once(hosted: Hosted) -> Non
     database = hosted.database
     await database.invite("expired@example.org", days=-1)
     await database.invite("withdrawn@example.org", withdrawn=True)
-    await database.invite("kim@example.org")
     engine = pool(database.connect)
     accounts = Accounts(engine, ISSUER)
 
@@ -554,9 +553,6 @@ async def test_an_invite_admits_one_verified_address_once(hosted: Hosted) -> Non
         assert await sign_in("user_A", "invited@example.org", verified=False) == "pending"
         assert await sign_in("user_B", "expired@example.org") == "pending"
         assert await sign_in("user_C", "withdrawn@example.org") == "pending"
-        # Many locales lower these letters to "i" and "k".
-        assert await sign_in("user_G", "\u0130nvited@example.org") == "pending"
-        assert await sign_in("user_H", "\u212aim@example.org") == "pending"
         both = await asyncio.gather(
             sign_in("user_D", "Invited@example.org"), sign_in("user_E", " invited@example.org")
         )
@@ -579,13 +575,23 @@ async def test_an_invite_admits_one_verified_address_once(hosted: Hosted) -> Non
                 "SELECT email, email_verified FROM app.accounts WHERE subject = 'user_A'"
             )
             assert rows == [(stored, email != "new@example.org")]
-        with pytest.raises(DBAPIError, match="address_check"):
-            await sign_in("user_I", "in\u0085vited@example.org")
     finally:
         await accounts.close()
 
 
 async def test_database_roles_have_only_their_rights(hosted: Hosted) -> None:
+async def test_an_address_that_can_mislead_gets_no_account(hosted: Hosted) -> None:
+    await hosted.database.invite("kim@example.org")
+    # Hidden letters, one that looks like "i", and two that many locales lower to "i" and "k".
+    for start in ("\u202ein", "\u200bin", "in\u00a0", "in\u0085", "\u0456n", "\u0130n"):
+        hosted.workos.email = f"{start}vited@example.org"
+        assert await hosted.sign_in() == "/?sign_in=retry"
+    hosted.workos.email = "\u212aim@example.org"
+    assert await hosted.sign_in() == "/?sign_in=retry"
+    assert SESSION_COOKIE not in hosted.browser.cookies
+    assert await hosted.database.run("TABLE app.accounts") == []
+
+
     await hosted.sign_in()
     engines = {role: connect(role) for role in (RUNTIME, OPERATOR)}
 
@@ -641,6 +647,19 @@ async def test_database_roles_have_only_their_rights(hosted: Hosted) -> None:
         await run(RUNTIME, "UPDATE app.accounts SET status_by = 'x'")
         assert await deciders() == [RUNTIME]
         await run(OPERATOR, "DELETE FROM app.accounts")
+        # Functions that somebody puts before the built-in ones have no effect.
+        admin = connect()
+        async with admin.connect() as connection:
+            for sql in (
+                "CREATE SCHEMA own",
+                "CREATE FUNCTION own.now() RETURNS timestamptz LANGUAGE sql RETURN to_timestamp(0)",
+                "SET LOCAL search_path = own, pg_catalog",
+                "UPDATE app.accounts SET status = 'active'",
+            ):
+                await connection.execute(text(sql))
+            decided = await connection.execute(text("SELECT max(status_at) FROM app.accounts"))
+            assert decided.scalar_one() > datetime.now(UTC) - timedelta(minutes=1)
+        await admin.dispose()
         # The accepted invite went with its account.
         left = await hosted.database.run("SELECT email FROM app.invites")
         assert [invite.email for invite in left] == ["new@example.org"]

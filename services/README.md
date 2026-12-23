@@ -105,7 +105,9 @@ If the connection breaks at that moment, giving it up can take 4.5 seconds more.
 
 A new account is `pending`. It becomes `active` when its verified address has an open invite, or
 when an operator decides so. Only the WorkOS user identifies an account. An address never links
-two of them. An unverified address is marked as such and never replaces a verified one.
+two of them. An unverified address is marked as such and never replaces a verified one. Addresses
+consist of visible ASCII characters, and a sign-in with any other ends in `/?sign_in=retry` without
+an account or a session.
 
 The schema is in `migrations/postgres`, for [goose](https://github.com/pressly/goose). Before the
 first migration, run this once as `postgres` in the database:

@@ -1,12 +1,15 @@
 """Our own accounts. Schema and rights are in migrations/postgres."""
 
 from sqlalchemy import Row, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from services.app.user.identity import Account, Person
+from services.problem import Problem
 
 _ACCOUNT = "id, status, introduced_at IS NOT NULL AS introduced"
-# The form of app.address. The database refuses any other.
+# Lowers only A to Z. Other rules turn some foreign letters into plain ones, so that one person's
+# address matches another's.
 _ADDRESS = 'lower(btrim(:email) COLLATE "C")'
 
 
@@ -35,25 +38,29 @@ class Accounts:
         """Create or update the account, and activate it if this address was invited."""
         async with self._engine.begin() as connection:
             # Also locks the row, so that a decision about the account waits or came first.
-            signed_in = await connection.execute(
-                text(f"""
-                    INSERT INTO app.accounts AS known (issuer, subject, email, email_verified)
-                    VALUES (:issuer, :subject, {_ADDRESS}, :verified)
-                    ON CONFLICT (issuer, subject) DO UPDATE SET
-                        signed_in_at = now(),
-                        -- An address that is not verified never replaces one that is.
-                        email = CASE WHEN known.email_verified AND NOT excluded.email_verified
-                            THEN known.email ELSE excluded.email END,
-                        email_verified = known.email_verified OR excluded.email_verified
-                    RETURNING {_ACCOUNT}
-                """),
-                {
-                    "issuer": self._issuer,
-                    "subject": person.subject,
-                    "email": person.email,
-                    "verified": person.email_verified,
-                },
-            )
+            try:
+                signed_in = await connection.execute(
+                    text(f"""
+                        INSERT INTO app.accounts AS known (issuer, subject, email, email_verified)
+                        VALUES (:issuer, :subject, {_ADDRESS}, :verified)
+                        ON CONFLICT (issuer, subject) DO UPDATE SET
+                            signed_in_at = now(),
+                            -- An address that is not verified never replaces one that is.
+                            email = CASE WHEN known.email_verified AND NOT excluded.email_verified
+                                THEN known.email ELSE excluded.email END,
+                            email_verified = known.email_verified OR excluded.email_verified
+                        RETURNING {_ACCOUNT}
+                    """),
+                    {
+                        "issuer": self._issuer,
+                        "subject": person.subject,
+                        "email": person.email,
+                        "verified": person.email_verified,
+                    },
+                )
+            except IntegrityError:
+                # Only the form of app.address can refuse this row.
+                raise Problem(401, "signed_out") from None
             account = _account(signed_in.one())
             if account.status != "pending" or not person.email_verified:
                 return account
