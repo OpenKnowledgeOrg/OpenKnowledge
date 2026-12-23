@@ -210,6 +210,12 @@ class Hosted:
         return {"X-CSRF-Token": (await self.session())["csrf_token"]}
 
 
+def assert_hosted_sign_out(target: str, sid: str) -> None:
+    url = httpx.URL(target)
+    assert url.copy_with(query=None) == "https://api.workos.com/user_management/sessions/logout"
+    assert dict(url.params) == {"session_id": sid, "return_to": f"{ORIGIN}/"}
+
+
 @pytest.fixture
 async def hosted(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Hosted]:
     """The app with login, one invited person and a search service that knows no paper."""
@@ -281,8 +287,11 @@ async def test_an_invited_person_signs_in_and_out(
         if trouble:
             workos.trouble["revoke"] = trouble
         signed_out = await browser.post(LOGOUT, json={}, headers=csrf)
-        target = httpx.URL(signed_out.json()["redirect_url"])
-        assert (target.scheme, target.host) == ("https", "api.workos.com")
+        target = signed_out.json()["redirect_url"]
+        if isinstance(trouble, httpx.Response) and trouble.status_code == 404:
+            assert target == "/"
+        else:
+            assert_hosted_sign_out(target, "session_1")
         assert SESSION_COOKIE not in browser.cookies
         last = caplog.messages[-1]
         assert "/auth/logout" in last and logged.lower() in last.partition("exception")[2].lower()
@@ -321,6 +330,34 @@ async def test_a_copied_cookie_ends_with_the_sign_out(hosted: Hosted, lifetime: 
     await database.run("UPDATE app.ended_sessions SET keep_until = now() - interval '1 second'")
     await browser.post(LOGOUT, headers=csrf)
     assert await database.run("SELECT sid FROM app.ended_sessions") == [("session_2",)]
+
+
+async def test_a_sign_in_never_continues_a_session_that_was_signed_out(
+    hosted: Hosted, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
+    browser, workos, database = hosted.browser, hosted.workos, hosted.database
+    workos.subject, workos.email = "user_Waiting", "waiting@example.org"
+    await hosted.sign_in()
+    workos.trouble["revoke"] = httpx.ReadTimeout("slow")
+    assert (await browser.post(LOGOUT, headers=await hosted.csrf())).status_code == 200
+    await database.invite(workos.email)
+
+    async def stored() -> list[Any]:
+        return [*await database.run("TABLE app.accounts"), *await database.run("TABLE app.invites")]
+
+    before = await stored()
+    # WorkOS never heard of the sign-out, so it goes on with the same session.
+    workos.claims = {"sid": "session_1"}
+    assert_hosted_sign_out(await hosted.sign_in(), "session_1")
+    assert SESSION_COOKIE not in browser.cookies and LOGIN_COOKIE not in browser.cookies
+    assert await stored() == before
+    assert '"outcome":"signed_out","account":null' in caplog.messages[-1]
+
+    # That page ended it.
+    workos.claims = {}
+    assert await hosted.sign_in() == "/"
+    assert (await hosted.session())["account"] == "active"
 
 
 async def test_a_renewal_that_ends_after_the_sign_out_gives_no_access(hosted: Hosted) -> None:
@@ -604,7 +641,9 @@ async def test_an_invite_admits_one_verified_address_once(hosted: Hosted) -> Non
 
     async def sign_in(subject: str, email: str, verified: bool = True) -> str:
         person = Person(subject=subject, email=email, email_verified=verified)
-        return (await accounts.sign_in(person)).status
+        account = await accounts.sign_in(person, "session_1")
+        assert account
+        return account.status
 
     try:
         assert await sign_in("user_A", "invited@example.org", verified=False) == "pending"

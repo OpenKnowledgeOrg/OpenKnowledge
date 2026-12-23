@@ -35,7 +35,8 @@ from services.http import Problem, RateLimited
 _CHECK_SECONDS = 6
 # For each of the two, so that a sign-out still reaches WorkOS without Postgres.
 _SIGN_OUT_SECONDS = 3
-# The only places a sign-in can end. "retry": start again, "unavailable": try again later.
+# The only places a sign-in can end, apart from the sign-out page of WorkOS. "retry": start again,
+# "unavailable": try again later.
 _HOME = "/"
 _RETRY = "/?sign_in=retry"
 _UNAVAILABLE = "/?sign_in=unavailable"
@@ -184,7 +185,12 @@ class Sessions:
         try:
             async with self._checking(request, SIGN_INS, client):
                 grant, person = await hosted.workos.exchange(code, attempt.verifier)
-                account = await hosted.accounts.sign_in(person)
+                account = await hosted.accounts.sign_in(person, grant.sid)
+                if account is None:
+                    # WorkOS missed the sign-out and goes on with that session. Its own page ends
+                    # it, and the next sign-in then gets a new one.
+                    request.state.outcome = "signed_out"
+                    return hosted.workos.sign_out_url(grant)
                 # Always a new cookie, so nobody continues in a session that was there before.
                 self.cookies.keep(request, grant)
         except Problem as problem:
@@ -197,8 +203,8 @@ class Sessions:
         request.state.account = account.id
         return _HOME
 
-    async def _end(self, request: Request, hosted: _Hosted, grant: Grant) -> None:
-        """End the session here and at WorkOS, or at least at one of them."""
+    async def _end(self, request: Request, hosted: _Hosted, grant: Grant) -> str:
+        """End the session here and at WorkOS, or at least at one of them. Return where to go."""
         # First, because only this stops a copied cookie at once, even while it is being renewed. It
         # has no limit, because a refusal would leave that cookie alive.
         with _failure_logged(request):
@@ -210,7 +216,11 @@ class Sessions:
                 asyncio.timeout(_SIGN_OUT_SECONDS),
                 self._limiter.hold(grant.subject, RENEWALS),
             ):
-                await hosted.workos.end(grant)
+                if not await hosted.workos.end(grant):
+                    # The sign-out page would stay blank for a session that WorkOS does not know.
+                    return _HOME
+        # That page ends the session at WorkOS as well, even if the call above failed.
+        return hosted.workos.sign_out_url(grant)
 
     def routes(self) -> APIRouter:
         router = APIRouter()
@@ -285,11 +295,7 @@ class Sessions:
         @router.post("/auth/logout")
         async def logout(request: Request) -> LogoutResponse:
             grant = self._grant_to_change(request)
-            url = _HOME
-            if self._hosted:
-                await self._end(request, self._hosted, grant)
-                # That page ends the session at WorkOS as well.
-                url = self._hosted.workos.sign_out_url(grant)
+            url = await self._end(request, self._hosted, grant) if self._hosted else _HOME
             self.cookies.drop(request)
             return LogoutResponse(redirect_url=url)
 
