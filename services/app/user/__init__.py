@@ -1,1 +1,1 @@
-"""User identity, session authentication and account policy."""
+"""Sign-in, sessions and accounts."""

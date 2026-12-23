@@ -63,7 +63,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
         require_origin(request, config)
         client = identify(request, config)
         if not config.ok_public_search:
-            await sessions.require_active(request)
+            await sessions.require_account(request)
         return client
 
     router = APIRouter(dependencies=[Depends(admitted)])

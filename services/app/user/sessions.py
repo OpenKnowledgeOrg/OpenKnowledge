@@ -41,7 +41,7 @@ _HOME = "/"
 _RETRY = "/?sign_in=retry"
 _UNAVAILABLE = "/?sign_in=unavailable"
 
-_DEV_ACCOUNT = Account(id=UUID(int=0), status="active", introduced=True)
+_DEV_ACCOUNT = Account(id=UUID(int=0), introduced=True)
 
 
 @contextmanager
@@ -151,15 +151,8 @@ class Sessions:
                 self.cookies.drop(request)
             raise
 
-    @asynccontextmanager
-    async def _active(self, request: Request, grant: Grant) -> AsyncGenerator[Account]:
-        async with self._account(request, grant) as account:
-            if account.status != "active":
-                raise Problem(403, f"account_{account.status}")
-            yield account
-
-    async def require_active(self, request: Request) -> None:
-        async with self._active(request, self._grant(request)):
+    async def require_account(self, request: Request) -> None:
+        async with self._account(request, self._grant(request)):
             pass
 
     async def _finish(self, request: Request, hosted: _Hosted, response: Response) -> str:
@@ -184,8 +177,8 @@ class Sessions:
             return _RETRY
         try:
             async with self._checking(request, SIGN_INS, client):
-                grant, person = await hosted.workos.exchange(code, attempt.verifier)
-                account = await hosted.accounts.sign_in(person, grant.sid)
+                grant = await hosted.workos.exchange(code, attempt.verifier)
+                account = await hosted.accounts.sign_in(grant)
                 if account is None:
                     # WorkOS missed the sign-out and goes on with that session. Its own page ends
                     # it, and the next sign-in then gets a new one.
@@ -198,8 +191,7 @@ class Sessions:
                 return _UNAVAILABLE
             request.state.outcome = "denied"
             return _RETRY
-        outcomes = {"active": "signed_in", "pending": "pending", "revoked": "denied"}
-        request.state.outcome = outcomes[account.status]
+        request.state.outcome = "signed_in"
         request.state.account = account.id
         return _HOME
 
@@ -236,8 +228,8 @@ class Sessions:
                     grant = self._grant(request)
                     csrf = self.cookies.csrf(grant)
                     async with self._account(request, grant) as account:
-                        state = account.status
-                        introduction = state == "active" and not account.introduced
+                        state = "active"
+                        introduction = not account.introduced
             except Problem as problem:
                 if problem.status == 503:
                     state = "unavailable"
@@ -256,7 +248,7 @@ class Sessions:
         @router.post("/introduction", status_code=204)
         async def introduction(request: Request) -> None:
             grant = self._grant_to_change(request)
-            async with self._active(request, grant) as account:
+            async with self._account(request, grant) as account:
                 if self._hosted:
                     await self._hosted.accounts.close_introduction(account)
 

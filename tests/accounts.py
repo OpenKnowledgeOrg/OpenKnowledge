@@ -32,7 +32,6 @@ ISSUER = f"https://api.workos.com/user_management/{CLIENT}"
 _open = cast(Connect, asyncpg.connect)  # pyright: ignore[reportUnknownMemberType]
 MIGRATIONS = sorted((Path(__file__).parents[1] / "migrations/postgres").glob("*.sql"))
 RUNTIME = "app_runtime_login"
-OPERATOR = "app_operator_login"
 
 
 def login_settings() -> dict[str, str]:
@@ -61,32 +60,10 @@ class Database:
         self._admin = admin
 
     async def run(self, sql: str, **values: object) -> list[Any]:
-        """Run as superuser, past every right that the app or an operator has."""
+        """Run as superuser, past every right that the app has."""
         async with self._admin.begin() as connection:
             result = await connection.execute(text(sql), values)
             return list(result) if result.returns_rows else []
-
-    async def status(self, subject: str) -> str | None:
-        rows = await self.run("SELECT status FROM app.accounts WHERE subject = :s", s=subject)
-        return rows[0].status if rows else None
-
-    async def set_status(self, subject: str, status: str) -> None:
-        await self.run(
-            "UPDATE app.accounts SET status = :status WHERE subject = :subject",
-            subject=subject,
-            status=status,
-        )
-
-    async def invite(self, email: str, *, days: int = 7, withdrawn: bool = False) -> None:
-        await self.run(
-            """INSERT INTO app.invites (email, workos_id, expires_at, withdrawn_at)
-            VALUES (:email, :id, now() + make_interval(days => :days),
-                    CASE WHEN :withdrawn THEN now() END)""",
-            email=email,
-            id=secrets.token_hex(),
-            days=days,
-            withdrawn=withdrawn,
-        )
 
     async def reachable(self, up: bool) -> None:
         await self.run(f"ALTER ROLE {RUNTIME} {'LOGIN' if up else 'NOLOGIN'}")
@@ -112,11 +89,10 @@ async def accounts_database() -> AsyncGenerator[Database]:
     try:
         async with admin.begin() as connection:
             # What an administrator does once, before the first migration.
-            for role in ("app_owner", "app_runtime", "app_operator"):
+            for role in ("app_owner", "app_runtime"):
                 await connection.execute(text(f"CREATE ROLE {role} NOLOGIN"))
             await connection.execute(text("CREATE SCHEMA app AUTHORIZATION app_owner"))
             await connection.execute(text(f"CREATE ROLE {RUNTIME} LOGIN IN ROLE app_runtime"))
-            await connection.execute(text(f"CREATE ROLE {OPERATOR} LOGIN IN ROLE app_operator"))
             await _apply(connection, MIGRATIONS, "Up")
         try:
             yield Database(admin)
@@ -124,9 +100,7 @@ async def accounts_database() -> AsyncGenerator[Database]:
             async with admin.begin() as connection:
                 await _apply(connection, MIGRATIONS[::-1], "Down")
                 await connection.execute(text("DROP SCHEMA app"))
-                await connection.execute(
-                    text(f"DROP ROLE {RUNTIME}, {OPERATOR}, app_runtime, app_operator, app_owner")
-                )
+                await connection.execute(text(f"DROP ROLE {RUNTIME}, app_runtime, app_owner"))
     finally:
         await admin.dispose()
 
@@ -138,7 +112,6 @@ class FakeWorkOS:
     api_key: str
     subject: str = "user_Invited"
     email: str = "invited@example.org"
-    email_verified: bool = True
     impersonator: object = None
     # Seconds until a new token runs out. At 0 the next account request renews it.
     lifetime: int = 300
@@ -201,7 +174,7 @@ class FakeWorkOS:
         user = dict(
             id=self.subject,
             email=self.email,
-            email_verified=self.email_verified,
+            email_verified=True,
             first_name="Private",
             last_name=None,
             profile_picture_url=None,
