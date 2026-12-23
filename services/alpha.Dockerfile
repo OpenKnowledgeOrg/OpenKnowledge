@@ -25,7 +25,7 @@ RUN uv export --locked --only-group app --no-emit-workspace -o app.txt && \
 
 # The public web client at one reviewed commit. BuildKit drops the .git directory.
 FROM node:26.15.0-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS web-build
-ADD https://github.com/OpenKnowledgeOrg/OpenKnowledgeWeb.git#14ef6b5ea677595c49b2d6865373945ff8796127 /src
+ADD https://github.com/OpenKnowledgeOrg/OpenKnowledgeWeb.git#a7ef3fd95989b2a9b03880f27f71377d22916c9c /src
 WORKDIR /src
 RUN npm ci --ignore-scripts
 RUN --network=none npm run build
