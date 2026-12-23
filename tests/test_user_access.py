@@ -703,12 +703,13 @@ async def test_renewal_keeps_the_session(hosted: Hosted) -> None:
         workos.trouble["authenticate"] = trouble
         assert (await browser.get(PAPER)).status_code == 503
         assert browser.cookies[SESSION_COOKIE] == session
-    # Renewed, but with a token that we cannot use.
+    # Renewed, but with a token that we cannot use. WorkOS only takes the new refresh token then.
     workos.trouble.clear()
-    workos.rotates = False
     workos.claims = {"iss": "https://other.example"}
-    assert (await browser.get(PAPER)).status_code == 503
-    assert browser.cookies[SESSION_COOKIE] == session
+    await renewed(503)
+    workos.claims = {}
+    await renewed(403)
+    session = browser.cookies[SESSION_COOKIE]
     for refusal in (
         httpx.Response(400, json={"error": "invalid_grant"}),
         httpx.Response(403, json={"code": "mfa_challenge"}),

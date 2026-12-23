@@ -1,6 +1,6 @@
 """Sign-in and sessions at WorkOS. Anything but a clear refusal is raised as an outage."""
 
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from time import time
 from typing import Literal
@@ -115,10 +115,16 @@ class WorkOS:
     async def check(self, grant: Grant) -> None:
         await self._verify(grant.access_token)
 
-    async def renew(self, grant: Grant) -> Grant:
+    async def renew(self, grant: Grant, keep: Callable[[Grant], None]) -> Grant:
         self._limiter.spend(grant.sid, RENEWAL)
         answer = await self._authenticate(
             self._users.authenticate_with_refresh_token(refresh_token=grant.refresh_token)
+        )
+        # First of all, because WorkOS may not take the old one again. The next request renews.
+        keep(
+            grant.model_copy(
+                update=dict(expires=0, access_token="", refresh_token=answer.refresh_token)
+            )
         )
         try:
             claims = await self._verify(answer.access_token)

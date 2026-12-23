@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import AsyncGenerator, Hashable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from functools import partial
 from secrets import compare_digest, token_urlsafe
 from time import time
 from typing import Annotated
@@ -127,7 +128,8 @@ class Sessions:
                 if valid:
                     await workos.check(grant)
                 else:
-                    self.cookies.keep(request, await workos.renew(grant))
+                    keep = partial(self.cookies.keep, request)
+                    keep(await workos.renew(grant, keep))
                 account = await self._hosted.accounts.find(grant.subject)
                 if account is None:
                     raise Problem(401, "signed_out")

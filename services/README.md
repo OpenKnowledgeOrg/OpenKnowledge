@@ -85,7 +85,8 @@ stays usable until its access token runs out.
 `GET /api/v1/session` always answers and calls it `unavailable` in the last case. The log names the
 kind of error, and for a sign-in the account ID, but never an address, token or WorkOS ID.
 Logout ignores its body, always removes the cookie and sends the browser to the hosted logout, even
-if WorkOS did not answer or was not asked because of a limit.
+if WorkOS did not answer or was not asked because of a limit. If WorkOS renews a session but its new
+access token is unusable, the cookie keeps the new refresh token and the next request renews again.
 
 Login needs no single instance, but the [limits](#limits) count within one process. Run **one app
 instance with one worker** until they are shared.
