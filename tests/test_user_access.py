@@ -2,16 +2,21 @@
 
 import asyncio
 import secrets
+import threading
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from functools import partial
+from pathlib import Path
 from time import monotonic, time
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+import aiohttp
 import httpx
 import pytest
 from fastapi import FastAPI
+from google.oauth2.credentials import Credentials as GoogleCredentials
 from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.engine.interfaces import DBAPIConnection
@@ -22,7 +27,7 @@ from services.app.ingress import CLIENT_IP_HEADER, EDGE_SECRET_HEADER
 from services.app.main import create_app
 from services.app.settings import Settings
 from services.app.user.accounts import Accounts
-from services.app.user.database import pool
+from services.app.user.database import CloudSQL, pool
 from services.app.user.identity import Person
 from services.observability import logger
 from tests.accounts import (
@@ -37,7 +42,7 @@ from tests.accounts import (
     login_settings,
 )
 from tests.test_alpha_search import serving
-from tests.test_graph_postgres import connect
+from tests.test_graph_postgres import connect, socket_directory
 
 LOGIN = "/api/v1/auth/login"
 CALLBACK = "/api/v1/auth/callback"
@@ -436,6 +441,88 @@ async def test_without_the_database_nobody_gets_in_or_loses_the_session(
         other.cookies.set(SESSION_COOKIE, session, domain="app.example")
         assert (await other.get(PAPER)).status_code == 503
         assert SESSION_COOKIE in other.cookies
+
+
+async def test_a_broken_connection_is_given_up(hosted: Hosted, tmp_path: Path) -> None:
+    broken = asyncio.Event()
+    over = asyncio.Event()
+
+    async def copy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        while data := await reader.read(65536):
+            if broken.is_set():
+                await over.wait()
+            writer.write(data)
+        writer.close()
+
+    async def forward(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        up, down = await asyncio.open_unix_connection(f"{socket_directory()}/.s.PGSQL.5432")
+        await asyncio.gather(copy(reader, down), copy(up, writer))
+
+    engine = pool(partial(hosted.database.connect, host=str(tmp_path)))
+
+    async def look_up() -> None:
+        async with engine.connect() as connection:
+            await connection.execute(text("SELECT 1"))
+            broken.set()
+
+    async with await asyncio.start_unix_server(forward, tmp_path / ".s.PGSQL.5432"):
+        looking_up = asyncio.create_task(look_up())
+        # No deadline ends the rollback, because SQLAlchemy shields it.
+        await asyncio.wait({looking_up}, timeout=6)
+        given_up = looking_up.done()
+        over.set()
+        with pytest.raises(TimeoutError):
+            await looking_up
+        await engine.dispose()
+    assert given_up
+
+
+async def test_a_slow_identity_service_does_not_stop_the_app(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name, value in login_settings().items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("OK_EDGE_SECRET", EDGE_SECRET)
+    answers = threading.Event()
+    asked: list[str] = []
+    lifetime = timedelta(minutes=1)
+
+    def fetch(scope: str) -> GoogleCredentials:
+        asked.append(scope.rpartition(".")[2])
+        answers.wait(5)
+        # The package expects UTC without saying so.
+        expiry = datetime.now(UTC).replace(tzinfo=None) + lifetime
+        return GoogleCredentials(f"{asked[-1]}-{len(asked)}", expiry=expiry)
+
+    sent: list[str] = []
+
+    async def admin_api(
+        *_: object, headers: dict[str, str], json: dict[str, str] | None = None, **__: object
+    ) -> None:
+        sent.append(headers["Authorization"])
+        if json:
+            sent.append(json["access_token"])
+        else:
+            await asyncio.sleep(0.05)
+        raise aiohttp.ClientError
+
+    monkeypatch.setattr("services.app.user.database._fetch", fetch)
+    monkeypatch.setattr(aiohttp.ClientSession, "_request", admin_api)
+    sql = CloudSQL(Settings())
+    for _ in range(2):
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.05):
+                await asyncio.gather(sql.connect(), sql.connect())
+    assert asked == ["admin"]
+    answers.set()
+    # Only tokens that are about to run out are fetched again.
+    for admin, login in ((1, 2), (3, 4), (3, 4)):
+        with pytest.raises(aiohttp.ClientError):
+            await sql.connect()
+        assert sent == [f"Bearer admin-{admin}"] * 2 + [f"login-{login}"]
+        sent.clear()
+        lifetime = timedelta(hours=1)
+    await sql.close()
 
 
 async def test_an_invite_admits_one_verified_address_once(hosted: Hosted) -> None:

@@ -99,10 +99,9 @@ class Database:
         return await _open(
             user=RUNTIME,
             database="ok_graph_test",
-            host=socket_directory(),
             ssl=False,
             password="",
-            **options,
+            **{"host": socket_directory(), **options},
         )
 
 
