@@ -6,6 +6,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from services.app.user.identity import Account, Person
 
 _ACCOUNT = "id, status, introduced_at IS NOT NULL AS introduced"
+# The form of app.address. The database refuses any other.
+_ADDRESS = 'lower(btrim(:email) COLLATE "C")'
 
 
 def _account(row: Row[*tuple[object, ...]]) -> Account:
@@ -35,21 +37,30 @@ class Accounts:
             # Also locks the row, so that a decision about the account waits or came first.
             signed_in = await connection.execute(
                 text(f"""
-                    INSERT INTO app.accounts (issuer, subject, email)
-                    VALUES (:issuer, :subject, lower(btrim(:email)))
-                    ON CONFLICT (issuer, subject)
-                    DO UPDATE SET email = excluded.email, signed_in_at = now()
+                    INSERT INTO app.accounts AS known (issuer, subject, email, email_verified)
+                    VALUES (:issuer, :subject, {_ADDRESS}, :verified)
+                    ON CONFLICT (issuer, subject) DO UPDATE SET
+                        signed_in_at = now(),
+                        -- An address that is not verified never replaces one that is.
+                        email = CASE WHEN known.email_verified AND NOT excluded.email_verified
+                            THEN known.email ELSE excluded.email END,
+                        email_verified = known.email_verified OR excluded.email_verified
                     RETURNING {_ACCOUNT}
                 """),
-                {"issuer": self._issuer, "subject": person.subject, "email": person.email},
+                {
+                    "issuer": self._issuer,
+                    "subject": person.subject,
+                    "email": person.email,
+                    "verified": person.email_verified,
+                },
             )
             account = _account(signed_in.one())
             if account.status != "pending" or not person.email_verified:
                 return account
             accepted = await connection.execute(
-                text("""
+                text(f"""
                     UPDATE app.invites SET accepted_at = now(), account_id = :id
-                    WHERE email = lower(btrim(:email)) AND expires_at > now()
+                    WHERE email = {_ADDRESS} AND expires_at > now()
                       AND accepted_at IS NULL AND withdrawn_at IS NULL
                     RETURNING id
                 """),
@@ -59,8 +70,7 @@ class Accounts:
                 return account
             activated = await connection.execute(
                 text(f"""
-                    UPDATE app.accounts
-                    SET status = 'active', status_at = now(), status_by = 'invite'
+                    UPDATE app.accounts SET status = 'active', status_by = 'invite'
                     WHERE id = :id RETURNING {_ACCOUNT}
                 """),
                 {"id": account.id},

@@ -22,7 +22,6 @@ from sqlalchemy.engine.interfaces import DBAPIConnection
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from services.app.user.database import Connect
-from tests.clickhouse_local import section
 from tests.test_graph_postgres import connect, run_script, socket_directory
 
 ORIGIN = "https://app.example"
@@ -51,7 +50,8 @@ def login_settings() -> dict[str, str]:
 async def _apply(connection: AsyncConnection, paths: list[Path], direction: str) -> None:
     await connection.execute(text("SET LOCAL ROLE app_owner"))
     for path in paths:
-        await run_script(connection, section(path, direction))
+        up, _, down = path.read_text().partition("-- +goose Down\n")
+        await run_script(connection, up if direction == "Up" else down)
     await connection.execute(text("RESET ROLE"))
 
 
@@ -71,8 +71,7 @@ class Database:
 
     async def set_status(self, subject: str, status: str) -> None:
         await self.run(
-            """UPDATE app.accounts SET status = :status, status_at = now(), status_by = 'operator'
-            WHERE subject = :subject""",
+            "UPDATE app.accounts SET status = :status WHERE subject = :subject",
             subject=subject,
             status=status,
         )

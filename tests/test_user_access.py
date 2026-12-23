@@ -442,6 +442,7 @@ async def test_an_invite_admits_one_verified_address_once(hosted: Hosted) -> Non
     database = hosted.database
     await database.invite("expired@example.org", days=-1)
     await database.invite("withdrawn@example.org", withdrawn=True)
+    await database.invite("kim@example.org")
     engine = pool(database.connect)
     accounts = Accounts(engine, ISSUER)
 
@@ -453,6 +454,9 @@ async def test_an_invite_admits_one_verified_address_once(hosted: Hosted) -> Non
         assert await sign_in("user_A", "invited@example.org", verified=False) == "pending"
         assert await sign_in("user_B", "expired@example.org") == "pending"
         assert await sign_in("user_C", "withdrawn@example.org") == "pending"
+        # Many locales lower these letters to "i" and "k".
+        assert await sign_in("user_G", "\u0130nvited@example.org") == "pending"
+        assert await sign_in("user_H", "\u212aim@example.org") == "pending"
         both = await asyncio.gather(
             sign_in("user_D", "Invited@example.org"), sign_in("user_E", " invited@example.org")
         )
@@ -462,6 +466,21 @@ async def test_an_invite_admits_one_verified_address_once(hosted: Hosted) -> Non
             sign_in("user_F", "twice@example.org"), sign_in("user_F", "twice@example.org")
         )
         assert twice == ["active", "active"]
+
+        # The first address can still change. A verified one stays until another is verified.
+        for email, verified, stored in (
+            ("new@example.org", False, "new@example.org"),
+            ("own@example.org", True, "own@example.org"),
+            ("other@example.org", False, "own@example.org"),
+            ("later@example.org", True, "later@example.org"),
+        ):
+            await sign_in("user_A", email, verified)
+            rows = await database.run(
+                "SELECT email, email_verified FROM app.accounts WHERE subject = 'user_A'"
+            )
+            assert rows == [(stored, email != "new@example.org")]
+        with pytest.raises(DBAPIError, match="address_check"):
+            await sign_in("user_I", "in\u0085vited@example.org")
     finally:
         await accounts.close()
 
@@ -477,12 +496,12 @@ async def test_database_roles_have_only_their_rights(hosted: Hosted) -> None:
     allowed = [
         (OPERATOR, "INSERT INTO app.invites (email) VALUES ('new@example.org')"),
         (OPERATOR, "UPDATE app.invites SET withdrawn_at = now() WHERE accepted_at IS NULL"),
-        (
-            OPERATOR,
-            "UPDATE app.accounts SET status = 'revoked', status_at = now(), status_by = 'x'",
-        ),
-        (OPERATOR, "DELETE FROM app.accounts"),
+        (OPERATOR, "UPDATE app.accounts SET status = 'revoked'"),
     ]
+
+    async def deciders() -> list[str]:
+        return [row.status_by for row in await hosted.database.run("TABLE app.accounts")]
+
     denied = [
         (RUNTIME, "INSERT INTO app.invites (email) VALUES ('new@example.org')"),
         (RUNTIME, "UPDATE app.invites SET email = 'new@example.org'"),
@@ -492,10 +511,14 @@ async def test_database_roles_have_only_their_rights(hosted: Hosted) -> None:
         (RUNTIME, "UPDATE app.accounts SET subject = 'user_Other'"),
         (
             RUNTIME,
-            "INSERT INTO app.accounts (issuer, subject, email, status) "
-            "VALUES ('i', 's', 'e', 'active')",
+            "INSERT INTO app.accounts (issuer, subject, email, email_verified, status) "
+            "VALUES ('i', 's', 'e', true, 'active')",
         ),
-        (OPERATOR, "INSERT INTO app.accounts (issuer, subject, email) VALUES ('i', 's', 'e')"),
+        (OPERATOR, "INSERT INTO app.accounts (issuer, subject) VALUES ('i', 's')"),
+        # Nobody decides or invites in the name of somebody else.
+        (OPERATOR, "UPDATE app.accounts SET status = 'revoked', status_by = 'x'"),
+        (OPERATOR, "INSERT INTO app.invites (email, created_by) VALUES ('new@example.org', 'x')"),
+        (OPERATOR, "UPDATE app.invites SET created_by = 'x'"),
         (OPERATOR, "UPDATE app.accounts SET subject = 'user_Other'"),
         *(
             (role, sql)
@@ -511,8 +534,13 @@ async def test_database_roles_have_only_their_rights(hosted: Hosted) -> None:
         for role, sql in denied:
             with pytest.raises(DBAPIError, match="permission denied|must be owner"):
                 await run(role, sql)
+        assert await deciders() == ["invite"]
         for role, sql in allowed:
             await run(role, sql)
+        assert await deciders() == [OPERATOR]
+        await run(RUNTIME, "UPDATE app.accounts SET status_by = 'x'")
+        assert await deciders() == [RUNTIME]
+        await run(OPERATOR, "DELETE FROM app.accounts")
         # The accepted invite went with its account.
         left = await hosted.database.run("SELECT email FROM app.invites")
         assert [invite.email for invite in left] == ["new@example.org"]
