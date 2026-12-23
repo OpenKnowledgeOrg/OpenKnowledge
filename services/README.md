@@ -176,12 +176,13 @@ paper pages together run or wait with at most 25 requests per client, 48 for two
 in total. With a Cloud Run concurrency of 40, two clients can therefore fill the instance.
 
 Account requests have places of their own, separate for each thing they wait for, so a WorkOS that
-hangs or a flood of callbacks never stops people whose access token is still valid. A request uses
-one kind of place only, and together they never take more than 24 places of the instance.
+hangs or a flood of callbacks does not take the places of people whose access token is still valid.
+A new instance is the exception: it needs the signing keys from WorkOS before its first check. A
+request uses one kind of place only, and together they never take more than 30 places of the instance.
 
 | Kind | Run | Wait | Counted per |
 | --- | --- | --- | --- |
-| Checks of a valid token, which need only Postgres | 4 | 2 | person, at most 3 running |
+| Checks of a valid token, which need only Postgres | 4 | 8 | person, at most 3 running |
 | Renewals and logouts, which wait for WorkOS | 4 | 6 | person |
 | Sign-in callbacks | 4 | 4 | client address |
 

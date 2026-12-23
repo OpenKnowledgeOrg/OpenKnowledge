@@ -35,7 +35,8 @@ def pool(connect: Connect) -> AsyncEngine:
         async_creator=limited,
         pool_size=3,
         max_overflow=2,
-        pool_timeout=1,
+        # As long as a new connection may take, so that others opening theirs refuse nobody.
+        pool_timeout=3,
         # An idle instance can lose its connections without noticing.
         pool_pre_ping=True,
         hide_parameters=True,

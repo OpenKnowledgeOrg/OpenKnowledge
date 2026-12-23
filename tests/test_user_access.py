@@ -453,7 +453,8 @@ async def test_without_the_database_nobody_gets_in_or_loses_the_session(
     monkeypatch.setattr("services.app.user.sessions._CHECK_SECONDS", 0.2)
     async with client(create_app(connect=never)) as other:
         other.cookies.set(SESSION_COOKIE, session, domain="app.example")
-        assert (await other.get(PAPER)).status_code == 503
+        async with asyncio.timeout(2):
+            assert (await other.get(PAPER)).status_code == 503
         assert SESSION_COOKIE in other.cookies
 
 
@@ -796,13 +797,28 @@ async def test_waiting_for_workos_stops_neither_signed_in_people_nor_search(
         assert len(held) == places.slots + places.waiting
         async with asyncio.timeout(1):
             # Several tabs, whose token is still valid.
-            tabs = await asyncio.gather(*(browser.get(SESSION) for _ in range(5)))
+            tabs = await asyncio.gather(*(browser.get(SESSION) for _ in range(10)))
             assert {tab.json()["account"] for tab in tabs} == {"active"}
             assert (await browser.get(PAPER)).status_code == 404
         assert not any(task.done() for task in held)
         hosted.workos.trouble["authenticate"] = httpx.Response(500)
         hosted.workos.reachable.set()
         await asyncio.gather(*held)
+
+
+async def test_a_hanging_workos_is_given_up(
+    hosted: Hosted, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hosted.workos.lifetime = 0
+    await hosted.sign_in()
+    csrf = await hosted.csrf()
+    monkeypatch.setattr("services.app.user.sessions._CHECK_SECONDS", 0.2)
+    monkeypatch.setattr("services.app.user.sessions._SIGN_OUT_SECONDS", 0.2)
+    hosted.workos.reachable.clear()
+    async with asyncio.timeout(2):
+        assert (await hosted.browser.get(PAPER)).status_code == 503
+        assert (await hosted.browser.post(LOGOUT, headers=csrf)).status_code == 200
+    assert SESSION_COOKIE not in hosted.browser.cookies
 
 
 async def test_one_person_with_many_sessions_keeps_nobody_out(hosted: Hosted) -> None:

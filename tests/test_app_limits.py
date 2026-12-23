@@ -64,7 +64,9 @@ def test_policies() -> None:
         for p in (SEARCH, DETAIL, SEARCH_BODY)
     ] == [(3, 2, 16, 6), (1, 1, 16, 6), (12, 4, 16, 6)]
     # Of the 40 requests of an instance.
-    assert sum(p.slots + p.waiting for p in (CHECKS, RENEWALS, SIGN_INS)) == 24
+    assert sum(p.slots + p.waiting for p in (CHECKS, RENEWALS, SIGN_INS)) == 30
+    # One person must leave a place for checking others.
+    assert CHECKS.slots_per_client < CHECKS.slots
 
 
 def test_budget_refills_and_state_stays_bounded() -> None:

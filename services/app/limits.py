@@ -80,10 +80,11 @@ RENEWAL = Rate(per_minute=10, burst=20)
 SIGN_OUT = Rate(per_minute=5, burst=5)
 
 # Places for account requests, by what they wait for. Each request uses one kind only. Running and
-# waiting they take at most 24 of the 40 requests of an instance, which leaves 16 for search.
-# Checks of a valid token need only Postgres and take milliseconds, so a few are enough. Per person.
-CHECKS = Places(slots=4, slots_per_client=3, wait_seconds=3, waiting=2)
-# Renewals and sign-outs, which wait for WorkOS. Per person, enough for ten tabs at once.
+# waiting they take at most 30 of the 40 requests of an instance, which leaves 10 for search.
+# Checks of a valid token need only Postgres and take milliseconds. Per person, enough for ten tabs
+# at once, and one person never runs them all.
+CHECKS = Places(slots=4, slots_per_client=3, wait_seconds=3, waiting=8, waiting_per_client=7)
+# Renewals and sign-outs, which wait for WorkOS. Per person, also enough for ten tabs.
 RENEWALS = Places(slots=4, slots_per_client=4, wait_seconds=3, waiting=6)
 # Callbacks, which anyone can send. Per address, and one can use them all: if WorkOS takes half a
 # second, ten people behind it can come back within two seconds, right after a start as well.
@@ -155,7 +156,7 @@ class Limiter:
     """Refuse with RateLimited. Every method runs on the event loop of the app."""
 
     def __init__(self, *, clients: int = 10_000, clock: Callable[[], float] = monotonic) -> None:
-        # Holds exactly as long as it exceeds the clients that can run or wait, under 90.
+        # Holds exactly as long as it exceeds the clients that can run or wait, under 100.
         self._clients = clients
         self._clock = clock
         # When each budget is full again, least recently seen client first.
