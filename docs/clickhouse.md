@@ -241,6 +241,26 @@ DROP TABLE paper_groups__stage_<export_id>__fenced_manual_<n> SYNC;
 If a manual `EXCHANGE` or `RENAME` times out or returns no answer, do not retry it: it may
 still run. Fence again under `<n + 1>`, re-run the UUID query and decide from that state.
 
+## Sentences recovered from S2ORC
+
+```sh
+uv run okp s2 load-s2orc-contexts --bucket openknowledge-508216-curated --prefix <folder of a finished join>
+```
+
+Migration 00055 adds `s2orc_citation_contexts`: the sentences S2ORC v2 has for citations whose S2
+context is missing, one row per mention, by citing and then cited paper. The join's other two cohorts,
+pairs that have an S2 context and pairs not in the S2 graph, are never loaded. `marked_sentence` wraps
+the citation in `<TARGET_CITE>`, `is_best` is true for one mention of each pair, and `marker_grade` is
+`single` when the sentence holds no other citation, else `separable_multiple`. Showing the sentences to
+external users is undecided, so no API may serve them; `license_tier` is the column to filter on once
+it is.
+
+The control VM streams each `occurrences.parquet` that `success.json` names into
+`s2orc_citation_contexts_staging`, checks its SHA-256 and the pairs per file, then swaps the copy in with
+`EXCHANGE TABLES`. A load therefore replaces the whole table: a failed one leaves the live table as it
+was, a rerun starts over, and a join older than the one the table holds is refused. The control VM's
+service account needs to read the join's folder.
+
 ## Serving, diffs and lineage
 
 `tests/test_load_e2e.py` runs it against ClickHouse and a fake GCS in Docker.

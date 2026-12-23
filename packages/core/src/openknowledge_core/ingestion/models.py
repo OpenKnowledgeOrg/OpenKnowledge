@@ -369,6 +369,21 @@ def held_release(table: TableState, latest: AppliedRelease | None) -> ReleaseId 
     return latest.release
 
 
+class ContextReleases(NamedTuple):
+    """Which S2ORC release recovered sentences come from, and the S2 release they were joined to."""
+
+    source: ReleaseId
+    graph: ReleaseId
+
+
+class ContextCounts(NamedTuple):
+    """What one file of recovered sentences brought: its pairs, those with one best mention."""
+
+    pairs: int
+    best_pairs: int
+    mentions: int
+
+
 class LoadOutcome(StrEnum):
     LOADED = "loaded"
     ALREADY_LOADED = "already-loaded"

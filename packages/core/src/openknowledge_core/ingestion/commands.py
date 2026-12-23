@@ -174,6 +174,24 @@ class LoadDiffResult(BaseModel):
     manifests: tuple[ObjectPath, ...]
 
 
+class LoadS2orcContexts(BaseModel):
+    """The citing sentences of one finished S2ORC v2 join, for the pairs S2 has no context for."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    bucket: BucketName
+    prefix: ObjectPrefix
+
+
+class LoadS2orcContextsResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    source_release: ReleaseId
+    graph_release: ReleaseId
+    pairs: NonNegativeInt
+    mentions: NonNegativeInt
+
+
 class BatchDownloadResult(BaseModel):
     model_config = ConfigDict(frozen=True)
 
