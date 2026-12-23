@@ -81,5 +81,5 @@ async def test_paper_details() -> None:
         missing = await client.get(path)
         assert missing.status_code == 404 and missing.json()["code"] == "paper_not_found"
         client.cookies.clear()
-        assert (await client.get(path)).status_code == 403
+        assert (await client.get(path)).status_code == 401
         assert reads == 5

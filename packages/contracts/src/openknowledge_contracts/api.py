@@ -177,17 +177,15 @@ class SearchResponse(BaseModel):
 type LoginMode = Literal["disabled", "dev", "workos"]
 
 
-class LoginRequest(BaseModel, extra="forbid"):
+# What a browser may know about its account. "unavailable": it could not be checked right now.
+type AccountState = Literal["anonymous", "pending", "active", "revoked", "unavailable"]
+
+
+class LoginRequest(BaseModel):
+    """Other parameters are ignored, since the provider may add some when it sends people here."""
+
     screen: Literal["sign-in", "sign-up"] = "sign-in"
-
-
-class CallbackRequest(BaseModel, extra="forbid"):
-    state: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
-    code: str = Field(min_length=1, max_length=2048, repr=False)
-
-
-class LogoutRequest(BaseModel, extra="forbid"):
-    pass
+    invitation_token: str | None = Field(default=None, min_length=1, max_length=512, repr=False)
 
 
 class LogoutResponse(BaseModel):
@@ -198,7 +196,11 @@ class SessionResponse(BaseModel):
     mode: LoginMode
     # Search and paper pages work without login.
     public_search: bool
+    # There is a session, whatever the state of its account.
     authenticated: bool
+    account: AccountState
+    # Show the introduction, until POST /introduction closes it.
+    introduction: bool
     csrf_token: str | None = Field(default=None, repr=False)
 
 

@@ -24,17 +24,26 @@ QUEUE = GraphQueue(project_id="graph-test", project_number="123456789", region="
 SCHEMA = (Path(__file__).parents[1] / "services/graph/jobs.sql").read_text()
 
 
-def connect(user: str = "graph_test") -> AsyncEngine:
+def socket_directory() -> str:
     directory = os.environ.get("OK_GRAPH_TEST_SOCKET")
     if not directory:
         if os.environ.get("GITHUB_ACTIONS"):
             pytest.fail("CI requires OK_GRAPH_TEST_SOCKET")
         pytest.skip("requires an isolated PostgreSQL Unix socket")
     assert Path(directory).is_absolute() and (Path(directory) / ".s.PGSQL.5432").is_socket()
+    return directory
+
+
+def connect(user: str = "graph_test") -> AsyncEngine:
     return create_async_engine(
         f"postgresql+asyncpg://{user}@/ok_graph_test",
         connect_args=dict(
-            host=directory, port=5432, ssl=False, password=lambda: "", timeout=5, command_timeout=5
+            host=socket_directory(),
+            port=5432,
+            ssl=False,
+            password=lambda: "",
+            timeout=5,
+            command_timeout=5,
         ),
         hide_parameters=True,
     )

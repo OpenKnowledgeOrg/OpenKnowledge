@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
 from openknowledge_contracts.api import (
+    MAX_SEARCH_BODY,
     READ_SECONDS,
     Paper,
     PaperDetail,
@@ -27,7 +28,6 @@ from services.app.limits import (
     SEARCH,
     SEARCH_BODY,
     UPSTREAM_SECONDS,
-    Bounds,
     Limiter,
 )
 from services.app.main import create_app as web
@@ -36,6 +36,7 @@ from services.app.user.sessions import Sessions
 from services.observability import logger
 from services.search.main import create_app as search
 from services.search.papers import Settings as SearchSettings
+from tests.accounts import login_settings
 from tests.test_alpha_search import serving
 
 PAPERS = "/api/v1/papers"
@@ -55,12 +56,7 @@ def public(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def with_login(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name, value in dict(
-        OK_APP_MODE="workos",
-        WORKOS_CLIENT_ID="client_Test",
-        WORKOS_ISSUER="https://api.workos.com",
-        WORKOS_API_KEY=secrets.token_urlsafe(),
-    ).items():
+    for name, value in login_settings().items():
         monkeypatch.setenv(name, value)
 
 
@@ -119,9 +115,10 @@ async def test_every_api_route_needs_the_edge_secret(
     for step in ("papers.require_origin", "papers.identify"):
         monkeypatch.setattr(f"services.app.{step}", too_early)
     monkeypatch.setattr(Sessions, "_origin", too_early)
-    monkeypatch.setattr(logger, "handlers", [caplog.handler])
     with_login(monkeypatch)
     app = web()
+    # Only now, because the app sets the log level if nothing handles its log yet.
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
     routes = [
         (method, path.replace("{paper_id}", "42"))
         for path, methods in app.openapi()["paths"].items()
@@ -164,7 +161,7 @@ async def test_slow_bodies_hold_few_places_and_no_search() -> None:
             return answer.status_code
 
         stalled = [asyncio.create_task(stall("192.0.2.1")) for _ in range(20)]
-        places = SEARCH_BODY.slots_per_client + Bounds().waiting_per_client
+        places = SEARCH_BODY.slots_per_client + SEARCH_BODY.waiting_per_client
         answers = asyncio.as_completed(stalled)
         assert [await next(answers) for _ in range(20 - places)] == [429] * (20 - places)
         # Without a search service, an admitted request ends in 503.
@@ -233,10 +230,6 @@ async def test_one_client_cannot_starve_another(monkeypatch: pytest.MonkeyPatch)
 
 
 async def test_sessions_and_sender(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def no_session(*_: object) -> None:
-        raise AssertionError("public search read a session")
-
-    monkeypatch.setattr(Sessions, "_current", no_session)
     # The clock stands still, so budgets do not refill.
     monkeypatch.setattr("services.app.main.Limiter", partial(Limiter, clock=lambda: 0))
     with_login(monkeypatch)
@@ -265,14 +258,17 @@ async def test_sessions_and_sender(monkeypatch: pytest.MonkeyPatch) -> None:
         assert limited.status_code == 429 and limited.headers["retry-after"] == "1"
         mapped = await c.post(PAPERS, json=query, headers=sender("::ffff:192.0.2.1"))
         assert mapped.status_code == 429
+        long = {"q": "x" * MAX_SEARCH_BODY}
+        large = await c.post(PAPERS, json=long, headers=sender("192.0.2.2"))
+        assert large.status_code == 413
 
         for _ in range(LOGIN.burst - 1):
             assert (await c.get(SIGN_IN, headers=sender("192.0.2.1"))).status_code == 303
         callback = "/api/v1/auth/callback"
         answer = {"code": "x", "state": "x" * 43}
-        for status in (403, 429):
+        for target in ("retry", "unavailable"):
             late = await c.get(callback, params=answer, headers=sender("192.0.2.1"))
-            assert late.status_code == status
+            assert late.headers["location"] == f"/?sign_in={target}"
         assert (await c.get(SIGN_IN, headers=sender("192.0.2.2"))).status_code == 303
 
 

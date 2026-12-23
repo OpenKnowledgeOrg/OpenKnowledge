@@ -6,7 +6,21 @@ from collections.abc import Callable
 
 import pytest
 
-from services.app.limits import DETAIL, LOGIN, SEARCH, SEARCH_BODY, Bounds, Limiter, Rate, Work
+from services.app.limits import (
+    ACCOUNT,
+    CHECKS,
+    DETAIL,
+    LOGIN,
+    RENEWAL,
+    RENEWALS,
+    SEARCH,
+    SEARCH_BODY,
+    SIGN_INS,
+    SIGN_OUT,
+    Limiter,
+    Rate,
+    Work,
+)
 from services.problem import RateLimited
 
 
@@ -40,16 +54,24 @@ def test_policies() -> None:
         (240, 60),
         (40, 20),
     ]
-    assert [(p.slots, p.slots_per_client) for p in (SEARCH, DETAIL, SEARCH_BODY)] == [
-        (3, 2),
-        (1, 1),
-        (12, 4),
+    assert [(p.per_minute, p.burst) for p in (ACCOUNT, RENEWAL, SIGN_OUT)] == [
+        (360, 90),
+        (10, 20),
+        (5, 5),
     ]
+    assert [
+        (p.slots, p.slots_per_client, p.waiting, p.waiting_per_client)
+        for p in (SEARCH, DETAIL, SEARCH_BODY)
+    ] == [(3, 2, 16, 6), (1, 1, 16, 6), (12, 4, 16, 6)]
+    # Of the 40 requests of an instance.
+    assert sum(p.slots + p.waiting for p in (CHECKS, RENEWALS, SIGN_INS)) == 30
+    # One person must leave a place for checking others.
+    assert CHECKS.slots_per_client < CHECKS.slots
 
 
 def test_budget_refills_and_state_stays_bounded() -> None:
     now = 1000.1
-    limiter = Limiter(bounds=Bounds(clients=2), clock=lambda: now)
+    limiter = Limiter(clients=2, clock=lambda: now)
     rate = Rate(per_minute=20, burst=3)
     for _ in range(3):
         limiter.spend("a", rate)
@@ -73,7 +95,7 @@ def test_budget_refills_and_state_stays_bounded() -> None:
 
 
 async def test_running_client_survives_a_flood_of_addresses() -> None:
-    limiter = Limiter(bounds=Bounds(clients=10), clock=lambda: 0)
+    limiter = Limiter(clients=10, clock=lambda: 0)
     async with limiter.admit("busy", DETAIL):
         for _ in range(DETAIL.burst - 1):
             limiter.spend("busy", DETAIL)
@@ -167,8 +189,8 @@ async def test_a_few_clients_cannot_keep_others_out_of_a_full_queue() -> None:
 
 
 async def test_waiting_ends_without_keeping_a_place() -> None:
-    limiter = Limiter(bounds=Bounds(waiting=1), clock=lambda: 0)
-    brief = Work(per_minute=60, burst=9, slots=1, slots_per_client=1, wait_seconds=0.01)
+    limiter = Limiter(clock=lambda: 0)
+    brief = Work(per_minute=60, burst=9, slots=1, slots_per_client=1, wait_seconds=0.01, waiting=1)
     async with limiter.admit("a", brief):
         for _ in range(2):
             with pytest.raises(RateLimited) as refused:
