@@ -352,6 +352,7 @@ def _parquet_source_sql(paths: Sequence[str]) -> str:
 
 PAIR_BYTES = 2_500
 LOAD_BATCH = 8_192
+PROGRESS_PAIRS = 250_000
 SAMPLE_ROWS = 512
 CHECK_MAX_ROWS = 100_000  # per dataset, checked on verified Parquet footers
 PARALLEL_STAGE_MIN_ROWS = 4_096
@@ -2619,6 +2620,7 @@ def _scored_pair_tuple(pos: int, p: Mapping[str, Any]) -> tuple[Any, ...]:
 def _score_candidates_streaming(
     con: duckdb.DuckDBPyConnection,
     guard: MemoryGuard,
+    progress: DetectionProgress | None = None,
 ) -> tuple[int, int]:
     """Stream candidate pairs through Python in bounded batches into DuckDB ``scored_pairs``."""
     _create_scored_pairs_tables(con)
@@ -2702,9 +2704,14 @@ def _score_candidates_streaming(
                 process_batch(first_batch, used)
             del first_batch
 
+        reported = 0
         while batch := reader.fetchmany(LOAD_BATCH):
             process_batch(batch)
             del batch
+            done = scored_count + filtered
+            if progress and done - reported >= PROGRESS_PAIRS:
+                progress("scoring", done, None)
+                reported = done
 
     rec_cache.clear()
     con.execute("DROP TABLE candidates")
@@ -5008,7 +5015,7 @@ def run_detection(options: DetectOptions) -> DetectResult:
             if progress:
                 progress("score_candidates", None, None)
             t0 = time.perf_counter()
-            scored_pairs_count, p5_lsh_filtered = _score_candidates_streaming(con, guard)
+            scored_pairs_count, p5_lsh_filtered = _score_candidates_streaming(con, guard, progress)
             p5_lsh_filtered += int(guard.report.get("p5_title_misses", 0))
             phases["score_candidates"] = round(time.perf_counter() - t0, 3)
             _sample_spill()

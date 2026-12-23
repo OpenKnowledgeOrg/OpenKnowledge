@@ -644,7 +644,10 @@ async def test_failed_detector_keeps_only_partial_results() -> None:
         store.data(next(o.ref.path for o in objects if o.ref.path.name.endswith(".json")))
     )
     assert progress["manifest_sha256"] == pin and progress["release_ready"] is False
-    last = progress["events"][-1]
-    assert last["rows"] == 3 and last["sha256"] == hashlib.sha256(b"partial pairs").hexdigest()
+    saved, ended = progress["events"][-2:]
+    assert saved["rows"] == 3 and saved["sha256"] == hashlib.sha256(b"partial pairs").hexdigest()
+    assert ended["phase"] == progress["status"] == "failed"
+    assert progress["error"]["message"] == "interrupted"
+    assert "in detect" in progress["error"]["traceback"]
     assert await store.stat(command.paths.output("counts.json")) is None
     assert await store.stat(command.paths.output("attempt.json")) is None

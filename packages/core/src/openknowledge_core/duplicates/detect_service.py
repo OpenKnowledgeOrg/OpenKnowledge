@@ -8,7 +8,7 @@ import json
 import logging
 import time
 from collections.abc import Sequence
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -117,11 +117,15 @@ class DuplicateBatchDetection:
         )
         parts_to_download = [part for parts in selected.values() for part in parts]
 
-        with TemporaryDirectory(
-            prefix=f"ok-dup-batch-{command.export_id}-",
-            dir=str(command.work_dir) if command.work_dir is not None else None,
-        ) as scratch:
-            root = Path(scratch)
+        async with AsyncExitStack() as stack:
+            root = Path(
+                stack.enter_context(
+                    TemporaryDirectory(
+                        prefix=f"ok-dup-batch-{command.export_id}-",
+                        dir=str(command.work_dir) if command.work_dir is not None else None,
+                    )
+                )
+            )
             input_dir = root / "input"
             output_dir = root / "output"
             temp_dir = command.temp_dir or (root / "duckdb_tmp")
@@ -131,8 +135,8 @@ class DuplicateBatchDetection:
                 temp_dir.mkdir(parents=True, exist_ok=True)
 
             (input_dir / "manifest.json").write_bytes(raw_manifest)
-            journal = DetectionJournal(
-                self._store, command, manifest_sha256, root, self._retry_delays
+            journal = await stack.enter_async_context(
+                DetectionJournal(self._store, command, manifest_sha256, root, self._retry_delays)
             )
             await journal.save("download")
             dl_start = time.perf_counter()
@@ -155,11 +159,7 @@ class DuplicateBatchDetection:
                 max_papers_parts=command.max_papers_parts,
                 progress=journal.record,
             )
-            heartbeat = asyncio.create_task(journal.heartbeat())
-            try:
-                result = await self._detector.detect(options)
-            finally:
-                await journal.stop(heartbeat)
+            result = await self._detector.detect(options)
             await journal.save("upload", result.scored_pairs)
 
             upload_start = time.perf_counter()

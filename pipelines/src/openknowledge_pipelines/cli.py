@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import struct
 from collections.abc import Callable, Coroutine, Mapping
@@ -1276,6 +1277,9 @@ def duplicates_detect_batch(
         temp_dir=temp_dir,
     )
     settings = _settings(CommonSettings)
+    # Batch sends stderr to Cloud Logging, a second record beside progress.json in the bucket.
+    logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    logging.getLogger("openknowledge_core.duplicates").setLevel(logging.INFO)
 
     async def run() -> BaseModel:
         async with bootstrap.open_duplicate_batch_detection(settings) as service:
