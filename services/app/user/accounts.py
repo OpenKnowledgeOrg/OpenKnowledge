@@ -4,7 +4,7 @@ from sqlalchemy import Row, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from services.app.user.identity import Account, Person
+from services.app.user.identity import Account, Grant, Person
 from services.problem import Problem
 
 _ACCOUNT = "id, status, introduced_at IS NOT NULL AS introduced"
@@ -22,17 +22,27 @@ class Accounts:
         self._engine = engine
         self._issuer = issuer
 
-    async def find(self, subject: str) -> Account | None:
+    async def find(self, grant: Grant) -> Account | None:
+        """Return the account, or None as well if this session was signed out."""
         async with self._engine.connect() as connection:
             found = await connection.execute(
                 text(f"""
                     SELECT {_ACCOUNT} FROM app.accounts
-                    WHERE issuer = :issuer AND subject = :subject
+                    WHERE issuer = :issuer AND subject = :subject AND NOT EXISTS (
+                        SELECT 1 FROM app.ended_sessions WHERE issuer = :issuer AND sid = :sid
+                    )
                 """),
-                {"issuer": self._issuer, "subject": subject},
+                {"issuer": self._issuer, "subject": grant.subject, "sid": grant.sid},
             )
             row = found.one_or_none()
         return None if row is None else _account(row)
+
+    async def end_session(self, grant: Grant) -> None:
+        async with self._engine.begin() as connection:
+            await connection.execute(
+                text("SELECT app.end_session(:issuer, :sid)"),
+                {"issuer": self._issuer, "sid": grant.sid},
+            )
 
     async def sign_in(self, person: Person) -> Account:
         """Create or update the account, and activate it if this address was invited."""
@@ -65,24 +75,11 @@ class Accounts:
             if account.status != "pending" or not person.email_verified:
                 return account
             accepted = await connection.execute(
-                text(f"""
-                    UPDATE app.invites SET accepted_at = now(), account_id = :id
-                    WHERE email = {_ADDRESS} AND expires_at > now()
-                      AND accepted_at IS NULL AND withdrawn_at IS NULL
-                    RETURNING id
-                """),
-                {"id": account.id, "email": person.email},
+                text("SELECT app.accept_invite(:id)"), {"id": account.id}
             )
-            if accepted.one_or_none() is None:
-                return account
-            activated = await connection.execute(
-                text(f"""
-                    UPDATE app.accounts SET status = 'active', status_by = 'invite'
-                    WHERE id = :id RETURNING {_ACCOUNT}
-                """),
-                {"id": account.id},
-            )
-            return _account(activated.one())
+            if accepted.scalar_one():
+                return account.model_copy(update={"status": "active"})
+            return account
 
     async def close_introduction(self, account: Account) -> None:
         async with self._engine.begin() as connection:

@@ -268,6 +268,7 @@ async def test_sessions_and_sender(monkeypatch: pytest.MonkeyPatch) -> None:
         answer = {"code": "x", "state": "x" * 43}
         for target in ("retry", "unavailable"):
             late = await c.get(callback, params=answer, headers=sender("192.0.2.1"))
+            assert late.status_code == 303
             assert late.headers["location"] == f"/?sign_in={target}"
         assert (await c.get(SIGN_IN, headers=sender("192.0.2.2"))).status_code == 303
 

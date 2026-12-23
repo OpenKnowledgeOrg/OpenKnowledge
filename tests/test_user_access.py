@@ -296,6 +296,56 @@ async def test_an_invited_person_signs_in_and_out(
     assert not [value for value in private if value in logs]
 
 
+@pytest.mark.parametrize("lifetime", [300, 0], ids=["valid", "renewed"])
+async def test_a_copied_cookie_ends_with_the_sign_out(hosted: Hosted, lifetime: int) -> None:
+    browser, workos, database = hosted.browser, hosted.workos, hosted.database
+    workos.lifetime = lifetime
+    # WorkOS keeps renewing this session, because it never hears of the sign-out.
+    workos.trouble["revoke"] = httpx.Response(500)
+    await hosted.sign_in()
+    csrf = await hosted.csrf()
+    copied = browser.cookies[SESSION_COOKIE]
+    assert (await browser.post(LOGOUT, headers=csrf)).status_code == 200
+    for path, status in ((PAPER, 401), (SESSION, 200)):
+        browser.cookies.set(SESSION_COOKIE, copied, domain="app.example")
+        answer = await browser.get(path)
+        assert answer.status_code == status and SESSION_COOKIE not in browser.cookies
+    assert answer.json()["account"] == "anonymous"
+
+    # Other sessions of this person go on. The next sign-out deletes what is no longer needed.
+    await hosted.sign_in()
+    csrf = await hosted.csrf()
+    kept = "SELECT sid FROM app.ended_sessions WHERE keep_until > now() + interval '14 days'"
+    assert await database.run(kept) == [("session_1",)]
+    await database.run("UPDATE app.ended_sessions SET keep_until = now() - interval '1 second'")
+    await browser.post(LOGOUT, headers=csrf)
+    assert await database.run("SELECT sid FROM app.ended_sessions") == [("session_2",)]
+
+
+async def test_a_renewal_that_ends_after_the_sign_out_gives_no_access(hosted: Hosted) -> None:
+    browser, workos = hosted.browser, hosted.workos
+    workos.lifetime = 0
+    await hosted.sign_in()
+    csrf = await hosted.csrf()
+    workos.reachable.clear()
+    workos.calls.clear()
+
+    async with client(hosted.app) as tab:
+        tab.cookies.set(SESSION_COOKIE, browser.cookies[SESSION_COOKIE], domain="app.example")
+        renewing = asyncio.create_task(tab.get(PAPER))
+        await asyncio.wait({renewing}, timeout=0.2)
+        assert workos.calls == ["authenticate"]
+        signing_out = asyncio.create_task(browser.post(LOGOUT, headers=csrf))
+        await asyncio.wait({signing_out}, timeout=0.2)
+        # Recorded here before WorkOS answers.
+        assert workos.calls == ["authenticate", "revoke"]
+        ended = await hosted.database.run("SELECT sid FROM app.ended_sessions")
+        assert ended == [("session_1",)]
+        workos.reachable.set()
+        assert (await signing_out).status_code == 200
+        assert (await renewing).status_code == 401 and SESSION_COOKIE not in tab.cookies
+
+
 async def test_an_expired_session_can_be_signed_out(hosted: Hosted) -> None:
     hosted.workos.lifetime = 0
     await hosted.sign_in()
@@ -443,6 +493,10 @@ async def test_without_the_database_nobody_gets_in_or_loses_the_session(
     assert (await browser.post(INTRODUCTION, headers=csrf)).status_code == 503
     assert await hosted.sign_in() == "/?sign_in=unavailable"
     assert browser.cookies[SESSION_COOKIE] == session
+    # A sign-out then ends the session at WorkOS only.
+    assert (await browser.post(LOGOUT, headers=csrf)).status_code == 200
+    assert hosted.workos.ended == ["session_1"] and SESSION_COOKIE not in browser.cookies
+    browser.cookies.set(SESSION_COOKIE, session, domain="app.example")
     await hosted.database.reachable(True)
     assert (await browser.get(PAPER)).status_code == 404
 
@@ -613,10 +667,14 @@ async def test_database_roles_have_only_their_rights(hosted: Hosted) -> None:
     denied = [
         (RUNTIME, "INSERT INTO app.invites (email) VALUES ('new@example.org')"),
         (RUNTIME, "UPDATE app.invites SET email = 'new@example.org'"),
-        (RUNTIME, "UPDATE app.invites SET expires_at = now() + interval '1 year'"),
+        (RUNTIME, "UPDATE app.invites SET accepted_at = NULL, account_id = NULL"),
         (RUNTIME, "DELETE FROM app.invites"),
         (RUNTIME, "DELETE FROM app.accounts"),
         (RUNTIME, "UPDATE app.accounts SET subject = 'user_Other'"),
+        (RUNTIME, "UPDATE app.accounts SET status = 'active'"),
+        (RUNTIME, "UPDATE app.accounts SET status_by = 'invite'"),
+        (RUNTIME, "INSERT INTO app.ended_sessions (issuer, sid) VALUES ('i', 's')"),
+        (RUNTIME, "DELETE FROM app.ended_sessions"),
         (
             RUNTIME,
             "INSERT INTO app.accounts (issuer, subject, email, email_verified, status) "
@@ -624,7 +682,9 @@ async def test_database_roles_have_only_their_rights(hosted: Hosted) -> None:
         ),
         (OPERATOR, "INSERT INTO app.accounts (issuer, subject) VALUES ('i', 's')"),
         # Nobody decides or invites in the name of somebody else.
-        (OPERATOR, "UPDATE app.accounts SET status = 'revoked', status_by = 'x'"),
+        (OPERATOR, "UPDATE app.accounts SET status = 'active', status_by = 'invite'"),
+        (OPERATOR, "SELECT app.accept_invite(id) FROM app.accounts"),
+        (OPERATOR, "SELECT app.end_session('i', 's')"),
         (OPERATOR, "INSERT INTO app.invites (email, created_by) VALUES ('new@example.org', 'x')"),
         (OPERATOR, "UPDATE app.invites SET created_by = 'x'"),
         (OPERATOR, "UPDATE app.accounts SET subject = 'user_Other'"),
@@ -646,8 +706,23 @@ async def test_database_roles_have_only_their_rights(hosted: Hosted) -> None:
         for role, sql in allowed:
             await run(role, sql)
         assert await deciders() == [OPERATOR]
-        await run(RUNTIME, "UPDATE app.accounts SET status_by = 'x'")
-        assert await deciders() == [RUNTIME]
+
+        # Whatever the app asks for, only an open invite for a verified address activates an
+        # account, and only one that nobody has decided about.
+        for status, verified, days, decider in (
+            ("revoked", True, 7, "graph_test"),
+            ("pending", True, None, "graph_test"),
+            ("pending", True, -1, "graph_test"),
+            ("pending", False, 7, "graph_test"),
+            ("pending", True, 7, "invite"),
+        ):
+            await hosted.database.run("DELETE FROM app.invites WHERE email <> 'new@example.org'")
+            if days:
+                await hosted.database.invite(hosted.workos.email, days=days)
+            await hosted.database.run("UPDATE app.accounts SET email_verified = :v", v=verified)
+            await hosted.database.set_status(hosted.workos.subject, status)
+            await run(RUNTIME, "SELECT app.accept_invite(id) FROM app.accounts")
+            assert await deciders() == [decider]
         # Functions that somebody puts before the built-in ones have no effect.
         admin = connect()
         async with admin.connect() as connection:
@@ -744,14 +819,16 @@ async def test_calls_to_workos_are_limited_per_session(
         spent = await session()
         assert spent["account"] == "unavailable" and SESSION_COOKIE in browser.cookies
 
-        # Renewals never use up what ends the session at WorkOS. After that, the cookie still goes.
+        # Renewals never use up what ends the session at WorkOS. After that, it still ends here.
         csrf = {"X-CSRF-Token": spent["csrf_token"]}
         for _ in range(SIGN_OUT.burst + 1):
+            await hosted.database.run("DELETE FROM app.ended_sessions")
             browser.cookies.set(SESSION_COOKIE, cookie, domain="app.example")
             signed_out = await browser.post(LOGOUT, json={}, headers=csrf)
             assert "logout" in signed_out.json()["redirect_url"]
             assert SESSION_COOKIE not in browser.cookies
     assert workos.ended == ["session_1"] * SIGN_OUT.burst
+    assert await hosted.database.run("SELECT sid FROM app.ended_sessions") == [("session_1",)]
 
 
 def expired(subject: str, session: int) -> dict[str, str]:
@@ -832,12 +909,14 @@ async def test_one_person_with_many_sessions_keeps_nobody_out(hosted: Hosted) ->
     refused, held = await asyncio.wait(greedy, timeout=0.5)
     answers = [task.result().json() for task in refused]
     assert {answer["account"] for answer in answers} == {"unavailable"}
-    # A sign-out that gets no place still removes the cookie.
+    # A sign-out that gets no place for WorkOS still ends the session here.
     n = greedy.index(next(iter(refused)))
     csrf = {"X-CSRF-Token": greedy[n].result().json()["csrf_token"]}
     async with asyncio.timeout(1):
         signed_out = await browser.post(LOGOUT, headers={**expired("user_Greedy", n), **csrf})
     assert signed_out.status_code == 200 and "Max-Age=0" in signed_out.headers["set-cookie"]
+    ended = await hosted.database.run("SELECT sid FROM app.ended_sessions")
+    assert ended == [(f"session_{n}",)] and "revoke" not in workos.calls
     # Somebody else takes the place of the greedy person's newest request.
     other = check("user_Other", 99)
     done, _ = await asyncio.wait([other, *held], timeout=0.5)

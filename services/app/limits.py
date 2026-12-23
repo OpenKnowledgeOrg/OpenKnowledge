@@ -80,14 +80,16 @@ RENEWAL = Rate(per_minute=10, burst=20)
 SIGN_OUT = Rate(per_minute=5, burst=5)
 
 # Places for account requests, by what they wait for. Each request uses one kind only. Running and
-# waiting they take at most 30 of the 40 requests of an instance, which leaves 10 for search.
+# waiting they take at most 30 of the 40 requests of an instance, which leaves 10 for search. Only
+# the first part of a sign-out, which writes to Postgres, runs outside of them.
 # Checks of a valid token need only Postgres and take milliseconds. Per person, enough for ten tabs
 # at once, and one person never runs them all.
 CHECKS = Places(slots=4, slots_per_client=3, wait_seconds=3, waiting=8, waiting_per_client=7)
 # Renewals and sign-outs, which wait for WorkOS. Per person, also enough for ten tabs.
 RENEWALS = Places(slots=4, slots_per_client=4, wait_seconds=3, waiting=6)
 # Callbacks, which anyone can send. Per address, and one can use them all: if WorkOS takes half a
-# second, ten people behind it can come back within two seconds, right after a start as well.
+# second, ten people behind it can come back within two seconds, right after a start as well. If all
+# ten come at the same instant, eight are admitted. More would take places that are left for search.
 SIGN_INS = Places(slots=4, slots_per_client=4, wait_seconds=3, waiting=4)
 
 

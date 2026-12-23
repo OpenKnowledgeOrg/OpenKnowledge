@@ -1,8 +1,8 @@
 """Sign-in, sign-out and the one check that every account route shares."""
 
 import asyncio
-from collections.abc import AsyncGenerator, Hashable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Generator, Hashable
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from functools import partial
 from secrets import compare_digest, token_urlsafe
@@ -33,6 +33,7 @@ from services.http import Problem, RateLimited
 
 # For everything one request needs from WorkOS and Postgres.
 _CHECK_SECONDS = 6
+# For each of the two, so that a sign-out still reaches WorkOS without Postgres.
 _SIGN_OUT_SECONDS = 3
 # The only places a sign-in can end. "retry": start again, "unavailable": try again later.
 _HOME = "/"
@@ -40,6 +41,15 @@ _RETRY = "/?sign_in=retry"
 _UNAVAILABLE = "/?sign_in=unavailable"
 
 _DEV_ACCOUNT = Account(id=UUID(int=0), status="active", introduced=True)
+
+
+@contextmanager
+def _failure_logged(request: Request) -> Generator[None]:
+    """Go on after a failure. Only the log tells."""
+    try:
+        yield
+    except Exception as error:
+        request.state.trouble = type(error).__name__
 
 
 @dataclass(frozen=True)
@@ -130,7 +140,7 @@ class Sessions:
                 else:
                     keep = partial(self.cookies.keep, request)
                     keep(await workos.renew(grant, keep))
-                account = await self._hosted.accounts.find(grant.subject)
+                account = await self._hosted.accounts.find(grant)
                 if account is None:
                     raise Problem(401, "signed_out")
                 yield account
@@ -185,6 +195,21 @@ class Sessions:
         request.state.outcome = outcomes[account.status]
         request.state.account = account.id
         return _HOME
+
+    async def _end(self, request: Request, hosted: _Hosted, grant: Grant) -> None:
+        """End the session here and at WorkOS, or at least at one of them."""
+        # First, because only this stops a copied cookie at once, even while it is being renewed. It
+        # has no limit, because a refusal would leave that cookie alive.
+        with _failure_logged(request):
+            async with asyncio.timeout(_SIGN_OUT_SECONDS):
+                await hosted.accounts.end_session(grant)
+            request.state.outcome = "signed_out"
+        with _failure_logged(request):
+            async with (
+                asyncio.timeout(_SIGN_OUT_SECONDS),
+                self._limiter.hold(grant.subject, RENEWALS),
+            ):
+                await hosted.workos.end(grant)
 
     def routes(self) -> APIRouter:
         router = APIRouter()
@@ -259,18 +284,12 @@ class Sessions:
         @router.post("/auth/logout")
         async def logout(request: Request) -> LogoutResponse:
             grant = self._grant_to_change(request)
-            try:
-                if self._hosted:
-                    async with (
-                        self._limiter.hold(grant.subject, RENEWALS),
-                        asyncio.timeout(_SIGN_OUT_SECONDS),
-                    ):
-                        await self._hosted.workos.end(grant)
-            except Exception as error:
-                # The page we send the browser to ends the session as well.
-                request.state.trouble = type(error).__name__
+            url = _HOME
+            if self._hosted:
+                await self._end(request, self._hosted, grant)
+                # That page ends the session at WorkOS as well.
+                url = self._hosted.workos.sign_out_url(grant)
             self.cookies.drop(request)
-            url = self._hosted.workos.sign_out_url(grant) if self._hosted else _HOME
             return LogoutResponse(redirect_url=url)
 
         return router
