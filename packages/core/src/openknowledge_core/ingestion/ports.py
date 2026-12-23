@@ -215,6 +215,10 @@ class S2orcContexts(Protocol):
         """The releases the live table holds, or None while it is empty."""
         ...
 
+    async def require_free(self, needed: int) -> None:
+        """Refuse when the disk has fewer than ``needed`` bytes free."""
+        ...
+
     async def stage(self) -> UUID:
         """Replace the staging copy with an empty one and return its UUID."""
         ...

@@ -377,10 +377,13 @@ class ContextReleases(NamedTuple):
 
 
 class ContextCounts(NamedTuple):
-    """What one file of recovered sentences brought: its pairs, those with one best mention."""
+    """What one file of recovered sentences brought.
+
+    A pair is sound when one of its mentions is the best and no two share an index.
+    """
 
     pairs: int
-    best_pairs: int
+    sound_pairs: int
     mentions: int
 
 

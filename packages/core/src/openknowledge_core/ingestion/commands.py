@@ -4,7 +4,15 @@ from __future__ import annotations
 
 from typing import Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, NonNegativeInt, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    NonNegativeInt,
+    PositiveInt,
+    model_validator,
+)
 
 from openknowledge_contracts.datasets import DatasetName, DiffPart, ReleaseId, ShardRef
 from openknowledge_contracts.manifests import BucketName, ObjectPath, ObjectPrefix
@@ -181,6 +189,8 @@ class LoadS2orcContexts(BaseModel):
 
     bucket: BucketName
     prefix: ObjectPrefix
+    expect_mentions: PositiveInt | None = None
+    """The join counts mentions over all cohorts only, so this number comes from elsewhere."""
 
 
 class LoadS2orcContextsResult(BaseModel):

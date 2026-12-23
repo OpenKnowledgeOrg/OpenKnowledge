@@ -72,6 +72,7 @@ def join(
     rows: list[dict[str, Any]],
     *,
     sha256: str | None = None,
+    generation: int | None = None,
     **inputs: str,
 ) -> None:
     """Write what a finished join of ``rows`` leaves, in two buckets, with these values wrong."""
@@ -79,11 +80,12 @@ def join(
 
     async def work(store: gcs.GcsArtifactStore) -> None:
         async def put(name: str, data: bytes) -> dict[str, Any]:
-            path = ObjectPath(bucket=CURATED, name=f"{prefix}/{name}")
+            path = ObjectPath.under(CURATED, prefix, name)
             stored = await store.create(path, data, content_type="application/octet-stream")
             assert stored is not None
             digest = sha256 or hashlib.sha256(data).hexdigest()
-            return {"name": path.name, "generation": stored.ref.generation, "sha256": digest}
+            kept = stored.ref.generation if generation is None else generation
+            return {"name": path.name, "generation": kept, "sha256": digest}
 
         results: list[dict[str, Any]] = []
         for bucket in (0, 1):
@@ -120,8 +122,18 @@ def join(
     on_gcs(ports, work)
 
 
-def load(ports: dict[str, str], prefix: str) -> tuple[int, str]:
-    command = ["s2", "load-s2orc-contexts", "--bucket", CURATED, "--prefix", prefix]
+def graph_is(ports: dict[str, str], release: str) -> None:
+    """Record that the live citations hold this S2 release."""
+    query(
+        ports,
+        "INSERT INTO applied (target, target_uuid, release, software_version, applied_at) "
+        f"SELECT name, uuid, '{release}', 'test', now64(3) FROM system.tables "
+        "WHERE database = currentDatabase() AND name = 'citations'",
+    )
+
+
+def load(ports: dict[str, str], prefix: str, *options: str) -> tuple[int, str]:
+    command = ["s2", "load-s2orc-contexts", "--bucket", CURATED, "--prefix", prefix, *options]
     result = CliRunner().invoke(cli.main, command, env=env(ports))
     return result.exit_code, result.output
 
@@ -134,8 +146,10 @@ def december(ports: dict[str, str]) -> str:
         params={"project": "e2e"},
         json={"name": CURATED},
     ).raise_for_status()
+    query(ports, "INSERT INTO citations (citationid, citingcorpusid) VALUES (1, 256)")
+    graph_is(ports, DECEMBER[1])
     join(ports, "runs/december", DECEMBER, ROWS)
-    code, output = load(ports, "runs/december")
+    code, output = load(ports, "runs/december", "--expect-mentions", "3")
     assert code == 0, output
     assert json.loads(output.splitlines()[-1]) == {
         "source_release": DECEMBER[0],
@@ -158,12 +172,19 @@ def test_only_canonical_mentions_of_the_missing_cohort_load_and_a_rerun_adds_non
         "257\t10\t0\t257 cites <TARGET_CITE>[10]</TARGET_CITE>, 0.\tsingle\ttrue\t"
         f"none_or_publisher_oa\t{releases}",
     ]
-    code, output = load(ports, "runs/december")
+    join(ports, "", DECEMBER, ROWS)
+    code, output = load(ports, "")
     assert code == 0, output
+    assert query(ports, LIVE) == december
+
+    code, output = load(ports, "runs/december", "--expect-mentions", "4")
+    assert code == 1
+    assert "brought 3 mentions, not the expected 4" in output
     assert query(ports, LIVE) == december
 
 
 NEW = mention(257, 1, MISSING)
+SECOND = mention(257, 1, MISSING, 1)
 
 
 @pytest.mark.parametrize(
@@ -172,8 +193,10 @@ NEW = mention(257, 1, MISSING)
         ("tier", [NEW | {"license_tier": "new"}], {}, "failed with code"),
         ("sentence", [NEW | {"marked_sentence": ""}], {}, "a sentence is empty"),
         ("twice", [NEW, NEW], {}, "1 of 2 buckets do not hold the pairs"),
+        ("index", [NEW, SECOND, SECOND], {}, "1 of 2 buckets do not hold the pairs"),
+        ("generation", [NEW], {"generation": 0}, "results.0.files.0.generation"),
         ("bytes", [NEW], {"sha256": "0" * 64}, "read bytes disagree"),
-        ("graph", [NEW], {"end": "2027-01-06"}, "cohort_2027_01_06"),
+        ("graph", [NEW], {"end": "2027-01-06"}, "but citations holds 2027-01-05"),
         ("source", [NEW], {"text_release": "2027-01-13"}, "another S2ORC release"),
     ],
 )
@@ -182,9 +205,10 @@ def test_a_failed_load_leaves_the_live_table_as_it_was(
     december: str,
     name: str,
     rows: list[dict[str, Any]],
-    wrong: dict[str, str],
+    wrong: dict[str, Any],
     message: str,
 ) -> None:
+    graph_is(ports, JANUARY[1])
     join(ports, f"runs/{name}", JANUARY, [mention(256, 1, MISSING), *rows], **wrong)
     code, output = load(ports, f"runs/{name}")
     assert code == 1
@@ -195,13 +219,15 @@ def test_a_failed_load_leaves_the_live_table_as_it_was(
 def test_a_newer_release_replaces_every_row_and_an_older_one_is_refused(
     ports: dict[str, str],
 ) -> None:
+    graph_is(ports, JANUARY[1])
     join(ports, "runs/january", JANUARY, [mention(256, 10, EXISTING), mention(257, 99, MISSING)])
     code, output = load(ports, "runs/january")
     assert code == 0, output
     now = query(ports, LIVE)
     assert [row.split("\t")[:2] for row in now.splitlines()] == [["257", "99"]]
 
-    code, output = load(ports, "runs/december")
+    join(ports, "runs/older", (DECEMBER[0], JANUARY[1]), ROWS)
+    code, output = load(ports, "runs/older")
     assert code == 1
-    assert "newer than 2026-12-15 joined to 2026-12-08" in output
+    assert "which is newer than 2026-12-15" in output
     assert query(ports, LIVE) == now

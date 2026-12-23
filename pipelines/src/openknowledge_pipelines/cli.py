@@ -670,9 +670,12 @@ def load_diff(from_release: str, release: str, dataset: str, bucket: str, prefix
 )
 @click.option("--bucket", required=True, help="Bucket holding the join's output.")
 @click.option("--prefix", required=True, help="Folder of the join that holds its success.json.")
-def load_s2orc_contexts(bucket: str, prefix: str) -> None:
+@click.option("--expect-mentions", type=click.IntRange(min=1), help="Refuse any other total.")
+def load_s2orc_contexts(bucket: str, prefix: str, expect_mentions: int | None) -> None:
     rules = {**OPTION_RULES, "prefix": "--prefix must be a folder with no empty, '.' or '..' part"}
-    command = _command(LoadS2orcContexts, rules, bucket=bucket, prefix=prefix)
+    command = _command(
+        LoadS2orcContexts, rules, bucket=bucket, prefix=prefix, expect_mentions=expect_mentions
+    )
     settings = _settings(LoadSettings)
 
     async def run() -> BaseModel:

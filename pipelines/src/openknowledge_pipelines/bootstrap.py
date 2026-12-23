@@ -303,6 +303,7 @@ async def open_s2orc_contexts_load(
     ):
         yield S2orcContextsLoad(
             store=store,
+            tables=ch.tables,
             contexts=ch.s2orc_contexts,
             applied=ch.applied,
             producer=producer(settings),

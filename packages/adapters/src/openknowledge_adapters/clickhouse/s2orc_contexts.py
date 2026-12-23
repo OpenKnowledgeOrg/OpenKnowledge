@@ -7,6 +7,7 @@ from uuid import UUID
 
 from openknowledge_adapters.clickhouse.client import ClickHouseClient
 from openknowledge_adapters.clickhouse.tables import (
+    require_free,
     stage_statements,
     staging_table,
     swap_statements,
@@ -32,10 +33,11 @@ WHERE {cohort} = {{wanted:String}} AND canonical_occurrence
 SETTINGS input_format_parquet_allow_missing_columns = 0, input_format_null_as_default = 0
 FORMAT Parquet"""
 # Grouped in key order, so the pairs never sit in memory at once.
-STAGED = f"""SELECT source_object, count() AS pairs, countIf(best = 1) AS best_pairs,
-    sum(rows) AS mentions
+STAGED = f"""SELECT source_object, count() AS pairs,
+    countIf(best = 1 AND places = rows) AS sound_pairs, sum(rows) AS mentions
 FROM (
-    SELECT any(source_object) AS source_object, countIf(is_best) AS best, count() AS rows
+    SELECT any(source_object) AS source_object, countIf(is_best) AS best, count() AS rows,
+        uniqExact(occurrence_index) AS places
     FROM {STAGING} GROUP BY citing_corpusid, cited_corpusid
 )
 GROUP BY source_object SETTINGS optimize_aggregation_in_order = 1"""
@@ -51,6 +53,9 @@ class ClickHouseS2orcContexts:
         if not rows:
             return None
         return ContextReleases(source=rows[0]["source_release"], graph=rows[0]["graph_release"])
+
+    async def require_free(self, needed: int) -> None:
+        await require_free(self._client, needed, f"loading {TABLE}")
 
     async def stage(self) -> UUID:
         for statement in stage_statements(TABLE):
@@ -71,7 +76,7 @@ class ClickHouseS2orcContexts:
 
     async def staged(self) -> dict[str, ContextCounts]:
         return {
-            row["source_object"]: ContextCounts(row["pairs"], row["best_pairs"], row["mentions"])
+            row["source_object"]: ContextCounts(row["pairs"], row["sound_pairs"], row["mentions"])
             for row in await self._client.rows(STAGED)
         }
 
