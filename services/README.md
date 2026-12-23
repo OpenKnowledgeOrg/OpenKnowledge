@@ -67,14 +67,17 @@ Set `WORKOS_CLIENT_ID`, `WORKOS_API_KEY` and the exact `WORKOS_ISSUER` from the 
 [AuthKit session configuration](https://workos.com/docs/authkit/sessions). Use the standard
 RS256 access token with `client_id` and no custom audience. Register the app origin plus
 `/api/v1/auth/callback` as the redirect URI, plus `/api/v1/auth/login` as the initiate login URI
-and plus `/` as the sign-out URI. Set the maximum session length and the inactivity limit there to
-14 days and the access token to 5 minutes, and switch sign-up off. The other required settings are under [accounts](#accounts).
+and plus `/` as the sign-out URI. Set the maximum session length there to 14 days, the inactivity
+limit to 335 hours, because it must be shorter, and the access token to 5 minutes. Allow the email
+code as the only sign-in method and switch sign-up off. The other required settings are under
+[accounts](#accounts).
 
-WorkOS holds the session and ends it after 14 days. The browser keeps its tokens in an encrypted
-cookie, and the app stores no session, so a restart signs nobody out. The app checks the access
-token itself and renews it at WorkOS once it has run out. Every account route also reads the account from
-Postgres, so a revoked account is refused on its next request. A session that was ended at WorkOS
-stays usable until its access token runs out.
+WorkOS holds the session and ends it after 14 days at the latest. The browser keeps its tokens in an
+encrypted cookie, and the app stores only which sessions were signed out, so a restart signs nobody
+out. The app checks the access token itself and renews it at WorkOS once it has run out. Every
+account route also reads the account from Postgres. So a revoked account is refused on its next
+request, and so is a session that was signed out here, even with a copied cookie. A session that was
+ended only at WorkOS stays usable until its access token runs out.
 
 | Answer | Meaning |
 | --- | --- |
@@ -84,9 +87,21 @@ stays usable until its access token runs out.
 
 `GET /api/v1/session` always answers and calls it `unavailable` in the last case. The log names the
 kind of error, and for a sign-in the account ID, but never an address, token or WorkOS ID.
-Logout ignores its body, always removes the cookie and sends the browser to the hosted logout, even
-if WorkOS did not answer or was not asked because of a limit. If WorkOS renews a session but its new
-access token is unusable, the cookie keeps the new refresh token and the next request renews again.
+If WorkOS renews a session but its new access token is unusable, the cookie keeps the new refresh
+token and the next request renews again.
+
+Logout ignores its body. It first records the session in `app.ended_sessions`, then ends it at WorkOS.
+Each step has 3 seconds, and [limits](#limits) apply only to the second. If a step fails or is
+skipped, logout still removes the cookie and sends the browser to the hosted logout, which ends the
+session at WorkOS too. Only if WorkOS does not know the session, for example because its user was
+deleted, does the browser go to `/` instead, as the hosted logout would stay blank. The log shows
+the outcome `signed_out` only if the record was stored. Without it, a copied cookie works until
+WorkOS refuses its next renewal. A record is kept for 15 days, so the maximum session length at
+WorkOS must not be longer than the 14 days above. Later logouts delete old records.
+
+If neither the call nor the hosted logout reached WorkOS, it continues the same session at the next
+sign-in. The callback then changes no account or invite and sets no session cookie. It logs
+`signed_out` and sends the browser to the hosted logout, after which a new sign-in works.
 
 Login needs no single instance, but the [limits](#limits) count within one process. Run **one app
 instance with one worker** until they are shared.
@@ -128,9 +143,13 @@ other databases and are not affected.
 
 Then make the app's database user a member of `app_runtime` only. `app_operator` is for the people
 who invite and approve. The database itself records who did, in `status_by` and `created_by`, so
-each of them needs a database user of their own. Whoever migrates must be a member of `app_owner`.
-Migrate before the deployment that needs it, with `GOOSE_DBSTRING` holding the connection and
-`options='-c role=app_owner'`:
+each of them needs a database user of their own. The app cannot change the status of an account
+itself. It can only call `app.accept_invite`, which activates a pending account whose verified address
+has an open invite. The database has to believe the app which address that is. The app can also end
+a session with `app.end_session`, but not undo that.
+
+Whoever migrates must be a member of `app_owner`. Migrate before the deployment that needs it, with
+`GOOSE_DBSTRING` holding the connection and `options='-c role=app_owner'`:
 
 ```sh
 GOOSE_DRIVER=postgres goose -dir migrations/postgres -table app.goose_db_version up
@@ -178,7 +197,8 @@ in total. With a Cloud Run concurrency of 40, two clients can therefore fill the
 Account requests have places of their own, separate for each thing they wait for, so a WorkOS that
 hangs or a flood of callbacks does not take the places of people whose access token is still valid.
 A new instance is the exception: it needs the signing keys from WorkOS before its first check. A
-request uses one kind of place only, and together they never take more than 30 places of the instance.
+request uses one kind of place only, and together they never take more than 30 places of the instance,
+apart from logouts that are writing to Postgres.
 
 | Kind | Run | Wait | Counted per |
 | --- | --- | --- | --- |
@@ -188,8 +208,9 @@ request uses one kind of place only, and together they never take more than 30 p
 
 One session can cause 20 renewals at once and then 10 a minute, and apart from these 5 calls that end
 it at WorkOS. Beyond these limits a check answers `503 accounts_unavailable` instead of `429`, a
-logout skips WorkOS, and a callback ends in `/?sign_in=unavailable`. Many addresses together can
-still keep others from signing in, which only limits at the public edge can prevent.
+logout skips WorkOS but still ends the session here, and a callback ends in
+`/?sign_in=unavailable`. Many addresses together can still keep others from signing in, which only
+limits at the public edge can prevent.
 
 The limits also apply to signed-in and dev use. Every `429` carries `Retry-After` in
 seconds. A request keeps its slot until the search service has answered or timed out, even if

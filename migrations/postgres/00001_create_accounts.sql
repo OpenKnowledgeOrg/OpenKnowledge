@@ -28,7 +28,7 @@ CREATE TABLE app.accounts
 CREATE INDEX accounts_pending ON app.accounts (created_at) WHERE status = 'pending';
 
 -- Names the database user who decided, whatever the statement says. Only 'invite' is accepted
--- instead, from the app, which alone may write the column.
+-- instead, from app.accept_invite. Neither the app nor an operator may write the column.
 -- +goose StatementBegin
 CREATE FUNCTION app.sign_decision() RETURNS trigger LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp AS $$
@@ -50,7 +50,7 @@ GRANT USAGE ON SCHEMA app TO app_runtime, app_operator;
 
 GRANT SELECT,
     INSERT (issuer, subject, email, email_verified),
-    UPDATE (email, email_verified, status, status_by, introduced_at, signed_in_at)
+    UPDATE (email, email_verified, introduced_at, signed_in_at)
 ON app.accounts TO app_runtime;
 
 GRANT SELECT, UPDATE (status), DELETE ON app.accounts TO app_operator;

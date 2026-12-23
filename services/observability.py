@@ -21,7 +21,7 @@ class Event(BaseModel):
     elapsed_ms: int
     error: str | None
     exception: str | None
-    # How a sign-in ended, and our own ID of the account. Never an address or a WorkOS ID.
+    # How a sign-in or sign-out ended, and our own ID of the account. Never an address or WorkOS ID.
     outcome: str | None
     account: UUID | None
 

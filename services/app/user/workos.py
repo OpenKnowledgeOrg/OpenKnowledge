@@ -1,7 +1,6 @@
 """Sign-in and sessions at WorkOS. Anything but a clear refusal is raised as an outage."""
 
 from collections.abc import Awaitable, Callable
-from contextlib import suppress
 from time import time
 from typing import Literal
 
@@ -135,13 +134,20 @@ class WorkOS:
             raise _signed_out()
         return _grant(answer, claims)
 
-    async def end(self, grant: Grant) -> None:
+    async def end(self, grant: Grant) -> bool:
+        """Return False if WorkOS does not know the session, for example after deleting the user.
+
+        One that has already ended is still known.
+        """
         self._limiter.spend(grant.sid, SIGN_OUT)
-        # Not found means that it has ended. WorkOS documents no other answer for that.
-        with suppress(NotFoundError):
+        try:
             await self._users.revoke_session(session_id=grant.sid)
+        except NotFoundError:
+            return False
+        return True
 
     def sign_out_url(self, grant: Grant) -> str:
+        """Return the page that ends the session at WorkOS and comes back to the app."""
         return self._users.get_logout_url(session_id=grant.sid, return_to=self._origin)
 
     async def _authenticate(self, call: Awaitable[object]) -> _Answer:
