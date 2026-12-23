@@ -9,47 +9,59 @@ import jwt
 
 from services.http import Problem, fetch
 
+# Load the keys again after this time, and after a shorter one for a key we do not know.
+_REFRESH_SECONDS = 300
+_UNKNOWN_SECONDS = 30
+
 
 class SigningKeys:
-    """One bounded key cache per verifier. Limit refreshes on unknown key IDs."""
+    """One bounded key cache per verifier. Limit refreshes on unknown key IDs.
 
-    def __init__(self, url: str) -> None:
+    `leeway` allows for clock differences, in seconds. With a `max_age` above the refresh time,
+    the last keys stay in use while new ones cannot be loaded, and an unknown key is only refused
+    once the keys were loaded again.
+    """
+
+    def __init__(self, url: str, *, leeway: int = 0, max_age: int = _REFRESH_SECONDS) -> None:
         self._url = url
+        self._leeway = leeway
+        self._max_age = max_age
         self._lock = asyncio.Lock()
         self._keys: dict[str, jwt.PyJWK] = {}
         self._loaded = float("-inf")
         self._retry = float("-inf")
 
+    async def _load(self) -> None:
+        if monotonic() < self._retry:
+            raise Problem(503, "upstream_unavailable")
+        self._retry = monotonic() + 5
+        try:
+            body = await fetch(httpx.Request("GET", self._url), seconds=2)
+            keys = {
+                k.key_id: k
+                for k in jwt.PyJWKSet.from_json(body.decode()).keys
+                if k.key_id and k.algorithm_name == "RS256" and k.public_key_use in (None, "sig")
+            }
+            if not keys:
+                raise ValueError
+        except (Problem, jwt.PyJWTError, ValueError, TypeError, AttributeError, RecursionError):
+            raise Problem(503, "upstream_unavailable") from None
+        self._keys = keys
+        self._loaded = monotonic()
+
     async def _key(self, kid: str) -> jwt.PyJWK:
         async with self._lock:
             age = monotonic() - self._loaded
-            if age >= 300 or (kid not in self._keys and age >= 30):
-                if monotonic() < self._retry:
-                    raise Problem(503, "upstream_unavailable")
-                self._retry = monotonic() + 5
+            due = age >= (_REFRESH_SECONDS if kid in self._keys else _UNKNOWN_SECONDS)
+            if due:
                 try:
-                    body = await fetch(httpx.Request("GET", self._url), seconds=2)
-                    keys = jwt.PyJWKSet.from_json(body.decode())
-                    self._keys = {
-                        k.key_id: k
-                        for k in keys.keys
-                        if k.key_id
-                        and k.algorithm_name == "RS256"
-                        and k.public_key_use in (None, "sig")
-                    }
-                    if not self._keys:
-                        raise ValueError
-                except (
-                    Problem,
-                    jwt.PyJWTError,
-                    ValueError,
-                    TypeError,
-                    AttributeError,
-                    RecursionError,
-                ):
-                    raise Problem(503, "upstream_unavailable") from None
-                self._loaded = monotonic()
+                    await self._load()
+                except Problem:
+                    if kid not in self._keys or age >= self._max_age:
+                        raise
             if kid not in self._keys:
+                if not due and self._max_age > _REFRESH_SECONDS:
+                    raise Problem(503, "upstream_unavailable")
                 raise Problem(403, "access_denied")
             return self._keys[kid]
 
@@ -73,6 +85,7 @@ class SigningKeys:
                 algorithms=["RS256"],
                 issuer=issuer,
                 audience=audience,
+                leeway=self._leeway,
                 options={"require": ["sub", "iat", "exp"], "strict_aud": True},
             )
         except (jwt.PyJWTError, ValueError, TypeError, OverflowError, RecursionError):
