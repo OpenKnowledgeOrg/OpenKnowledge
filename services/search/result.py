@@ -131,14 +131,14 @@ class Reply(BaseModel):
         return {w.text: w.options[0].text for w in words if w.options and w.options[0].score >= 0.8}
 
     def page(self, request: SearchRequest, interpretation: Flow | Identifier) -> SearchResponse:
-        if self.timed_out:
-            raise Problem(504, "upstream_timeout")
         if (
             self.terminated_early
             or self.shards.failed
             or self.shards.successful != self.shards.total
         ):
             raise Problem(503, "upstream_unavailable")
+        if self.timed_out:
+            raise Problem(504, "upstream_timeout")
         hits, total = self.hits.hits, self.hits.total
         indices = {hit.index for hit in hits}
         minimum = min(request.limit, max(total.value - request.offset, 0))

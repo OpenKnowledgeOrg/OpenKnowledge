@@ -2,6 +2,8 @@
 
 import asyncio
 import ssl
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from secrets import compare_digest
 from typing import Annotated
 
@@ -99,10 +101,35 @@ async def read_json[T: BaseModel](request: Request, model: type[T], *, limit: in
         raise Problem(400, "invalid_parameter") from None
 
 
+@asynccontextmanager
+async def connected(request: Request) -> AsyncGenerator[None]:
+    """Cancel the block once the caller has gone. Read the body before: this discards the rest."""
+    # A timeout without a limit. Only the watcher ends it.
+    gone = asyncio.timeout(None)
+
+    async def watch() -> None:
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+        gone.reschedule(asyncio.get_running_loop().time())
+
+    try:
+        async with gone:
+            watcher = asyncio.create_task(watch())
+            try:
+                yield
+            finally:
+                watcher.cancel()
+                await asyncio.wait((watcher,))
+    except TimeoutError:
+        if not gone.expired():
+            raise
+        raise Problem(400, "client_disconnected") from None
+
+
 async def fetch(
     request: httpx.Request,
     *,
-    seconds: int,
+    seconds: float,
     internal: bool = False,
     auth: httpx.Auth | None = None,
     tls: ssl.SSLContext | None = None,

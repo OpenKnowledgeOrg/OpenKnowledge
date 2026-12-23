@@ -277,7 +277,6 @@ def build_query(
         "query": query,
         "from": request.offset,
         "size": request.limit,
-        "timeout": "4s",
         **order,
         "track_total_hits": 1000,
         "_source": False,

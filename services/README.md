@@ -210,7 +210,8 @@ Receiving a search body has its own slots, so slow senders never take search slo
 documents only the `Full` mode of [Request Body Buffering](https://developers.cloudflare.com/rules/configuration-rules/settings/#request-body-buffering)
 as holding a request back until its body is complete, and that is not the default. Searches and
 paper pages together run or wait with at most 25 requests per client, 48 for two clients and 64
-in total. With a Cloud Run concurrency of 40, two clients can therefore fill the instance.
+in total. With at most 30 account requests that makes 94, which fit into a Cloud Run
+concurrency of 100.
 
 Account requests have places of their own, separate for each thing they wait for, so a WorkOS that
 hangs or a flood of callbacks does not take the places of people whose access token is still valid.
@@ -231,10 +232,16 @@ logout skips WorkOS but still ends the session here, and a callback ends in
 limits at the public edge can prevent.
 
 The limits also apply to signed-in and dev use. Every `429` carries `Retry-After` in
-seconds. A request keeps its slot until the search service has answered or timed out, even if
-the browser is gone. That service stops first, after `READ_SECONDS`, and closing its connection
-cancels the work in OpenSearch. The limits count within one process, so they need the single
-instance and worker described above.
+seconds. A request keeps its slot until the search service has answered or timed out. That service
+stops first, after `READ_SECONDS`, and closing its connection cancels the work in OpenSearch. If
+the browser leaves earlier, the request gives up its slot or its place in the queue, and the app,
+the search service and OpenSearch stop in turn. The limits count within one process, so they need
+the single instance and worker described above.
+
+A search has `READ_SECONDS` in total. If it finds nothing or notices a likely misspelling, it looks
+once more in the time left, on the same slot. If that second search fails or has too little time, the
+answer is what the first one found. If that was nothing, it is an error such as
+`504 upstream_timeout`, never an empty result.
 
 Still open before switching this on: the public edge with its own limits and the cost of
 common-word searches under load. `OK_PUBLIC_ABSTRACTS` also waits for a legal check.
