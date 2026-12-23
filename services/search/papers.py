@@ -25,7 +25,7 @@ from openknowledge_contracts.api import (
 )
 from openknowledge_contracts.search.papers import PAPERS
 from services.http import Origin, Problem, RateLimited, fetch, read_json
-from services.search.query import build_query
+from services.search.query import build_query, is_title
 from services.search.result import Reply, excerpt
 from services.service_auth import CallerSettings, require_caller
 
@@ -115,8 +115,10 @@ def routes(config: Settings) -> APIRouter:
                     page = reply.page(query, interpretation)
                 except ValidationError:
                     raise Problem(503, "upstream_unavailable") from None
-                # A likely misspelling, or no match at all, is worth one more search.
-                nothing = interpretation == "paper" and not page.meta.total
+                # A likely misspelling, or no match for a few words, is worth one more search.
+                nothing = (
+                    interpretation == "paper" and not page.meta.total and not is_title(query.q)
+                )
                 if fixes is not None or not ((fixes := reply.fixes()) or nothing):
                     return reply, page
 

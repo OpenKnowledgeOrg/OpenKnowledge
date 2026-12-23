@@ -233,6 +233,17 @@ async def test_search(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCapture
         assert phrases == ["Tset the papr", "test the papr"]
         # A whole title may miss one word, and one of each pair of a word and its correction.
         await client.post(PAPERS, json={"q": "How does tset work on one two three four"})
-        title = words(received[-1])["title"]
-        assert title["query"] == "tset work on one two three four test"
-        assert title["minimum_should_match"] == "-2"
+        fields = words(received[-1])
+        assert fields["title"]["query"] == "How does tset work on one two three four test"
+        assert fields["title"]["minimum_should_match"] == "-2"
+        assert fields["abstract"]["query"].split() == "tset work on one two three four test".split()
+        # Only title.exact finds a title of nothing but stop words.
+        await client.post(PAPERS, json={"q": "That's it—or not?"})
+        assert "title.exact" in words(received[-1])
+        # A long search without a match is not repeated.
+        del reply["suggest"]
+        reply["hits"] = {"total": {"relation": "eq", "value": 0}, "hits": []}
+        received.clear()
+        for q, searches in (("one two three four five six seven eight", 1), ("one two", 3)):
+            assert (await client.post(PAPERS, json={"q": q})).json()["data"] == []
+            assert len(received) == searches

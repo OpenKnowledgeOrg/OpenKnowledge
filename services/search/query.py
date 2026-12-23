@@ -34,7 +34,9 @@ _CITATION_PRIOR = (
     "Math.max(0.0, (double) doc['citationcount'].value); "
     "return 1.0 + 0.5 * (c / (c + 100.0));"
 )
-# Question words that title and abstract keep, and Lucene's English stop words, which they drop.
+# A word as the index splits it, about.
+_WORD = re.compile(r"\w+(?:['’]\w+)*")
+# Question words that the text fields keep, and Lucene's English stop words, which they drop.
 _QUESTION = frozenset("how does what".split())
 _STOP = _QUESTION | frozenset(
     "a an and are as at be but by for if in into is it no not of on or such that the their then"
@@ -136,20 +138,27 @@ return [
 """
 
 
+def is_title(q: str) -> bool:
+    """Whether the search is so long that it is probably a whole title."""
+    return estimated_words(q) >= 8
+
+
 def _without(words: frozenset[str], q: str) -> str:
-    # A lone "?" is no word either.
-    return " ".join(w for w in q.split() if re.sub(r"^\W+|\W+$", "", w).lower() not in {*words, ""})
+    def keep(match: re.Match[str]) -> str:
+        return "" if re.sub(r"['’]s$", "", match[0].lower()) in words else match[0]
+
+    return _WORD.sub(keep, q)
 
 
 def _best_field(
     q: str, added: list[str], *, exact: bool, options: dict[str, JsonValue]
 ) -> JsonValue:
     """Score a paper by its best field, with the ``added`` words next to those of ``q``."""
-    topic = " ".join([_without(_QUESTION, q), *added])
-    # Unlike the others, names and title.exact keep stop words: "An Wang" is an author.
     whole = " ".join([q, *added])
+    # Long texts are full of question words, which makes them slow to search and says little.
+    topic = " ".join([_without(_QUESTION, q), *added])
     fields = {
-        "title": (topic, 5),
+        "title": (whole, 5),
         "tldr": (topic, 2),
         "abstract": (topic, 1),
         "authors.name": (whole, 3),
@@ -181,7 +190,7 @@ def build_query(
     Without any it looks for similar words, which is slow on common words.
     """
     q = request.q
-    fixed = re.sub(r"\w+", lambda m: (fixes or {}).get(m[0].lower(), m[0]), q)
+    fixed = _WORD.sub(lambda m: (fixes or {}).get(m[0].lower(), m[0]), q)
     added = [*(fixes or {}).values()]
     filters: list[JsonValue] = []
     for field, low, high in (
@@ -216,14 +225,15 @@ def build_query(
                 }
             )
         else:
-            if estimated_words(q) >= 8:
-                # Probably a whole title: a field may miss one word and one of each corrected pair.
+            if is_title(q):
+                # A field may miss one word and one of each corrected pair.
                 options["minimum_should_match"] = str(-1 - len(added))
             elif fixes is not None and not added:
                 options = {"fuzziness": "AUTO", "prefix_length": 1, "max_expansions": 25}
             # title.exact repeats most of title. Without it the store can skip weak papers, but
             # only it can find a title of nothing but stop words.
-            clauses.append(_best_field(q, added, exact=not _without(_STOP, q), options=options))
+            only_stop = not _WORD.search(_without(_STOP, q))
+            clauses.append(_best_field(q, added, exact=only_stop, options=options))
         if not any(c.isspace() for c in q):
             for kind in dict.fromkeys(_PREFIXES.values()):
                 if kind not in ("DOI", "corpusid"):
