@@ -9,6 +9,7 @@ from pydantic import JsonValue
 from openknowledge_contracts.api import (
     MAX_ABSTRACT,
     MAX_TLDR,
+    WINDOW,
     Flow,
     Identifier,
     SearchRequest,
@@ -33,13 +34,11 @@ _CITATION_PRIOR = (
     "Math.max(0.0, (double) doc['citationcount'].value); "
     "return 1.0 + 0.5 * (c / (c + 100.0));"
 )
-# title.exact repeats most of title. Left out of the first pass, the store can skip weak papers.
-_MATCH = ["title^5", "tldr^2", "abstract", "authors.name^3"]
-_SCORE = [*_MATCH, "title.exact^5"]
-# Lucene's English stop words, which title and abstract drop anyway, and three question words.
-_STOP = frozenset(
+# Question words that title and abstract keep, and Lucene's English stop words, which they drop.
+_QUESTION = frozenset("how does what".split())
+_STOP = _QUESTION | frozenset(
     "a an and are as at be but by for if in into is it no not of on or such that the their then"
-    " there these they this to was will with how does what".split()
+    " there these they this to was will with".split()
 )
 
 # Per shard: correct only words in few titles, and only to words in many.
@@ -137,26 +136,53 @@ return [
 """
 
 
-def _content(q: str) -> str:
-    return " ".join(w for w in q.split() if w.strip(",.:;?!").lower() not in _STOP)
+def _without(words: frozenset[str], q: str) -> str:
+    # A lone "?" is no word either.
+    return " ".join(w for w in q.split() if re.sub(r"^\W+|\W+$", "", w).lower() not in {*words, ""})
 
 
-def _best_field(text: str, fields: list[str], required: str = "1") -> JsonValue:
-    match: dict[str, JsonValue] = {"query": text, "type": "best_fields", "fields": list(fields)}
-    return {"multi_match": {**match, "minimum_should_match": required}}
+def _best_field(
+    q: str, added: list[str], *, exact: bool, options: dict[str, JsonValue]
+) -> JsonValue:
+    """Score a paper by its best field, with the ``added`` words next to those of ``q``."""
+    topic = " ".join([_without(_QUESTION, q), *added])
+    # Unlike the others, names and title.exact keep stop words: "An Wang" is an author.
+    whole = " ".join([q, *added])
+    fields = {
+        "title": (topic, 5),
+        "tldr": (topic, 2),
+        "abstract": (topic, 1),
+        "authors.name": (whole, 3),
+    }
+    if exact:
+        fields["title.exact"] = whole, 5
+    return {
+        "dis_max": {
+            "queries": [
+                {"match": {field: {"query": text, "boost": boost, **options}}}
+                for field, (text, boost) in fields.items()
+            ]
+        }
+    }
 
 
-def _rescore(window: int, mode: str, query: JsonValue, *, keep: int = 1) -> JsonValue:
+def _rescore(mode: str, query: JsonValue, *, keep: int = 1) -> JsonValue:
     rescore = {"rescore_query": query, "score_mode": mode, "query_weight": keep}
-    return {"window_size": window, "query": rescore}
+    # No page reaches past WINDOW, so paging never mixes two scores.
+    return {"window_size": WINDOW, "query": rescore}
 
 
 def build_query(
     request: SearchRequest, *, detail: bool = False, fixes: Mapping[str, str] | None = None
 ) -> tuple[Flow | Identifier, dict[str, JsonValue]]:
-    """Build the store's search. ``fixes`` maps misspelled words to their likely spelling."""
+    """Build the store's search.
+
+    The second search for a request gets ``fixes``, misspelled words with their likely spelling.
+    Without any it looks for similar words, which is slow on common words.
+    """
     q = request.q
     fixed = re.sub(r"\w+", lambda m: (fixes or {}).get(m[0].lower(), m[0]), q)
+    added = [*(fixes or {}).values()]
     filters: list[JsonValue] = []
     for field, low, high in (
         ("year", request.year_from, request.year_to),
@@ -173,7 +199,7 @@ def build_query(
         filters.append({"term": {"isopenaccess": request.open_access}})
 
     exact = identifier(q)
-    text = q
+    options: dict[str, JsonValue] = {}
     clauses: list[JsonValue] = []
     if exact:
         clauses.append(_term(*exact))
@@ -190,17 +216,14 @@ def build_query(
                 }
             )
         else:
-            # Only title.exact keeps stop words, so a title of nothing else needs it here.
-            fields = _MATCH if (text := _content(q)) else _SCORE
-            text = text or q
-            required = "1"
             if estimated_words(q) >= 8:
-                # Probably a whole title: a field needs all but one word, so correct the others.
-                text, required = _content(fixed) or q, "-1"
-            elif fixes:
-                # A rare word can also be a name, so keep it next to the correction.
-                text = " ".join([text, *fixes.values()])
-            clauses.append(_best_field(text, fields, required))
+                # Probably a whole title: a field may miss one word and one of each corrected pair.
+                options["minimum_should_match"] = str(-1 - len(added))
+            elif fixes is not None and not added:
+                options = {"fuzziness": "AUTO", "prefix_length": 1, "max_expansions": 25}
+            # title.exact repeats most of title. Without it the store can skip weak papers, but
+            # only it can find a title of nothing but stop words.
+            clauses.append(_best_field(q, added, exact=not _without(_STOP, q), options=options))
         if not any(c.isspace() for c in q):
             for kind in dict.fromkeys(_PREFIXES.values()):
                 if kind not in ("DOI", "corpusid"):
@@ -212,11 +235,13 @@ def build_query(
     order: dict[str, JsonValue] = {}
     if request.sort == "relevance" and request.flow == "paper" and not exact:
         # Scoring every match by phrase and citations takes seconds on common words, so only each
-        # shard's best matches get it. Many titles tie on one word: citations need more of them.
-        end = request.offset + request.limit
-        window = 10_000 if len(q.split()) == 1 or end > 1_000 else 1_000
-        phrase: JsonValue = {"match_phrase": {"title": {"query": fixed, "boost": 8}}}
-        scored: JsonValue = {"bool": {"should": [_best_field(text, _SCORE), phrase, *clauses[1:]]}}
+        # shard's best matches get it.
+        phrases: list[JsonValue] = [
+            {"match_phrase": {"title": {"query": title, "boost": 8}}}
+            for title in dict.fromkeys((q, fixed))
+        ]
+        text = _best_field(q, added, exact=True, options=options)
+        scored: JsonValue = {"bool": {"should": [text, *phrases, *clauses[1:]]}}
         prior: JsonValue = {
             "function_score": {
                 "script_score": {"script": {"source": _CITATION_PRIOR}},
@@ -224,8 +249,8 @@ def build_query(
             }
         }
         order["rescore"] = [
-            _rescore(window, "total", scored, keep=0),
-            _rescore(window, "multiply", prior),
+            _rescore("total", scored, keep=0),
+            _rescore("multiply", prior),
         ]
     else:
         sort: JsonValue = {"_score": "desc"}

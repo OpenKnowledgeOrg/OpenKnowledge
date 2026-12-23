@@ -115,8 +115,9 @@ def routes(config: Settings) -> APIRouter:
                     page = reply.page(query, interpretation)
                 except ValidationError:
                     raise Problem(503, "upstream_unavailable") from None
-                # Search once more when the first reply corrects the spelling.
-                if fixes is not None or not (fixes := reply.fixes()):
+                # A likely misspelling, or no match at all, is worth one more search.
+                nothing = interpretation == "paper" and not page.meta.total
+                if fixes is not None or not ((fixes := reply.fixes()) or nothing):
                     return reply, page
 
     @router.post("/papers")

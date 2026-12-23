@@ -84,6 +84,12 @@ async def search_client(origin: str) -> AsyncGenerator[httpx.AsyncClient]:
                 yield client
 
 
+def words(body: dict[str, Any]) -> dict[str, Any]:
+    """What a paper search looks for in each field."""
+    queries = body["query"]["bool"]["should"][0]["dis_max"]["queries"]
+    return {field: match for query in queries for field, match in query["match"].items()}
+
+
 async def check_indexed_search(origin: str, index: str) -> None:
     """Exercise both services on the real base index created by test_search_e2e."""
     async with search_client(origin) as client:
@@ -91,7 +97,7 @@ async def check_indexed_search(origin: str, index: str) -> None:
             ("doi:10.1000/example.1", "DOI"),
             ("https://arxiv.org/abs/2609.00001", "ArXiv"),
             ("https://pubmed.ncbi.nlm.nih.gov/41486930/", "PubMed"),
-            ("synthetic", "paper"),
+            ("synthetci", "paper"),
         ):
             result = await client.post(PAPERS, json={"q": q})
             page = result.raise_for_status().json()
@@ -219,13 +225,14 @@ async def test_search(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCapture
         assert result.status_code == 200
         first, second = received
         assert first["suggest"]["spelling"]["text"] == "Tset the papr"
-        assert first["query"]["bool"]["should"][0]["multi_match"]["query"] == "Tset papr"
         assert "suggest" not in second
-        assert second["query"]["bool"]["should"][0]["multi_match"]["query"] == "Tset papr test"
+        assert words(first)["title"]["query"] == "Tset the papr"
+        assert words(second)["title"]["query"] == "Tset the papr test"
         scored = second["rescore"][0]["query"]["rescore_query"]["bool"]["should"]
-        assert scored[1]["match_phrase"]["title"]["query"] == "test the papr"
-        # A whole title needs all but one word in a field, so there it replaces the word.
-        await client.post(PAPERS, json={"q": "Tset a paper on one two three four"})
-        match = received[-1]["query"]["bool"]["should"][0]["multi_match"]
-        assert match["query"] == "test paper one two three four"
-        assert match["minimum_should_match"] == "-1"
+        phrases = [clause["match_phrase"]["title"]["query"] for clause in scored[1:]]
+        assert phrases == ["Tset the papr", "test the papr"]
+        # A whole title may miss one word, and one of each pair of a word and its correction.
+        await client.post(PAPERS, json={"q": "How does tset work on one two three four"})
+        title = words(received[-1])["title"]
+        assert title["query"] == "tset work on one two three four test"
+        assert title["minimum_should_match"] == "-2"
