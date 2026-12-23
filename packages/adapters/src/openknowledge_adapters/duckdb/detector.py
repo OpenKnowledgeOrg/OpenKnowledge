@@ -35,6 +35,8 @@ from itertools import islice
 from typing import Any, cast
 
 import duckdb
+import pyarrow as pa
+from duckdb.func import ARROW
 
 from openknowledge_adapters.duckdb.export_guard import verify_export
 from openknowledge_core.duplicates import rules
@@ -2188,6 +2190,31 @@ def infer_version_subtype(
     return "reprint"
 
 
+def _near_title(a: str, b: str) -> bool:
+    """Exact shortcut for rules.ngram_distance(a, b) < 0.10 on character 4-grams."""
+    if a == b:
+        return True
+    if len(a) > len(b):
+        a, b = b, a
+    short, long = len(a) - 3, len(b) - 3
+    if short <= 0 or 10 * (long - short) >= short + long:
+        return False
+
+    # L1 distance starts at the length gap. Each unmatched gram on the shorter
+    # side adds two. Consume each occurrence once so repeated grams count.
+    diff = long - short
+    counts = collections.Counter([b[i : i + 4] for i in range(long)])
+    for i in range(short):
+        gram = a[i : i + 4]
+        if remaining := counts.get(gram):
+            counts[gram] = remaining - 1
+        else:
+            diff += 2
+            if 10 * diff >= short + long:
+                return False
+    return True
+
+
 def p5_title_match(
     tn_a: str,
     tn_b: str,
@@ -2197,12 +2224,34 @@ def p5_title_match(
     notice_b: bool,
 ) -> bool:
     """P5 title gate: near-identical titles, or a notice and its target's base title."""
-    return rules.ngram_distance(tn_a, tn_b) < 0.10 or (
+    return _near_title(tn_a, tn_b) or (
         notice_a != notice_b
         and len(base_a) >= 25
         and len(base_b) >= 25
-        and rules.ngram_distance(base_a, base_b) < 0.10
+        and _near_title(base_a, base_b)
     )
+
+
+# DuckDB inspects annotations at runtime. Arrow's scalar generics are stub-only.
+type _Titles = pa.ChunkedArray[pa.StringScalar]
+type _Notices = pa.ChunkedArray[pa.BooleanScalar]
+
+
+def _p5_title_matches(
+    tn_a: _Titles,
+    tn_b: _Titles,
+    base_a: _Titles,
+    base_b: _Titles,
+    notice_a: _Notices,
+    notice_b: _Notices,
+) -> list[bool]:
+    """Cross the DuckDB/Python boundary once per vector instead of once per pair."""
+    columns = (tn_a, tn_b, base_a, base_b, notice_a, notice_b)
+    # DuckDB's default null handling excludes null inputs before calling the UDF.
+    rows = zip(*(col.to_pylist() for col in columns), strict=True)
+    return [
+        p5_title_match(*row) for row in cast(Iterable[tuple[str, str, str, str, bool, bool]], rows)
+    ]
 
 
 def _drop_p5_title_misses(con: duckdb.DuckDBPyConnection) -> int:
@@ -2213,9 +2262,10 @@ def _drop_p5_title_misses(con: duckdb.DuckDBPyConnection) -> int:
         pass
     con.create_function(  # pyright: ignore[reportUnknownMemberType]
         "p5_title_match",
-        p5_title_match,
+        _p5_title_matches,
         ["VARCHAR", "VARCHAR", "VARCHAR", "VARCHAR", "BOOLEAN", "BOOLEAN"],
         "BOOLEAN",
+        type=ARROW,
         side_effects=False,
     )
     con.execute("""

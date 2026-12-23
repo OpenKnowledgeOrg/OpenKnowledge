@@ -37,7 +37,7 @@ from openknowledge_adapters.duckdb import (
     verify_export,
 )
 from openknowledge_adapters.duckdb import detector as duckdb_detector
-from openknowledge_core.duplicates import publish_service
+from openknowledge_core.duplicates import publish_service, rules
 from openknowledge_core.duplicates.errors import DetectionMemoryError, DetectionRefused
 from openknowledge_core.duplicates.models import DetectOptions
 from openknowledge_core.duplicates.quality_gate import final_sample
@@ -717,6 +717,38 @@ def test_batched_load_and_memory_guard_helpers(
         assert bound >= len(pairs) == 1
         with pytest.raises(MemoryBudgetError):
             stage_papers(db, tmp_path, MemoryGuard(10))
+
+
+def test_p5_title_gate_matches_multiset_distance() -> None:
+    for left, right in [
+        ("", ""),
+        ("字", "字a"),
+        ("a" * 21, "a" * 25),  # length gap exactly 10%
+        ("a" * 22, "a" * 26),
+        ("a" * 42 + "b", "a" * 38 + "b" * 5),  # equal lengths, exactly 10%
+        ("文" * 43 + "本", "文" * 39 + "本" * 5),
+        ("abab" * 10, "baba" * 10),
+        ("a" * 36 + "b" * 3, "a" * 41),  # length gap and unmatched grams only fail together
+    ]:
+        expected = rules.ngram_distance(left, right) < 0.10
+        for a, b in [(left, right), (right, left)]:
+            assert duckdb_detector.p5_title_match(a, b, a, b, False, False) == expected
+
+
+def test_p5_arrow_filter_preserves_notices_and_other_passes() -> None:
+    with duckdb.connect() as con:
+        con.execute("""
+            CREATE TABLE papers_norm AS SELECT * FROM (VALUES
+                (1, 'erratum to a sufficiently long article', 'a sufficiently long article', true),
+                (2, 'a sufficiently long article', 'a sufficiently long article', false),
+                (3, 'a completely unrelated title', 'a completely unrelated title', false)
+            ) p(corpusid, tn, tn_base, is_notice);
+            CREATE TEMP TABLE candidates AS SELECT * FROM (VALUES
+                (1, 2, 16), (1, 3, 16), (2, 3, 17)
+            ) c(cid_a, cid_b, mask)
+        """)
+        assert duckdb_detector._drop_p5_title_misses(con) == 1  # pyright: ignore[reportPrivateUsage]
+        assert con.execute("FROM candidates ORDER BY cid_a").fetchall() == [(1, 2, 16), (2, 3, 17)]
 
 
 def test_shared_work_metadata_uses_hashable_owner_lookup(tmp_path: Path) -> None:

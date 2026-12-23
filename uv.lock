@@ -2509,6 +2509,7 @@ duckdb = [
     { name = "duckdb" },
     { name = "google-crc32c" },
     { name = "numpy" },
+    { name = "pyarrow" },
 ]
 encoder-cpu = [
     { name = "huggingface-hub" },
@@ -2550,7 +2551,7 @@ dev = [
 requires-dist = [
     { name = "aiohttp", marker = "extra == 'batch'", specifier = ">=3.12,<4" },
     { name = "aiohttp", marker = "extra == 'gcs'", specifier = ">=3.12,<4" },
-    { name = "duckdb", marker = "extra == 'duckdb'", specifier = ">=1.1,<2" },
+    { name = "duckdb", marker = "extra == 'duckdb'", specifier = ">=1.4.1,<2" },
     { name = "gcloud-aio-auth", marker = "extra == 'batch'", specifier = ">=5.4.4,<6" },
     { name = "gcloud-aio-auth", marker = "extra == 'gcs'", specifier = ">=5.4.4,<6" },
     { name = "gcloud-aio-storage", marker = "extra == 'gcs'", specifier = ">=9.6,<10" },
@@ -2569,6 +2570,7 @@ requires-dist = [
     { name = "openknowledge-core", editable = "packages/core" },
     { name = "opensearch-py", extras = ["async"], marker = "extra == 'opensearch'", specifier = ">=3.2.0,<4" },
     { name = "pyarrow", marker = "extra == 'clickhouse'", specifier = ">=26.0.1,<27" },
+    { name = "pyarrow", marker = "extra == 'duckdb'", specifier = ">=26.0.1,<27" },
     { name = "pydantic", specifier = ">=2.11,<3" },
     { name = "torch", marker = "extra == 'encoder-cpu'", specifier = "==2.14.1", index = "https://download.pytorch.org/whl/cpu", conflict = { package = "openknowledge-adapters", extra = "encoder-cpu" } },
     { name = "torch", marker = "extra == 'encoder-gpu'", specifier = "==2.14.1", index = "https://download.pytorch.org/whl/cu126", conflict = { package = "openknowledge-adapters", extra = "encoder-gpu" } },
