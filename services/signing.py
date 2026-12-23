@@ -50,6 +50,9 @@ class SigningKeys:
         self._loaded = monotonic()
 
     async def _key(self, kid: str) -> jwt.PyJWK:
+        # Nobody waits for keys that another request is loading while the known one is still good.
+        if self._lock.locked() and kid in self._keys and monotonic() - self._loaded < self._max_age:
+            return self._keys[kid]
         async with self._lock:
             age = monotonic() - self._loaded
             due = age >= (_REFRESH_SECONDS if kid in self._keys else _UNKNOWN_SECONDS)

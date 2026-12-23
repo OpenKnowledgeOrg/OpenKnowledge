@@ -812,11 +812,21 @@ async def test_known_keys_outlive_an_outage_of_the_key_list(
     hosted: Hosted, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await hosted.sign_in()
-    hosted.workos.trouble[CLIENT] = httpx.Response(500)
-    for seconds, status in ((400, 404), (4000, 503)):
-        monkeypatch.setattr("services.signing.monotonic", partial(later, seconds))
-        assert (await hosted.browser.get(PAPER)).status_code == status
-    assert SESSION_COOKIE in hosted.browser.cookies
+    workos.trouble[CLIENT] = httpx.Response(500)
+    workos.calls.clear()
+    workos.reachable.clear()
+    monkeypatch.setattr("services.signing.monotonic", partial(later, 400))
+    async with asyncio.timeout(1):
+        loading = asyncio.create_task(browser.get(PAPER))
+        await asyncio.wait({loading}, timeout=0.2)
+        assert workos.calls == [CLIENT]
+        # Only the request that loads the keys waits for WorkOS.
+        assert (await browser.get(PAPER)).status_code == 404
+        workos.reachable.set()
+        assert (await loading).status_code == 404
+    monkeypatch.setattr("services.signing.monotonic", partial(later, 4000))
+    assert (await browser.get(PAPER)).status_code == 503
+    assert SESSION_COOKIE in browser.cookies
 
 
 async def test_public_search_leaves_accounts_alone(
