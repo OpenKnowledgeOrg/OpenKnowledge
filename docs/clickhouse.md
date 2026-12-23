@@ -257,9 +257,10 @@ it is.
 
 The control VM streams each `occurrences.parquet` that `success.json` names into
 `s2orc_citation_contexts_staging`, checks its SHA-256 and the pairs per file, then swaps the copy in with
-`EXCHANGE TABLES`. A load therefore replaces the whole table: a failed one leaves the live table as it
-was, a rerun starts over, and a join older than the one the table holds is refused. The control VM's
-service account needs to read the join's folder.
+`EXCHANGE TABLES`. A load therefore replaces the whole table: one that fails before the swap leaves the
+live table as it was, a rerun starts over, and a join older than the one the table holds is refused. If
+the swap or the drop of the old copy after it reports an error, the new sentences may already be live;
+a rerun is safe either way. The control VM's service account needs to read the join's folder.
 
 ## Serving, diffs and lineage
 

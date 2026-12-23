@@ -7,10 +7,10 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, NonNegativeInt, ValidationError
+from pydantic import BaseModel, ConfigDict, NonNegativeInt, PositiveInt, ValidationError
 
 from openknowledge_contracts.datasets import ReleaseId
-from openknowledge_contracts.manifests import ObjectPath, ObjectRef, Producer, Sha256Hex
+from openknowledge_contracts.manifests import ObjectName, ObjectPath, ObjectRef, Producer, Sha256Hex
 from openknowledge_core.ingestion.commands import LoadS2orcContexts, LoadS2orcContextsResult
 from openknowledge_core.ingestion.errors import (
     BaseRefused,
@@ -39,8 +39,8 @@ class _Inputs(_Document):
 
 
 class _File(_Document):
-    name: str
-    generation: int
+    name: ObjectName
+    generation: PositiveInt
     sha256: Sha256Hex
 
 
@@ -81,8 +81,8 @@ class S2orcContextsLoad:
     async def load(self, command: LoadS2orcContexts) -> LoadS2orcContextsResult:
         """Fill an empty staging copy, check it against the join's own counts, then swap it in.
 
-        The live table changes only in that swap, so a failed load leaves it as it was and a
-        rerun starts over.
+        The live table changes only in that swap, so a load that fails before it leaves the table
+        as it was. A rerun starts over.
         """
         inputs = await self._document(command, "inputs.json", _Inputs)
         success = await self._document(command, "success.json", _Success)
@@ -168,7 +168,7 @@ class S2orcContextsLoad:
 
 
 def _occurrences(command: LoadS2orcContexts, result: _Bucket) -> tuple[ObjectRef, Sha256Hex]:
-    folder = f"{command.prefix}/data/{result.bucket}/"
+    folder = f"{ObjectPath.under(command.bucket, command.prefix, 'data', str(result.bucket)).name}/"
     found = [
         file
         for file in result.files
