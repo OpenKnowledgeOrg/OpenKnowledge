@@ -162,8 +162,8 @@ invitation. The team manages people in the WorkOS dashboard, in the environment 
 - **Remove:** withdraw any other open invitation that the person could use, then delete the user.
   The app signs them out when their access token runs out, after at most the 5 minutes set in the
   dashboard.
-- **Cut off at once:** remove the person as above, and only then delete their account row. In the
-  other order, a new sign-in creates the row again.
+- **Cut off at once:** remove the person as above, wait 30 seconds, and only then delete their account
+  row. In the other order, or without the wait, a sign-in that is still running creates the row again.
 
   ```sql
   SET ROLE app_owner;
