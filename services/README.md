@@ -80,12 +80,12 @@ stays usable until its access token runs out.
 | --- | --- |
 | `401 signed_out` | No session, or a clear refusal by WorkOS. The cookie is removed |
 | `403 account_pending`, `403 account_revoked` | Signed in, but the account is not active |
-| `503 accounts_unavailable` | WorkOS or Postgres cannot answer. The cookie stays |
+| `503 accounts_unavailable` | WorkOS or Postgres cannot answer, WorkOS sent an unusable token, or there are too many [account requests](#limits). The cookie stays |
 
 `GET /api/v1/session` always answers and calls it `unavailable` in the last case. The log names the
 kind of error, and for a sign-in the account ID, but never an address, token or WorkOS ID.
-Logout removes the cookie first and sends the browser to the hosted logout even if WorkOS did not
-answer.
+Logout always removes the cookie and sends the browser to the hosted logout, even if WorkOS did not
+answer or was not asked because of a limit.
 
 Login needs no single instance, but the [limits](#limits) count within one process. Run **one app
 instance with one worker** until they are shared.
@@ -100,11 +100,12 @@ instance with one worker** until they are shared.
 | `OK_DATABASE_NAME` | `openknowledge` unless set |
 
 The service account needs the roles Cloud SQL Client and Cloud SQL Instance User. The app
-connects on the first use and starts without a database.
+connects on the first use and starts without a database. An account check ends after 6 seconds.
+If the connection breaks at that moment, giving it up can take 4.5 seconds more.
 
 A new account is `pending`. It becomes `active` when its verified address has an open invite, or
 when an operator decides so. Only the WorkOS user identifies an account. An address never links
-two of them.
+two of them. An unverified address is marked as such and never replaces a verified one.
 
 The schema is in `migrations/postgres`, for [goose](https://github.com/pressly/goose). Before the
 first migration, run this once as `postgres` in the database:
@@ -119,9 +120,14 @@ REVOKE CONNECT ON DATABASE openknowledge FROM PUBLIC;
 GRANT CONNECT ON DATABASE openknowledge TO app_owner, app_runtime, app_operator;
 ```
 
+The `REVOKE` cuts off every role that only had `CONNECT` through `PUBLIC`. Prefect and MLflow use
+other databases and are not affected.
+
 Then make the app's database user a member of `app_runtime` only. `app_operator` is for the people
-who invite and approve. Migrate as `app_owner` before the deployment that needs it, with
-`GOOSE_DBSTRING` holding the connection and `options='-c role=app_owner'`:
+who invite and approve. The database itself records who did, in `status_by` and `created_by`, so
+each of them needs a database user of their own. Whoever migrates must be a member of `app_owner`.
+Migrate before the deployment that needs it, with `GOOSE_DBSTRING` holding the connection and
+`options='-c role=app_owner'`:
 
 ```sh
 GOOSE_DRIVER=postgres goose -dir migrations/postgres -table app.goose_db_version up
@@ -164,8 +170,13 @@ Receiving a search body has its own slots, so slow senders never take search slo
 documents only the `Full` mode of [Request Body Buffering](https://developers.cloudflare.com/rules/configuration-rules/settings/#request-body-buffering)
 as holding a request back until its body is complete, and that is not the default. Searches and
 paper pages together run or wait with at most 25 requests per client, 48 for two clients and 64
-in total. With a Cloud Run concurrency of 40, two clients can therefore fill the instance. Session
-checks run before these limits and are not counted.
+in total. With a Cloud Run concurrency of 40, two clients can therefore fill the instance.
+
+Account checks, sign-in callbacks and logouts have limits of their own, per WorkOS session or, for
+callbacks, per client address. At most 6 run and 16 wait, so they never take more than 22 places of
+the instance, and one session holds at most 10. One session can also cause 20 calls to WorkOS at
+once and then 10 a minute. Beyond these limits a check answers `503 accounts_unavailable` instead of
+`429`, and a callback ends in `/?sign_in=unavailable`.
 
 The limits also apply to signed-in and dev use. Every `429` carries `Retry-After` in
 seconds. A request keeps its slot until the search service has answered or timed out, even if

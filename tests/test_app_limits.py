@@ -6,7 +6,18 @@ from collections.abc import Callable
 
 import pytest
 
-from services.app.limits import DETAIL, LOGIN, SEARCH, SEARCH_BODY, Bounds, Limiter, Rate, Work
+from services.app.limits import (
+    ACCOUNT,
+    DETAIL,
+    LOGIN,
+    RENEWAL,
+    SEARCH,
+    SEARCH_BODY,
+    Bounds,
+    Limiter,
+    Rate,
+    Work,
+)
 from services.problem import RateLimited
 
 
@@ -35,15 +46,18 @@ def requests(
 
 
 def test_policies() -> None:
-    assert [(p.per_minute, p.burst) for p in (SEARCH, DETAIL, LOGIN)] == [
+    assert [(p.per_minute, p.burst) for p in (SEARCH, DETAIL, LOGIN, ACCOUNT, RENEWAL)] == [
         (120, 30),
         (240, 60),
         (40, 20),
+        (360, 90),
+        (10, 20),
     ]
-    assert [(p.slots, p.slots_per_client) for p in (SEARCH, DETAIL, SEARCH_BODY)] == [
+    assert [(p.slots, p.slots_per_client) for p in (SEARCH, DETAIL, SEARCH_BODY, ACCOUNT)] == [
         (3, 2),
         (1, 1),
         (12, 4),
+        (6, 4),
     ]
 
 

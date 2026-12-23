@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
 from openknowledge_contracts.api import (
+    MAX_SEARCH_BODY,
     READ_SECONDS,
     Paper,
     PaperDetail,
@@ -115,9 +116,10 @@ async def test_every_api_route_needs_the_edge_secret(
     for step in ("papers.require_origin", "papers.identify"):
         monkeypatch.setattr(f"services.app.{step}", too_early)
     monkeypatch.setattr(Sessions, "_origin", too_early)
-    monkeypatch.setattr(logger, "handlers", [caplog.handler])
     with_login(monkeypatch)
     app = web()
+    # Only now, because the app sets the log level if nothing handles its log yet.
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
     routes = [
         (method, path.replace("{paper_id}", "42"))
         for path, methods in app.openapi()["paths"].items()
@@ -257,6 +259,9 @@ async def test_sessions_and_sender(monkeypatch: pytest.MonkeyPatch) -> None:
         assert limited.status_code == 429 and limited.headers["retry-after"] == "1"
         mapped = await c.post(PAPERS, json=query, headers=sender("::ffff:192.0.2.1"))
         assert mapped.status_code == 429
+        long = {"q": "x" * MAX_SEARCH_BODY}
+        large = await c.post(PAPERS, json=long, headers=sender("192.0.2.2"))
+        assert large.status_code == 413
 
         for _ in range(LOGIN.burst - 1):
             assert (await c.get(SIGN_IN, headers=sender("192.0.2.1"))).status_code == 303
