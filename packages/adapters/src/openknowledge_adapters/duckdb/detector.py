@@ -145,10 +145,11 @@ def _fetch_one(
     sql: str,
     params: Sequence[Any] | None = None,
 ) -> tuple[Any, ...]:
-    row = (con.execute(sql, list(params)) if params is not None else con.execute(sql)).fetchone()
-    if row is None:
+    # fetchone() would leave the result open, and DuckDB 2 then refuses create_function().
+    rows = (con.execute(sql, list(params)) if params is not None else con.execute(sql)).fetchall()
+    if len(rows) != 1:
         raise RuntimeError(f"Expected a single row from DuckDB query: {sql[:120]}")
-    return row
+    return rows[0]
 
 
 def _fetch_int(
@@ -2268,20 +2269,22 @@ def _drop_p5_title_misses(con: duckdb.DuckDBPyConnection) -> int:
         type=ARROW,
         side_effects=False,
     )
+    # Store the verdict: as a WHERE filter, DuckDB 2 runs it inside the join on tiny batches.
     con.execute("""
-        CREATE OR REPLACE TEMP TABLE p5_title_misses AS
-        SELECT c.cid_a, c.cid_b FROM candidates c
+        CREATE OR REPLACE TEMP TABLE p5_title_checks AS
+        SELECT c.cid_a, c.cid_b,
+               p5_title_match(a.tn, b.tn, a.tn_base, b.tn_base, a.is_notice, b.is_notice) AS ok
+        FROM candidates c
         JOIN papers_norm a ON a.corpusid = c.cid_a
         JOIN papers_norm b ON b.corpusid = c.cid_b
         WHERE c.mask = 16
-          AND NOT p5_title_match(a.tn, b.tn, a.tn_base, b.tn_base, a.is_notice, b.is_notice)
     """)
     con.execute(
-        "DELETE FROM candidates c USING p5_title_misses m "
-        "WHERE c.cid_a = m.cid_a AND c.cid_b = m.cid_b"
+        "DELETE FROM candidates c USING p5_title_checks t "
+        "WHERE NOT t.ok AND c.cid_a = t.cid_a AND c.cid_b = t.cid_b"
     )
-    dropped = _fetch_int(con, "SELECT count(*) FROM p5_title_misses")
-    con.execute("DROP TABLE p5_title_misses")
+    dropped = _fetch_int(con, "SELECT count(*) FROM p5_title_checks WHERE NOT ok")
+    con.execute("DROP TABLE p5_title_checks")
     return dropped
 
 
