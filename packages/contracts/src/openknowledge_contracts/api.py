@@ -188,10 +188,6 @@ class LoginRequest(BaseModel):
     invitation_token: str | None = Field(default=None, min_length=1, max_length=512, repr=False)
 
 
-class LogoutRequest(BaseModel, extra="forbid"):
-    pass
-
-
 class LogoutResponse(BaseModel):
     redirect_url: str
 

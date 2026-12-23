@@ -84,8 +84,8 @@ stays usable until its access token runs out.
 
 `GET /api/v1/session` always answers and calls it `unavailable` in the last case. The log names the
 kind of error, and for a sign-in the account ID, but never an address, token or WorkOS ID.
-Logout always removes the cookie and sends the browser to the hosted logout, even if WorkOS did not
-answer or was not asked because of a limit.
+Logout ignores its body, always removes the cookie and sends the browser to the hosted logout, even
+if WorkOS did not answer or was not asked because of a limit.
 
 Login needs no single instance, but the [limits](#limits) count within one process. Run **one app
 instance with one worker** until they are shared.
@@ -174,11 +174,20 @@ as holding a request back until its body is complete, and that is not the defaul
 paper pages together run or wait with at most 25 requests per client, 48 for two clients and 64
 in total. With a Cloud Run concurrency of 40, two clients can therefore fill the instance.
 
-Account checks, sign-in callbacks and logouts have limits of their own, per WorkOS session or, for
-callbacks, per client address. At most 6 run and 16 wait, so they never take more than 22 places of
-the instance, and one session holds at most 10. One session can also cause 20 calls to WorkOS at
-once and then 10 a minute. Beyond these limits a check answers `503 accounts_unavailable` instead of
-`429`, and a callback ends in `/?sign_in=unavailable`.
+Account requests have places of their own, separate for each thing they wait for, so a WorkOS that
+hangs or a flood of callbacks never stops people whose access token is still valid. A request uses
+one kind of place only, and together they never take more than 24 places of the instance.
+
+| Kind | Run | Wait | Counted per |
+| --- | --- | --- | --- |
+| Checks of a valid token, which need only Postgres | 4 | 2 | person, at most 3 running |
+| Renewals and logouts, which wait for WorkOS | 4 | 6 | person |
+| Sign-in callbacks | 4 | 4 | client address |
+
+One session can cause 20 renewals at once and then 10 a minute, and apart from these 5 calls that end
+it at WorkOS. Beyond these limits a check answers `503 accounts_unavailable` instead of `429`, a
+logout skips WorkOS, and a callback ends in `/?sign_in=unavailable`. Many addresses together can
+still keep others from signing in, which only limits at the public edge can prevent.
 
 The limits also apply to signed-in and dev use. Every `429` carries `Retry-After` in
 seconds. A request keeps its slot until the search service has answered or timed out, even if

@@ -1,10 +1,10 @@
 """Sign-in, sessions and accounts, with a fake WorkOS and a real Postgres."""
 
 import asyncio
+import os
 import secrets
 import threading
 from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -22,15 +22,16 @@ from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.engine.interfaces import DBAPIConnection
 from sqlalchemy.exc import DBAPIError
+from workos.session import seal_data
 
 from openknowledge_contracts.api import PaperLookup
 from services.app.ingress import CLIENT_IP_HEADER, EDGE_SECRET_HEADER
-from services.app.limits import ACCOUNT, RENEWAL, Bounds, Limiter
+from services.app.limits import RENEWAL, RENEWALS, SIGN_INS, SIGN_OUT, Limiter, Places
 from services.app.main import create_app
 from services.app.settings import Settings
 from services.app.user.accounts import Accounts
 from services.app.user.database import CloudSQL, pool
-from services.app.user.identity import Person
+from services.app.user.identity import Grant, Person
 from services.observability import logger
 from tests.accounts import (
     CLIENT,
@@ -141,7 +142,7 @@ async def test_explicit_dev_login(monkeypatch: pytest.MonkeyPatch) -> None:
         create_app()
 
 
-async def test_logout_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_logout_never_waits_for_a_body(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OK_APP_MODE", "dev")
     origin = "http://127.0.0.1:8110"
     headers = {"Origin": origin, "Content-Type": "application/json"}
@@ -163,8 +164,8 @@ async def test_logout_stream(monkeypatch: pytest.MonkeyPatch) -> None:
         denied = await c.post(LOGOUT, headers=headers, content=body())
         assert denied.status_code == 403 and chunks == 0
         headers["X-CSRF-Token"] = token
-        large = await c.post(LOGOUT, headers=headers, content=body())
-        assert large.status_code == 413 and chunks == 2
+        signed_out = await c.post(LOGOUT, headers=headers, content=body())
+        assert signed_out.status_code == 200 and chunks == 0
 
 
 def client(app: FastAPI) -> httpx.AsyncClient:
@@ -579,7 +580,6 @@ async def test_an_invite_admits_one_verified_address_once(hosted: Hosted) -> Non
         await accounts.close()
 
 
-async def test_database_roles_have_only_their_rights(hosted: Hosted) -> None:
 async def test_an_address_that_can_mislead_gets_no_account(hosted: Hosted) -> None:
     await hosted.database.invite("kim@example.org")
     # Hidden letters, one that looks like "i", and two that many locales lower to "i" and "k".
@@ -592,6 +592,7 @@ async def test_an_address_that_can_mislead_gets_no_account(hosted: Hosted) -> No
     assert await hosted.database.run("TABLE app.accounts") == []
 
 
+async def test_database_roles_have_only_their_rights(hosted: Hosted) -> None:
     await hosted.sign_in()
     engines = {role: connect(role) for role in (RUNTIME, OPERATOR)}
 
@@ -646,7 +647,6 @@ async def test_an_address_that_can_mislead_gets_no_account(hosted: Hosted) -> No
         assert await deciders() == [OPERATOR]
         await run(RUNTIME, "UPDATE app.accounts SET status_by = 'x'")
         assert await deciders() == [RUNTIME]
-        await run(OPERATOR, "DELETE FROM app.accounts")
         # Functions that somebody puts before the built-in ones have no effect.
         admin = connect()
         async with admin.connect() as connection:
@@ -660,6 +660,7 @@ async def test_an_address_that_can_mislead_gets_no_account(hosted: Hosted) -> No
             decided = await connection.execute(text("SELECT max(status_at) FROM app.accounts"))
             assert decided.scalar_one() > datetime.now(UTC) - timedelta(minutes=1)
         await admin.dispose()
+        await run(OPERATOR, "DELETE FROM app.accounts")
         # The accepted invite went with its account.
         left = await hosted.database.run("SELECT email FROM app.invites")
         assert [invite.email for invite in left] == ["new@example.org"]
@@ -718,56 +719,115 @@ async def test_renewal_keeps_the_session(hosted: Hosted) -> None:
         assert SESSION_COOKIE not in browser.cookies
 
 
-async def test_account_requests_are_limited(
+async def test_calls_to_workos_are_limited_per_session(
     hosted: Hosted, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     workos = hosted.workos
     workos.lifetime = 0
     # The clock stands still, so budgets do not refill.
     monkeypatch.setattr("services.app.main.Limiter", partial(Limiter, clock=lambda: 0))
-    monkeypatch.setenv("OK_PUBLIC_SEARCH", "true")
-    cookies: list[str] = []
-    for _ in range(4):
-        await hosted.sign_in()
-        cookies.append(hosted.browser.cookies[SESSION_COOKIE])
-    app = create_app(connect=hosted.database.connect)
-
-    async with AsyncExitStack() as stack:
-        browsers = [await stack.enter_async_context(client(app)) for _ in cookies]
-        for browser, cookie in zip(browsers, cookies, strict=True):
-            browser.cookies.set(SESSION_COOKIE, cookie, domain="app.example")
-        browser = browsers[-1]
+    await hosted.sign_in()
+    cookie = hosted.browser.cookies[SESSION_COOKIE]
+    async with client(create_app(connect=hosted.database.connect)) as browser:
 
         async def session() -> dict[str, Any]:
             return (await browser.get(SESSION)).json()
 
+        browser.cookies.set(SESSION_COOKIE, cookie, domain="app.example")
         # Ten tabs that were opened at once after the token ran out.
         tabs = await asyncio.gather(*(session() for _ in range(10)))
         assert [tab["account"] for tab in tabs] == ["active"] * 10
         for _ in range(RENEWAL.burst - 10):
             assert (await session())["account"] == "active"
-        workos.calls.clear()
         spent = await session()
         assert spent["account"] == "unavailable" and SESSION_COOKIE in browser.cookies
-        csrf = {"X-CSRF-Token": spent["csrf_token"]}
-        signed_out = await browser.post(LOGOUT, json={}, headers=csrf)
-        assert "logout" in signed_out.json()["redirect_url"]
-        assert SESSION_COOKIE not in browser.cookies and workos.calls == []
 
-        # While WorkOS hangs, account requests take a limited number of places.
-        workos.reachable.clear()
-        waiting = [asyncio.create_task(b.get(SESSION)) for b in browsers[:3] for _ in range(20)]
-        refused, held = await asyncio.wait(waiting, timeout=1)
-        assert len(held) == ACCOUNT.slots + Bounds().waiting == 22
-        assert {task.result().json()["account"] for task in refused} == {"unavailable"}
-        assert (await browser.get(PAPER)).status_code == 404
-        busy = next(task for task in waiting[:20] if task in refused)
-        csrf = {"X-CSRF-Token": busy.result().json()["csrf_token"]}
-        signed_out = await browsers[0].post(LOGOUT, json={}, headers=csrf)
-        assert signed_out.status_code == 200 and SESSION_COOKIE not in browsers[0].cookies
-        workos.trouble["authenticate"] = httpx.Response(500)
-        workos.reachable.set()
+        # Renewals never use up what ends the session at WorkOS. After that, the cookie still goes.
+        csrf = {"X-CSRF-Token": spent["csrf_token"]}
+        for _ in range(SIGN_OUT.burst + 1):
+            browser.cookies.set(SESSION_COOKIE, cookie, domain="app.example")
+            signed_out = await browser.post(LOGOUT, json={}, headers=csrf)
+            assert "logout" in signed_out.json()["redirect_url"]
+            assert SESSION_COOKIE not in browser.cookies
+    assert workos.ended == ["session_1"] * SIGN_OUT.burst
+
+
+def expired(subject: str, session: int) -> dict[str, str]:
+    """The cookie of a session that needs a renewal."""
+    grant = Grant(
+        subject=subject,
+        sid=f"session_{session}",
+        expires=0,
+        access_token="",
+        refresh_token="refresh-1",
+    )
+    return {
+        "Cookie": f"{SESSION_COOKIE}={seal_data(grant.model_dump(), os.environ['OK_COOKIE_KEY'])}"
+    }
+
+
+@pytest.mark.parametrize("places", [SIGN_INS, RENEWALS], ids=["callbacks", "renewals"])
+async def test_waiting_for_workos_stops_neither_signed_in_people_nor_search(
+    hosted: Hosted, monkeypatch: pytest.MonkeyPatch, places: Places
+) -> None:
+    await hosted.sign_in()
+    params = await hosted.start()
+    login = {"Cookie": f"{LOGIN_COOKIE}={hosted.browser.cookies[LOGIN_COOKIE]}"}
+    monkeypatch.setenv("OK_PUBLIC_SEARCH", "true")
+    async with client(create_app(connect=hosted.database.connect)) as browser:
+        browser.cookies = hosted.browser.cookies
+        assert (await browser.get(SESSION)).json()["account"] == "active"
+        hosted.workos.reachable.clear()
+        if places is SIGN_INS:
+            # Anyone can replay one login cookie from many networks.
+            flood = [
+                browser.get(
+                    CALLBACK,
+                    params=params,
+                    headers={**login, CLIENT_IP_HEADER: f"2001:db8:0:{n:x}::1"},
+                )
+                for n in range(40)
+            ]
+        else:
+            flood = [browser.get(SESSION, headers=expired(f"user_{n}", n)) for n in range(40)]
+        waiting = [asyncio.create_task(request) for request in flood]
+        _, held = await asyncio.wait(waiting, timeout=0.5)
+        assert len(held) == places.slots + places.waiting
+        async with asyncio.timeout(1):
+            # Several tabs, whose token is still valid.
+            tabs = await asyncio.gather(*(browser.get(SESSION) for _ in range(5)))
+            assert {tab.json()["account"] for tab in tabs} == {"active"}
+            assert (await browser.get(PAPER)).status_code == 404
+        assert not any(task.done() for task in held)
+        hosted.workos.trouble["authenticate"] = httpx.Response(500)
+        hosted.workos.reachable.set()
         await asyncio.gather(*held)
+
+
+async def test_one_person_with_many_sessions_keeps_nobody_out(hosted: Hosted) -> None:
+    browser, workos = hosted.browser, hosted.workos
+    workos.reachable.clear()
+
+    def check(subject: str, session: int) -> asyncio.Task[httpx.Response]:
+        return asyncio.create_task(browser.get(SESSION, headers=expired(subject, session)))
+
+    greedy = [check("user_Greedy", n) for n in range(16)]
+    refused, held = await asyncio.wait(greedy, timeout=0.5)
+    answers = [task.result().json() for task in refused]
+    assert {answer["account"] for answer in answers} == {"unavailable"}
+    # A sign-out that gets no place still removes the cookie.
+    n = greedy.index(next(iter(refused)))
+    csrf = {"X-CSRF-Token": greedy[n].result().json()["csrf_token"]}
+    async with asyncio.timeout(1):
+        signed_out = await browser.post(LOGOUT, headers={**expired("user_Greedy", n), **csrf})
+    assert signed_out.status_code == 200 and "Max-Age=0" in signed_out.headers["set-cookie"]
+    # Somebody else takes the place of the greedy person's newest request.
+    other = check("user_Other", 99)
+    done, _ = await asyncio.wait([other, *held], timeout=0.5)
+    assert len(done) == 1 and other not in done
+    workos.trouble["authenticate"] = httpx.Response(500)
+    workos.reachable.set()
+    await asyncio.gather(other, *held)
 
 
 async def test_a_renewal_for_another_person_or_session_is_refused(hosted: Hosted) -> None:
@@ -811,6 +871,7 @@ async def test_a_new_signing_key_signs_nobody_out(
 async def test_known_keys_outlive_an_outage_of_the_key_list(
     hosted: Hosted, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    browser, workos = hosted.browser, hosted.workos
     await hosted.sign_in()
     workos.trouble[CLIENT] = httpx.Response(500)
     workos.calls.clear()

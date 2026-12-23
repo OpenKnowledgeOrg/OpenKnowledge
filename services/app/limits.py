@@ -26,21 +26,19 @@ class Rate:
 
 
 @dataclass(frozen=True, eq=False)
-class Work(Rate):
-    """A rate whose requests also occupy one of a few slots while they run."""
+class Places:
+    """How many requests of one kind run and wait. No kind takes the places of another."""
 
     slots: int
     slots_per_client: int
     wait_seconds: float
-
-
-@dataclass(frozen=True)
-class Bounds:
-    # Holds exactly as long as it exceeds the clients that can run or wait, under 90.
-    clients: int = 10_000
-    # For each kind of work, so that slow lookups never take the places of searches.
     waiting: int = 16
     waiting_per_client: int = 6
+
+
+@dataclass(frozen=True, eq=False)
+class Work(Places, Rate):
+    """A rate whose requests also occupy one of a few slots while they run."""
 
 
 # Outlasts search, so a slot becomes free only after its work in the store has ended.
@@ -72,26 +70,31 @@ SEARCH_BODY = Work(
     slots_per_client=4,
     wait_seconds=BODY_SECONDS,
 )
-# Session checks and sign-ins, which wait for WorkOS and Postgres. Running and waiting they take at
-# most 22 of the 40 requests of an instance, so the rest stays free for public search.
-ACCOUNT = Work(
-    # Without public search, every search and lookup needs a check.
-    per_minute=SEARCH.per_minute + DETAIL.per_minute,
-    burst=SEARCH.burst + DETAIL.burst,
-    slots=6,
-    slots_per_client=4,
-    wait_seconds=3,
-)
-# Calls to WorkOS for one session, whose limits all users share. A session needs one in 5 minutes,
-# but every tab that is open then makes its own.
+# Budgets of one session, so that a stolen cookie spends nothing of its owner's other sessions.
+# Without public search, every search and lookup needs a check.
+ACCOUNT = Rate(per_minute=SEARCH.per_minute + DETAIL.per_minute, burst=SEARCH.burst + DETAIL.burst)
+# Calls to WorkOS, whose limits all users share. A session needs one renewal in 5 minutes, but
+# every tab that is open then makes its own.
 RENEWAL = Rate(per_minute=10, burst=20)
+# Apart from renewals, so that these cannot use up what ends the session.
+SIGN_OUT = Rate(per_minute=5, burst=5)
+
+# Places for account requests, by what they wait for. Each request uses one kind only. Running and
+# waiting they take at most 24 of the 40 requests of an instance, which leaves 16 for search.
+# Checks of a valid token need only Postgres and take milliseconds, so a few are enough. Per person.
+CHECKS = Places(slots=4, slots_per_client=3, wait_seconds=3, waiting=2)
+# Renewals and sign-outs, which wait for WorkOS. Per person, enough for ten tabs at once.
+RENEWALS = Places(slots=4, slots_per_client=4, wait_seconds=3, waiting=6)
+# Callbacks, which anyone can send. Per address, and one can use them all: if WorkOS takes half a
+# second, ten people behind it can come back within two seconds, right after a start as well.
+SIGN_INS = Places(slots=4, slots_per_client=4, wait_seconds=3, waiting=4)
 
 
 @dataclass
 class _Pool:
     """Invariant: no client waits while it could run."""
 
-    work: Work
+    places: Places
     running: Counter[Hashable] = field(default_factory=Counter[Hashable])
     # A waiter ends with True once it has a slot, or with False if it lost its place.
     waiting: OrderedDict[Hashable, deque[Future[bool]]] = field(
@@ -100,8 +103,8 @@ class _Pool:
 
     def take(self, client: Hashable) -> bool:
         free = (
-            self.running.total() < self.work.slots
-            and self.running[client] < self.work.slots_per_client
+            self.running.total() < self.places.slots
+            and self.running[client] < self.places.slots_per_client
         )
         if free:
             self.running[client] += 1
@@ -151,14 +154,13 @@ class _Pool:
 class Limiter:
     """Refuse with RateLimited. Every method runs on the event loop of the app."""
 
-    def __init__(
-        self, *, bounds: Bounds | None = None, clock: Callable[[], float] = monotonic
-    ) -> None:
-        self._bounds = bounds or Bounds()
+    def __init__(self, *, clients: int = 10_000, clock: Callable[[], float] = monotonic) -> None:
+        # Holds exactly as long as it exceeds the clients that can run or wait, under 90.
+        self._clients = clients
         self._clock = clock
         # When each budget is full again, least recently seen client first.
         self._full_at: OrderedDict[Hashable, dict[Rate, float]] = OrderedDict()
-        self._pools: dict[Work, _Pool] = {}
+        self._pools: dict[Places, _Pool] = {}
 
     def spend(self, client: Hashable, rate: Rate) -> None:
         """Take one request from the client's budget."""
@@ -177,7 +179,13 @@ class Limiter:
     async def admit(self, client: Hashable, work: Work) -> AsyncGenerator[None]:
         """Spend one request, then hold a slot for the length of the block."""
         self.spend(client, work)
-        pool = self._pools.setdefault(work, _Pool(work))
+        async with self.hold(client, work):
+            yield
+
+    @asynccontextmanager
+    async def hold(self, client: Hashable, places: Places) -> AsyncGenerator[None]:
+        """Hold a slot for the length of the block."""
+        pool = self._pools.setdefault(places, _Pool(places))
         if not pool.take(client):
             await self._wait(client, pool)
         try:
@@ -187,16 +195,17 @@ class Limiter:
 
     async def _wait(self, client: Hashable, pool: _Pool) -> None:
         """Return with a slot, or raise without one."""
-        refused = RateLimited(ceil(pool.work.wait_seconds))
-        full = sum(map(len, pool.waiting.values())) >= self._bounds.waiting
-        if len(pool.waiting.get(client, ())) >= self._bounds.waiting_per_client or (
+        places = pool.places
+        refused = RateLimited(ceil(places.wait_seconds))
+        full = sum(map(len, pool.waiting.values())) >= places.waiting
+        if len(pool.waiting.get(client, ())) >= places.waiting_per_client or (
             full and not pool.displace(client)
         ):
             raise refused
         waiter = pool.enqueue(client)
         try:
             # Unlike wait_for, this never cancels the waiter, so its result stays readable.
-            await wait((waiter,), timeout=pool.work.wait_seconds)
+            await wait((waiter,), timeout=places.wait_seconds)
         except CancelledError:
             if pool.leave(client, waiter):
                 pool.release(client)
@@ -213,7 +222,7 @@ class Limiter:
             # Only running and waiting clients are skipped, so this looks at a few at most.
             oldest = next((c for c in self._full_at if not self._busy(c)), None)
             if oldest is None or (
-                len(self._full_at) < self._bounds.clients
+                len(self._full_at) < self._clients
                 and max(self._full_at[oldest].values(), default=now) > now
             ):
                 return

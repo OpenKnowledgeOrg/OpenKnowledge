@@ -28,7 +28,6 @@ from services.app.limits import (
     SEARCH,
     SEARCH_BODY,
     UPSTREAM_SECONDS,
-    Bounds,
     Limiter,
 )
 from services.app.main import create_app as web
@@ -162,7 +161,7 @@ async def test_slow_bodies_hold_few_places_and_no_search() -> None:
             return answer.status_code
 
         stalled = [asyncio.create_task(stall("192.0.2.1")) for _ in range(20)]
-        places = SEARCH_BODY.slots_per_client + Bounds().waiting_per_client
+        places = SEARCH_BODY.slots_per_client + SEARCH_BODY.waiting_per_client
         answers = asyncio.as_completed(stalled)
         assert [await next(answers) for _ in range(20 - places)] == [429] * (20 - places)
         # Without a search service, an admitted request ends in 503.

@@ -12,7 +12,7 @@ from workos import AsyncWorkOSClient, BadRequestError, NotFoundError
 # The package does not export it, although it documents these errors.
 from workos._errors import AuthenticationFlowError  # pyright: ignore[reportPrivateUsage]
 
-from services.app.limits import RENEWAL, Limiter
+from services.app.limits import RENEWAL, SIGN_OUT, Limiter
 from services.app.settings import Settings
 from services.app.user.identity import ATTEMPT_SECONDS, Attempt, Grant, Person
 from services.http import Problem
@@ -112,11 +112,10 @@ class WorkOS:
         person = Person(subject=claims.sub, email=user.email, email_verified=user.email_verified)
         return _grant(answer, claims), person
 
-    async def current(self, grant: Grant) -> Grant:
-        """Check the session's token, or renew the session if the token has run out."""
-        if grant.expires > time():
-            await self._verify(grant.access_token)
-            return grant
+    async def check(self, grant: Grant) -> None:
+        await self._verify(grant.access_token)
+
+    async def renew(self, grant: Grant) -> Grant:
         self._limiter.spend(grant.sid, RENEWAL)
         answer = await self._authenticate(
             self._users.authenticate_with_refresh_token(refresh_token=grant.refresh_token)
@@ -131,7 +130,7 @@ class WorkOS:
         return _grant(answer, claims)
 
     async def end(self, grant: Grant) -> None:
-        self._limiter.spend(grant.sid, RENEWAL)
+        self._limiter.spend(grant.sid, SIGN_OUT)
         # Not found means that it has ended. WorkOS documents no other answer for that.
         with suppress(NotFoundError):
             await self._users.revoke_session(session_id=grant.sid)

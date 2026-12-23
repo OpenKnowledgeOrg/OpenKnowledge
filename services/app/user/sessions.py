@@ -17,19 +17,18 @@ from pydantic import SecretStr
 from openknowledge_contracts.api import (
     AccountState,
     LoginRequest,
-    LogoutRequest,
     LogoutResponse,
     SessionResponse,
 )
 from services.app.ingress import identify, require_origin
-from services.app.limits import ACCOUNT, LOGIN, Limiter
+from services.app.limits import ACCOUNT, CHECKS, LOGIN, RENEWALS, SIGN_INS, Limiter, Places
 from services.app.settings import Settings
 from services.app.user.accounts import Accounts
 from services.app.user.cookies import LOGIN_COOKIE, Cookies
 from services.app.user.database import CloudSQL, Connect, pool
 from services.app.user.identity import Account, Grant
 from services.app.user.workos import WorkOS
-from services.http import Problem, RateLimited, read_json
+from services.http import Problem, RateLimited
 
 # For everything one request needs from WorkOS and Postgres.
 _CHECK_SECONDS = 6
@@ -97,10 +96,12 @@ class Sessions:
         return grant
 
     @asynccontextmanager
-    async def _checking(self, request: Request, client: Hashable) -> AsyncGenerator[None]:
+    async def _checking(
+        self, request: Request, places: Places, client: Hashable
+    ) -> AsyncGenerator[None]:
         """Turn every kind of trouble, and too many requests, into one 503. The log tells which."""
         try:
-            async with asyncio.timeout(_CHECK_SECONDS), self._limiter.admit(client, ACCOUNT):
+            async with asyncio.timeout(_CHECK_SECONDS), self._limiter.hold(client, places):
                 yield
         except Exception as error:
             cause = type(error).__name__
@@ -117,12 +118,17 @@ class Sessions:
         if not self._hosted:
             yield _DEV_ACCOUNT
             return
+        workos = self._hosted.workos
+        # Decided once. The check allows for the seconds that a token may then wait for its place.
+        valid = grant.expires > time()
         try:
-            async with self._checking(request, grant.sid):
-                current = await self._hosted.workos.current(grant)
-                if current is not grant:
-                    self.cookies.keep(request, current)
-                account = await self._hosted.accounts.find(current.subject)
+            async with self._checking(request, CHECKS if valid else RENEWALS, grant.subject):
+                self._limiter.spend(grant.sid, ACCOUNT)
+                if valid:
+                    await workos.check(grant)
+                else:
+                    self.cookies.keep(request, await workos.renew(grant))
+                account = await self._hosted.accounts.find(grant.subject)
                 if account is None:
                     raise Problem(401, "signed_out")
                 yield account
@@ -163,7 +169,7 @@ class Sessions:
         if "error" in request.query_params or not 0 < len(code) <= 2048:
             return _RETRY
         try:
-            async with self._checking(request, client):
+            async with self._checking(request, SIGN_INS, client):
                 grant, person = await hosted.workos.exchange(code, attempt.verifier)
                 account = await hosted.accounts.sign_in(person)
                 # Always a new cookie, so nobody continues in a session that was there before.
@@ -247,18 +253,18 @@ class Sessions:
             response.headers["location"] = await self._finish(request, self._hosted, response)
             return response
 
+        # Never reads the body, which says nothing, so that a slow sender cannot hold a request.
         @router.post("/auth/logout")
         async def logout(request: Request) -> LogoutResponse:
             grant = self._grant_to_change(request)
             try:
-                async with self._limiter.admit(grant.sid, ACCOUNT):
-                    await read_json(request, LogoutRequest, limit=64)
-                    if self._hosted:
-                        async with asyncio.timeout(_SIGN_OUT_SECONDS):
-                            await self._hosted.workos.end(grant)
+                if self._hosted:
+                    async with (
+                        self._limiter.hold(grant.subject, RENEWALS),
+                        asyncio.timeout(_SIGN_OUT_SECONDS),
+                    ):
+                        await self._hosted.workos.end(grant)
             except Exception as error:
-                if isinstance(error, Problem) and not isinstance(error, RateLimited):
-                    raise
                 # The page we send the browser to ends the session as well.
                 request.state.trouble = type(error).__name__
             self.cookies.drop(request)
