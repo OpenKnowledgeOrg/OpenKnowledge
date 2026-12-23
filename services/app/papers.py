@@ -19,7 +19,7 @@ from services.app.ingress import Client, identify, require_origin
 from services.app.limits import DETAIL, SEARCH, SEARCH_BODY, UPSTREAM_SECONDS, Limiter
 from services.app.settings import Settings
 from services.app.user.sessions import Sessions
-from services.http import Problem, fetch, read_json
+from services.http import Problem, connected, fetch, read_json
 from services.service_auth import authorization
 
 # How far anonymous visitors can page. The contract's window stays for signed-in use.
@@ -104,7 +104,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
             query = await read_json(request, SearchRequest, limit=MAX_SEARCH_BODY)
         if config.ok_public_search and query.offset + query.limit > PUBLIC_WINDOW:
             raise Problem(400, "invalid_parameter")
-        async with limiter.admit(client, SEARCH):
+        async with connected(request), limiter.admit(client, SEARCH):
             page = await read(request, "papers", SearchResponse, query)
         page.data = [visible(paper) for paper in page.data]
         following = page.meta.next_offset
@@ -116,7 +116,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
     async def detail(
         request: Request, client: Annotated[Client, Depends(admitted)], paper_id: CorpusId
     ) -> PaperDetail:
-        async with limiter.admit(client, DETAIL):
+        async with connected(request), limiter.admit(client, DETAIL):
             result = await read(request, f"papers/{paper_id}", PaperLookup)
         if result.data is None:
             raise Problem(404, "paper_not_found")

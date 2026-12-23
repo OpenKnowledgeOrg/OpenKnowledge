@@ -3,7 +3,8 @@
 import asyncio
 import re
 import ssl
-from collections.abc import Callable, Coroutine
+from collections.abc import AsyncGenerator, Callable, Coroutine
+from contextlib import asynccontextmanager
 from typing import Any, Self
 
 import httpx
@@ -24,7 +25,7 @@ from openknowledge_contracts.api import (
     SearchResponse,
 )
 from openknowledge_contracts.search.papers import PAPERS
-from services.http import Origin, Problem, RateLimited, fetch, read_json
+from services.http import Origin, Problem, RateLimited, connected, fetch, read_json
 from services.search.query import build_query, is_title
 from services.search.result import Reply, excerpt
 from services.service_auth import CallerSettings, require_caller
@@ -35,6 +36,9 @@ _STORE_SHARE = 0.8
 _SHORTEST_SECONDS = 2
 # Kept back from a second search, to still answer with what the first one found.
 _FALLBACK_SECONDS = 0.5
+# If a browser leaves, the app gives its slot to the next search at once, but the one here is free
+# only when the disconnect arrives.
+_HANDOVER_SECONDS = 1
 
 
 class Settings(CallerSettings):
@@ -95,6 +99,17 @@ def routes(config: Settings) -> APIRouter:
 
     router = APIRouter(route_class=_Bounded, dependencies=[Depends(authenticate)])
 
+    @asynccontextmanager
+    async def slot() -> AsyncGenerator[None]:
+        try:
+            await asyncio.wait_for(slots.acquire(), _HANDOVER_SECONDS)
+        except TimeoutError:
+            raise RateLimited() from None
+        try:
+            yield
+        finally:
+            slots.release()
+
     async def ask(
         query: SearchRequest,
         auth: httpx.BasicAuth,
@@ -111,8 +126,9 @@ def routes(config: Settings) -> APIRouter:
         request = httpx.Request(
             "POST",
             f"{config.opensearch_url}{PAPERS.name}/_search",
-            # With "false" the store reports its own timeout as a plain 500. Reply.page refuses
-            # every partial result.
+            # With "false" the store reports its own timeout as a plain 500. With "true" it marks
+            # the reply, except for a rare 500 time_exceeded_exception, which ends as 503.
+            # Reply.page refuses every partial result.
             params={"allow_partial_search_results": "true"},
             json=body | {"timeout": f"{left * _STORE_SHARE * 1000:.0f}ms"},
         )
@@ -132,13 +148,11 @@ def routes(config: Settings) -> APIRouter:
             or not config.opensearch_password
         ):
             raise Problem(503, "upstream_unavailable")
-        if slots.locked():
-            raise RateLimited()
         auth = httpx.BasicAuth(
             config.opensearch_username, config.opensearch_password.get_secret_value()
         )
         deadline: float = caller.state.deadline
-        async with slots:
+        async with connected(caller), slot():
             first = reply, page = await ask(query, auth, deadline, detail=detail)
             # A likely misspelling, or no match for a few words, is worth one more search.
             fixes = reply.fixes()

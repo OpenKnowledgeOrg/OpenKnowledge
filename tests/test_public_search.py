@@ -1,10 +1,14 @@
 """Anonymous search behind Cloudflare's client header."""
 
 import asyncio
+import json
+import logging
 import secrets
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from functools import partial
+from logging.handlers import QueueHandler
 
 import httpx
 import pytest
@@ -29,6 +33,7 @@ from services.app.limits import (
     SEARCH_BODY,
     UPSTREAM_SECONDS,
     Limiter,
+    Work,
 )
 from services.app.main import create_app as web
 from services.app.settings import Settings as AppSettings
@@ -71,8 +76,7 @@ async def browser() -> AsyncGenerator[httpx.AsyncClient]:
     headers = {"Host": "app.example", "X-Forwarded-Proto": "https", EDGE: EDGE_SECRET}
     async with (
         serving(web(), proxy=True) as url,
-        # Longer than a search waits for its turn.
-        httpx.AsyncClient(base_url=url, headers=headers, trust_env=False, timeout=10) as client,
+        httpx.AsyncClient(base_url=url, headers=headers, trust_env=False) as client,
     ):
         yield client
 
@@ -93,6 +97,17 @@ async def private(
             serving(search()) as url,
             httpx.AsyncClient(base_url=url, headers=headers, trust_env=False) as client,
         ):
+            yield client
+
+
+@asynccontextmanager
+async def chain(
+    monkeypatch: pytest.MonkeyPatch, store: FastAPI
+) -> AsyncGenerator[httpx.AsyncClient]:
+    """A browser in front of the app, the search service and the given store."""
+    async with private(monkeypatch, store) as service:
+        monkeypatch.setenv("OK_SEARCH_URL", str(service.base_url))
+        async with browser() as client:
             yield client
 
 
@@ -216,43 +231,93 @@ async def test_one_client_cannot_starve_another(monkeypatch: pytest.MonkeyPatch)
         shards = {"total": 1, "successful": 1, "failed": 0}
         return JSONResponse({"timed_out": False, "_shards": shards, "hits": hits})
 
-    monkeypatch.setenv("OK_SEARCH_TOKEN", secrets.token_urlsafe())
-    monkeypatch.setenv("OPENSEARCH_USERNAME", "test-reader")
-    monkeypatch.setenv("OPENSEARCH_PASSWORD", secrets.token_urlsafe())
-    async with asyncio.timeout(10), serving(store) as origin:
-        monkeypatch.setenv("OPENSEARCH_URL", origin)
-        async with serving(search()) as private:
-            monkeypatch.setenv("OK_SEARCH_URL", private)
-            async with browser() as c:
+    monkeypatch.setattr("services.app.papers.SEARCH", replace(SEARCH, wait_seconds=0.2))
+    async with asyncio.timeout(10), chain(monkeypatch, store) as c:
 
-                async def find(address: str, q: str = "x", offset: int = 0) -> httpx.Response:
-                    query = {"q": q, "offset": offset}
-                    return await c.post(PAPERS, json=query, headers=sender(address))
+        async def find(address: str, q: str = "x", offset: int = 0) -> httpx.Response:
+            query = {"q": q, "offset": offset}
+            return await c.post(PAPERS, json=query, headers=sender(address))
 
-                greedy = [asyncio.create_task(find("2001:db8:1:1::1", "slow")) for _ in range(2)]
-                for _ in greedy:
-                    await arrived.get()
-                # The browser leaves, but the store still works on both searches.
-                for task in greedy:
-                    task.cancel()
-                await asyncio.gather(*greedy, return_exceptions=True)
-                refused = await find("2001:db8:1:1:ffff::2")
-                assert refused.status_code == 429 and refused.headers["retry-after"] == "5"
-                for address in ("2001:db8:1:2::1", "::ffff:198.51.100.7"):
-                    assert (await find(address)).status_code == 200
-                # Once the store has failed them, the slots are free again.
-                finish.set()
-                assert (await find("2001:db8:1:1::1", "slow")).status_code == 503
-                assert (await find("2001:db8:1:1::1")).json()["meta"]["next_offset"] == 10
+        greedy = [asyncio.create_task(find("2001:db8:1:1::1", "slow")) for _ in range(2)]
+        for _ in greedy:
+            await arrived.get()
+        refused = await find("2001:db8:1:1:ffff::2")
+        assert refused.status_code == 429 and refused.headers["retry-after"] == "1"
+        for address in ("2001:db8:1:2::1", "::ffff:198.51.100.7"):
+            assert (await find(address)).status_code == 200
+        # Once the store has failed them, the slots are free again.
+        finish.set()
+        assert [(await task).status_code for task in greedy] == [503, 503]
+        assert (await find("2001:db8:1:1::1")).json()["meta"]["next_offset"] == 10
 
-                last = await find("198.51.100.7", offset=190)
-                assert last.json()["meta"]["next_offset"] is None
-                assert (await find("198.51.100.7", offset=191)).status_code == 400
-                # Public search must not open a development session on a deployment.
-                sign_in = await c.get(
-                    SIGN_IN, headers={**sender("198.51.100.7"), "Sec-Fetch-Site": "same-origin"}
-                )
-                assert sign_in.status_code == 403 and "set-cookie" not in sign_in.headers
+        last = await find("198.51.100.7", offset=190)
+        assert last.json()["meta"]["next_offset"] is None
+        assert (await find("198.51.100.7", offset=191)).status_code == 400
+        # Public search must not open a development session on a deployment.
+        sign_in = await c.get(
+            SIGN_IN, headers={**sender("198.51.100.7"), "Sec-Fetch-Site": "same-origin"}
+        )
+        assert sign_in.status_code == 403 and "set-cookie" not in sign_in.headers
+
+
+@pytest.mark.parametrize(
+    ("kind", "work", "found"), [("SEARCH", SEARCH, 200), ("DETAIL", DETAIL, 404)]
+)
+async def test_a_request_ends_with_its_browser(
+    monkeypatch: pytest.MonkeyPatch, kind: str, work: Work, found: int
+) -> None:
+    store = FastAPI()
+    arrived, left = asyncio.Queue[None](), asyncio.Queue[None]()
+    logged = asyncio.Queue[logging.LogRecord]()
+    slow = True
+
+    @store.post("/papers/_search")
+    async def read(request: Request) -> JSONResponse:
+        await request.body()
+        arrived.put_nowait(None)
+        if slow:
+            assert (await request.receive())["type"] == "http.disconnect"
+            left.put_nowait(None)
+        return JSONResponse(NOTHING)
+
+    async def abandon(*requests: asyncio.Task[httpx.Response]) -> None:
+        for request in requests:
+            request.cancel()
+        # The app logs each of them once it has let go of it.
+        ended = 0
+        while ended < len(requests):
+            record = await logged.get()
+            assert record.levelno == logging.INFO
+            event = json.loads(record.getMessage())
+            ended += (event["service"], event["error"]) == ("ok-app", "client_disconnected")
+
+    # One client fills search, and one more of its requests can wait.
+    monkeypatch.setattr(f"services.app.papers.{kind}", replace(work, waiting_per_client=1))
+    monkeypatch.setattr("services.search.papers.CONCURRENT_READS", work.slots_per_client)
+    async with asyncio.timeout(10), chain(monkeypatch, store) as c:
+        monkeypatch.setattr(logger, "handlers", [QueueHandler(logged)])
+        c.headers.update(sender("192.0.2.1"))
+
+        def ask() -> asyncio.Task[httpx.Response]:
+            if kind == "SEARCH":
+                return asyncio.create_task(c.post(PAPERS, json={"q": "x"}))
+            return asyncio.create_task(c.get(PAPERS + "/42"))
+
+        running = [ask() for _ in range(work.slots_per_client)]
+        for _ in running:
+            await arrived.get()
+        for _ in range(2):
+            # The second round fails if the request abandoned in the first one kept its place.
+            [refused], [waiting] = await asyncio.wait((ask(), ask()), return_when="FIRST_COMPLETED")
+            assert (await refused).status_code == 429
+            await abandon(waiting)
+        assert arrived.empty()
+
+        slow = False
+        await abandon(*running)
+        assert (await ask()).status_code == found
+        for _ in running:
+            await left.get()
 
 
 async def test_sessions_and_sender(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -311,6 +376,7 @@ async def test_a_waiting_lookup_gets_its_turn(monkeypatch: pytest.MonkeyPatch) -
         return PaperLookup(data=None).model_dump_json().encode()
 
     monkeypatch.setattr("services.app.papers.fetch", upstream)
+    monkeypatch.setattr("services.app.papers.SEARCH", replace(SEARCH, wait_seconds=0.1))
     monkeypatch.setenv("OK_SEARCH_URL", "https://search.example")
     monkeypatch.setenv("OK_SEARCH_TOKEN", secrets.token_urlsafe())
     async with asyncio.timeout(10), browser() as c:
@@ -321,8 +387,8 @@ async def test_a_waiting_lookup_gets_its_turn(monkeypatch: pytest.MonkeyPatch) -
         first = look_up("192.0.2.1")
         await arrived.get()
         second = look_up("192.0.2.2")
-        # Longer than a search waits. The one slot stays taken meanwhile.
-        done, _ = await asyncio.wait((second,), timeout=SEARCH.wait_seconds + 0.5)
+        # Longer than a search waits here. The one slot stays taken meanwhile.
+        done, _ = await asyncio.wait((second,), timeout=0.5)
         assert not done and arrived.empty()
         finish.set()
         assert [(await task).status_code for task in (first, second)] == [404, 404]
@@ -367,6 +433,7 @@ async def test_a_second_search_gets_the_time_left(
         "suggest": {"spelling": [{"text": "tset", "options": [option]}]},
     }
     allowed: list[int] = []
+    again = asyncio.Event()
 
     @store.post("/papers/_search")
     async def read(request: Request) -> JSONResponse:
@@ -375,6 +442,7 @@ async def test_a_second_search_gets_the_time_left(
         if "suggest" in body:
             await asyncio.sleep(0.3)
         else:  # The second search never ends.
+            again.set()
             assert (await request.receive())["type"] == "http.disconnect"
         return JSONResponse(first_reply if "tset" in str(body) else NOTHING)
 
@@ -390,7 +458,13 @@ async def test_a_second_search_gets_the_time_left(
             assert len(allowed) == searches
         first, second = allowed
         assert 0 < second <= first - 240 and first <= 1600
-        # The only slot is free again. A whole title is searched once.
+        # The only slot is free again, also once the caller leaves during the second search.
+        monkeypatch.setattr("services.search.papers.READ_SECONDS", READ_SECONDS)
+        again.clear()
+        abandoned = asyncio.create_task(c.post("/v1/papers", json={"q": "tset"}))
+        await again.wait()
+        abandoned.cancel()
+        # A whole title is searched once.
         title = await c.post("/v1/papers", json={"q": "one two three four five six seven eight"})
         assert title.status_code == 200
 

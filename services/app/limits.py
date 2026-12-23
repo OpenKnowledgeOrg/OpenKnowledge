@@ -41,7 +41,8 @@ class Work(Places, Rate):
     """A rate whose requests also occupy one of a few slots while they run."""
 
 
-# Outlasts search, so a slot becomes free only after its work in the store has ended.
+# Outlasts search, so a slot becomes free only after its work in the store has ended. If the
+# browser leaves, both end early.
 UPSTREAM_SECONDS = READ_SECONDS + 2
 
 # One sign-in spends two, so ten people behind one address can start together.
@@ -81,8 +82,8 @@ RENEWAL = Rate(per_minute=10, burst=20)
 SIGN_OUT = Rate(per_minute=5, burst=5)
 
 # Places for account requests, by what they wait for. Each request uses one kind only. Running and
-# waiting they take at most 30 of the 40 requests of an instance, which leaves 10 for search. Only
-# the first part of a sign-out, which writes to Postgres, runs outside of them.
+# waiting they take at most 30 of the 100 requests of an instance, and searches and paper pages 64.
+# Only the first part of a sign-out, which writes to Postgres, runs outside of them.
 # Checks of a valid token need only Postgres and take milliseconds. Per person, enough for ten tabs
 # at once, and one person never runs them all.
 CHECKS = Places(slots=4, slots_per_client=3, wait_seconds=3, waiting=8, waiting_per_client=7)
