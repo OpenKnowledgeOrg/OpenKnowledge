@@ -102,7 +102,7 @@ async def read_json[T: BaseModel](request: Request, model: type[T], *, limit: in
 async def fetch(
     request: httpx.Request,
     *,
-    seconds: int,
+    seconds: float,
     internal: bool = False,
     auth: httpx.Auth | None = None,
     tls: ssl.SSLContext | None = None,

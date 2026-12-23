@@ -29,6 +29,13 @@ from services.search.query import build_query, is_title
 from services.search.result import Reply, excerpt
 from services.service_auth import CallerSettings, require_caller
 
+# Of the time left, the store may use this share, so that it gives up first and says so.
+_STORE_SHARE = 0.8
+# With less time left, another search has no real chance.
+_SHORTEST_SECONDS = 2
+# Kept back from a second search, to still answer with what the first one found.
+_FALLBACK_SECONDS = 0.5
+
 
 class Settings(CallerSettings):
     opensearch_url: Origin | None = None
@@ -67,7 +74,8 @@ class _Bounded(APIRoute):
 
         async def bounded(request: Request) -> Response:
             try:
-                async with asyncio.timeout(READ_SECONDS):
+                async with asyncio.timeout(READ_SECONDS) as limit:
+                    request.state.deadline = limit.when()
                     return await handle(request)
             except TimeoutError:
                 raise Problem(504, "upstream_timeout") from None
@@ -87,7 +95,37 @@ def routes(config: Settings) -> APIRouter:
 
     router = APIRouter(route_class=_Bounded, dependencies=[Depends(authenticate)])
 
-    async def read(query: SearchRequest, *, detail: bool = False) -> tuple[Reply, SearchResponse]:
+    async def ask(
+        query: SearchRequest,
+        auth: httpx.BasicAuth,
+        deadline: float,
+        *,
+        detail: bool = False,
+        fixes: dict[str, str] | None = None,
+    ) -> tuple[Reply, SearchResponse]:
+        """Search the store once. Any failure is a Problem."""
+        left = deadline - asyncio.get_running_loop().time()
+        if left < _SHORTEST_SECONDS:
+            raise Problem(504, "upstream_timeout")
+        interpretation, body = build_query(query, detail=detail, fixes=fixes)
+        request = httpx.Request(
+            "POST",
+            f"{config.opensearch_url}{PAPERS.name}/_search",
+            # With "false" the store reports its own timeout as a plain 500. Reply.page refuses
+            # every partial result.
+            params={"allow_partial_search_results": "true"},
+            json=body | {"timeout": f"{left * _STORE_SHARE * 1000:.0f}ms"},
+        )
+        payload = await fetch(request, seconds=left, auth=auth, tls=tls)
+        try:
+            reply = Reply.model_validate_json(payload, strict=True)
+            return reply, reply.page(query, interpretation)
+        except ValidationError:
+            raise Problem(503, "upstream_unavailable") from None
+
+    async def read(
+        caller: Request, query: SearchRequest, *, detail: bool = False
+    ) -> tuple[Reply, SearchResponse]:
         if (
             not config.opensearch_url
             or not config.opensearch_username
@@ -99,38 +137,35 @@ def routes(config: Settings) -> APIRouter:
         auth = httpx.BasicAuth(
             config.opensearch_username, config.opensearch_password.get_secret_value()
         )
+        deadline: float = caller.state.deadline
         async with slots:
-            fixes: dict[str, str] | None = None
-            while True:
-                interpretation, body = build_query(query, detail=detail, fixes=fixes)
-                request = httpx.Request(
-                    "POST",
-                    f"{config.opensearch_url}{PAPERS.name}/_search",
-                    params={"allow_partial_search_results": "false"},
-                    json=body,
-                )
-                payload = await fetch(request, seconds=READ_SECONDS, auth=auth, tls=tls)
-                try:
-                    reply = Reply.model_validate_json(payload, strict=True)
-                    page = reply.page(query, interpretation)
-                except ValidationError:
-                    raise Problem(503, "upstream_unavailable") from None
-                # A likely misspelling, or no match for a few words, is worth one more search.
-                nothing = (
-                    interpretation == "paper" and not page.meta.total and not is_title(query.q)
-                )
-                if fixes is not None or not ((fixes := reply.fixes()) or nothing):
-                    return reply, page
+            first = reply, page = await ask(query, auth, deadline, detail=detail)
+            # A likely misspelling, or no match for a few words, is worth one more search.
+            fixes = reply.fixes()
+            nothing = (
+                page.meta.interpretation == "paper"
+                and not page.meta.total
+                and not is_title(query.q)
+            )
+            if not fixes and not nothing:
+                return first
+            if not page.data:
+                return await ask(query, auth, deadline, fixes=fixes)
+            try:
+                return await ask(query, auth, deadline - _FALLBACK_SECONDS, fixes=fixes)
+            except Problem:
+                return first
 
     @router.post("/papers")
     async def papers(request: Request) -> SearchResponse:
         query = await read_json(request, SearchRequest, limit=MAX_SEARCH_BODY)
-        _, page = await read(query)
+        _, page = await read(request, query)
         return page
 
     @router.get("/papers/{paper_id}")
-    async def detail(paper_id: CorpusId) -> PaperLookup:
-        reply, page = await read(SearchRequest(q=f"corpusid:{paper_id}", limit=1), detail=True)
+    async def detail(request: Request, paper_id: CorpusId) -> PaperLookup:
+        query = SearchRequest(q=f"corpusid:{paper_id}", limit=1)
+        reply, page = await read(request, query, detail=True)
         if page.meta.total_relation != "eq" or page.meta.total != len(page.data):
             raise Problem(503, "upstream_unavailable")
         if not page.data:

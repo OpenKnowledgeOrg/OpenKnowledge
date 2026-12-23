@@ -236,6 +236,11 @@ the browser is gone. That service stops first, after `READ_SECONDS`, and closing
 cancels the work in OpenSearch. The limits count within one process, so they need the single
 instance and worker described above.
 
+A search has `READ_SECONDS` in total. If it finds nothing or notices a likely misspelling, it looks
+once more in the time left, on the same slot. If that second search fails or has too little time, the
+answer is what the first one found. If that was nothing, it is an error such as
+`504 upstream_timeout`, never an empty result.
+
 Still open before switching this on: the public edge with its own limits and the cost of
 common-word searches under load. `OK_PUBLIC_ABSTRACTS` also waits for a legal check.
 

@@ -59,7 +59,8 @@ SEARCH = Work(
     burst=30,
     slots=CONCURRENT_READS - DETAIL.slots,
     slots_per_client=2,
-    wait_seconds=1.5,
+    # Outlasts most searches, so a short burst waits for its turn.
+    wait_seconds=5,
 )
 # Receiving a search. A slow sender holds one of these slots and never one for searching, and
 # broken bodies count too. One client gets few, but a few clients can take all of them.

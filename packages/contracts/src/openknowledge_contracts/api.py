@@ -28,7 +28,7 @@ MAX_SEARCH_BODY = 8192
 # Reads that search runs at once. It refuses more, so the app shares these out.
 CONCURRENT_READS = 4
 # Search ends every read, with its work in the store, within this time.
-READ_SECONDS = 6
+READ_SECONDS = 15
 
 # Written without spaces, so the tokenizer keeps a run whole but starts a term where it meets
 # another script.

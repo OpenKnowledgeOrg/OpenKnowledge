@@ -10,7 +10,7 @@ import httpx
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from pydantic import ValidationError
+from pydantic import JsonValue, ValidationError
 
 from openknowledge_contracts.api import (
     MAX_SEARCH_BODY,
@@ -44,6 +44,12 @@ SIGN_IN = "/api/v1/auth/login"
 SENDER = "CF-Connecting-IP"
 EDGE = "X-OK-Edge-Secret"
 EDGE_SECRET = secrets.token_urlsafe(32)
+# The store's answer when no paper matches.
+NOTHING: dict[str, JsonValue] = {
+    "timed_out": False,
+    "_shards": {"total": 1, "successful": 1, "failed": 0},
+    "hits": {"total": {"relation": "eq", "value": 0}, "hits": []},
+}
 
 
 @pytest.fixture(autouse=True)
@@ -65,9 +71,29 @@ async def browser() -> AsyncGenerator[httpx.AsyncClient]:
     headers = {"Host": "app.example", "X-Forwarded-Proto": "https", EDGE: EDGE_SECRET}
     async with (
         serving(web(), proxy=True) as url,
-        httpx.AsyncClient(base_url=url, headers=headers, trust_env=False) as client,
+        # Longer than a search waits for its turn.
+        httpx.AsyncClient(base_url=url, headers=headers, trust_env=False, timeout=10) as client,
     ):
         yield client
+
+
+@asynccontextmanager
+async def private(
+    monkeypatch: pytest.MonkeyPatch, store: FastAPI
+) -> AsyncGenerator[httpx.AsyncClient]:
+    """The app's place in front of the search service and the given store."""
+    token = secrets.token_urlsafe()
+    monkeypatch.setenv("OK_SEARCH_TOKEN", token)
+    monkeypatch.setenv("OPENSEARCH_USERNAME", "test-reader")
+    monkeypatch.setenv("OPENSEARCH_PASSWORD", secrets.token_urlsafe())
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    async with serving(store) as origin:
+        monkeypatch.setenv("OPENSEARCH_URL", origin)
+        async with (
+            serving(search()) as url,
+            httpx.AsyncClient(base_url=url, headers=headers, trust_env=False) as client,
+        ):
+            yield client
 
 
 def sender(address: str) -> dict[str, str]:
@@ -211,7 +237,7 @@ async def test_one_client_cannot_starve_another(monkeypatch: pytest.MonkeyPatch)
                     task.cancel()
                 await asyncio.gather(*greedy, return_exceptions=True)
                 refused = await find("2001:db8:1:1:ffff::2")
-                assert refused.status_code == 429 and refused.headers["retry-after"] == "2"
+                assert refused.status_code == 429 and refused.headers["retry-after"] == "5"
                 for address in ("2001:db8:1:2::1", "::ffff:198.51.100.7"):
                     assert (await find(address)).status_code == 200
                 # Once the store has failed them, the slots are free again.
@@ -319,22 +345,54 @@ async def test_search_ends_before_the_app_gives_up(monkeypatch: pytest.MonkeyPat
         await asyncio.sleep(5)
 
     monkeypatch.setattr("services.search.papers.READ_SECONDS", 0.2)
-    token = secrets.token_urlsafe()
-    monkeypatch.setenv("OK_SEARCH_TOKEN", token)
-    monkeypatch.setenv("OPENSEARCH_USERNAME", "test-reader")
-    monkeypatch.setenv("OPENSEARCH_PASSWORD", secrets.token_urlsafe())
-    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-    async with asyncio.timeout(10), serving(store) as origin:
-        monkeypatch.setenv("OPENSEARCH_URL", origin)
-        async with (
-            serving(search()) as url,
-            httpx.AsyncClient(base_url=url, headers=headers, trust_env=False) as c,
-        ):
-            # The deadline covers more than the store: here the body never ends.
-            assert (await c.post("/v1/papers", content=stalled())).status_code == 504
-            assert (await c.get("/v1/papers/42")).status_code == 504
-            async with asyncio.timeout(1):
-                await left.wait()
+    monkeypatch.setattr("services.search.papers._SHORTEST_SECONDS", 0)
+    async with asyncio.timeout(10), private(monkeypatch, store) as c:
+        # The deadline covers more than the store: here the body never ends.
+        assert (await c.post("/v1/papers", content=stalled())).status_code == 504
+        assert (await c.get("/v1/papers/42")).status_code == 504
+        async with asyncio.timeout(1):
+            await left.wait()
+
+
+@pytest.mark.parametrize(("found", "status"), [(["42"], 200), ([], 504)])
+async def test_a_second_search_gets_the_time_left(
+    monkeypatch: pytest.MonkeyPatch, found: list[str], status: int
+) -> None:
+    store = FastAPI()
+    hits = [{"_index": "papers-test", "fields": {"paper": [{"corpusid": i}]}} for i in found]
+    option = {"text": "test", "score": 0.8}
+    first_reply: dict[str, object] = {
+        **NOTHING,
+        "hits": {"total": {"relation": "eq", "value": len(hits)}, "hits": [*hits]},
+        "suggest": {"spelling": [{"text": "tset", "options": [option]}]},
+    }
+    allowed: list[int] = []
+
+    @store.post("/papers/_search")
+    async def read(request: Request) -> JSONResponse:
+        body = await request.json()
+        allowed.append(int(body["timeout"].removesuffix("ms")))
+        if "suggest" in body:
+            await asyncio.sleep(0.3)
+        else:  # The second search never ends.
+            assert (await request.receive())["type"] == "http.disconnect"
+        return JSONResponse(first_reply if "tset" in str(body) else NOTHING)
+
+    monkeypatch.setattr("services.search.papers.CONCURRENT_READS", 1)
+    monkeypatch.setattr("services.search.papers.READ_SECONDS", 2)
+    async with asyncio.timeout(10), private(monkeypatch, store) as c:
+        for shortest, searches in ((1.8, 1), (0, 2)):
+            monkeypatch.setattr("services.search.papers._SHORTEST_SECONDS", shortest)
+            allowed.clear()
+            late = await c.post("/v1/papers", json={"q": "tset"})
+            assert late.status_code == status
+            assert [paper["id"] for paper in late.json().get("data", [])] == found
+            assert len(allowed) == searches
+        first, second = allowed
+        assert 0 < second <= first - 240 and first <= 1600
+        # The only slot is free again. A whole title is searched once.
+        title = await c.post("/v1/papers", json={"q": "one two three four five six seven eight"})
+        assert title.status_code == 200
 
 
 @pytest.mark.parametrize("shown", [False, True])

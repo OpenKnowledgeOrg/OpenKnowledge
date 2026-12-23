@@ -139,7 +139,7 @@ async def test_search(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCapture
     async def read(request: Request) -> JSONResponse:
         assert request.headers["authorization"].startswith("Basic ")
         assert "cookie" not in request.headers
-        assert request.query_params["allow_partial_search_results"] == "false"
+        assert request.url.query == "allow_partial_search_results=true"
         received.append(await request.json())
         return JSONResponse(reply)
 
@@ -204,12 +204,19 @@ async def test_search(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCapture
             {"term": {"isopenaccess": False}},
         ]
 
-        for key, code in [("terminated_early", 503), ("timed_out", 504)]:
-            reply[key] = True
-            error = await client.post(PAPERS, json={"q": "tset paper"})
+        failed = {"total": 2, "successful": 1, "failed": 1}
+        changes: list[tuple[dict[str, Any], int]] = [
+            ({"terminated_early": True}, 503),
+            ({"timed_out": True}, 504),
+            ({"timed_out": True, "_shards": failed}, 503),
+        ]
+        for change, code in changes:
+            with monkeypatch.context() as patch:
+                for key, value in change.items():
+                    patch.setitem(reply, key, value)
+                error = await client.post(PAPERS, json={"q": "tset paper"})
             assert error.status_code == code and "Test paper" not in error.text
             assert error.headers["content-type"] == "application/problem+json"
-            reply[key] = False
 
         # A likely misspelling is searched again with the correction added.
         option = {"text": "test", "score": 0.8, "freq": 1000}
