@@ -178,7 +178,7 @@ type LoginMode = Literal["disabled", "dev", "workos"]
 
 
 # What a browser may know about its account. "unavailable": it could not be checked right now.
-type AccountState = Literal["anonymous", "pending", "active", "revoked", "unavailable"]
+type AccountState = Literal["anonymous", "active", "unavailable"]
 
 
 class LoginRequest(BaseModel):
@@ -196,7 +196,7 @@ class SessionResponse(BaseModel):
     mode: LoginMode
     # Search and paper pages work without login.
     public_search: bool
-    # There is a session, whatever the state of its account.
+    # There is a session, even if its account could not be checked.
     authenticated: bool
     account: AccountState
     # Show the introduction, until POST /introduction closes it.

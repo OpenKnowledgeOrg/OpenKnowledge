@@ -29,14 +29,11 @@ from services.app.ingress import CLIENT_IP_HEADER, EDGE_SECRET_HEADER
 from services.app.limits import RENEWAL, RENEWALS, SIGN_INS, SIGN_OUT, Limiter, Places
 from services.app.main import create_app
 from services.app.settings import Settings
-from services.app.user.accounts import Accounts
 from services.app.user.database import CloudSQL, pool
-from services.app.user.identity import Grant, Person
+from services.app.user.identity import Grant
 from services.observability import logger
 from tests.accounts import (
     CLIENT,
-    ISSUER,
-    OPERATOR,
     ORIGIN,
     RUNTIME,
     Database,
@@ -218,7 +215,7 @@ def assert_hosted_sign_out(target: str, sid: str) -> None:
 
 @pytest.fixture
 async def hosted(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Hosted]:
-    """The app with login, one invited person and a search service that knows no paper."""
+    """The app with login and a search service that knows no paper."""
     settings = login_settings()
     for name, value in settings.items():
         monkeypatch.setenv(name, value)
@@ -236,13 +233,12 @@ async def hosted(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Hosted]:
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", answer)
     monkeypatch.setattr("services.app.papers.fetch", no_paper)
     async with accounts_database() as database:
-        await database.invite(workos.email)
         app = create_app(connect=database.connect)
         async with app.router.lifespan_context(app), client(app) as browser:
             yield Hosted(app, browser, workos, database)
 
 
-async def test_an_invited_person_signs_in_and_out(
+async def test_a_person_signs_in_and_out(
     hosted: Hosted, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setattr(logger, "handlers", [caplog.handler])
@@ -337,27 +333,23 @@ async def test_a_sign_in_never_continues_a_session_that_was_signed_out(
 ) -> None:
     monkeypatch.setattr(logger, "handlers", [caplog.handler])
     browser, workos, database = hosted.browser, hosted.workos, hosted.database
-    workos.subject, workos.email = "user_Waiting", "waiting@example.org"
     await hosted.sign_in()
     workos.trouble["revoke"] = httpx.ReadTimeout("slow")
     assert (await browser.post(LOGOUT, headers=await hosted.csrf())).status_code == 200
-    await database.invite(workos.email)
-
-    async def stored() -> list[Any]:
-        return [*await database.run("TABLE app.accounts"), *await database.run("TABLE app.invites")]
-
-    before = await stored()
+    before = await database.run("TABLE app.accounts")
     # WorkOS never heard of the sign-out, so it goes on with the same session.
     workos.claims = {"sid": "session_1"}
     assert_hosted_sign_out(await hosted.sign_in(), "session_1")
     assert SESSION_COOKIE not in browser.cookies and LOGIN_COOKIE not in browser.cookies
-    assert await stored() == before
+    assert await database.run("TABLE app.accounts") == before
     assert '"outcome":"signed_out","account":null' in caplog.messages[-1]
 
     # That page ended it.
     workos.claims = {}
     assert await hosted.sign_in() == "/"
     assert (await hosted.session())["account"] == "active"
+    (account,) = await database.run("TABLE app.accounts")
+    assert account.signed_in_at > before[0].signed_in_at
 
 
 async def test_a_renewal_that_ends_after_the_sign_out_gives_no_access(hosted: Hosted) -> None:
@@ -436,11 +428,13 @@ async def test_a_planted_session_is_replaced(hosted: Hosted) -> None:
     await hosted.sign_in()
     planted = hosted.browser.cookies[SESSION_COOKIE]
     csrf = await hosted.csrf()
-    hosted.workos.subject, hosted.workos.email = "user_Victim", "victim@example.org"
+    # Tells the two accounts apart: only the planted one has closed its introduction.
+    assert (await hosted.browser.post(INTRODUCTION, headers=csrf)).status_code == 204
+    hosted.workos.subject = "user_Victim"
     await hosted.sign_in()
     assert hosted.browser.cookies[SESSION_COOKIE] != planted
-    assert (await hosted.session())["account"] == "pending"
     assert await hosted.csrf() != csrf
+    assert (await hosted.session())["introduction"]
 
 
 async def test_a_cookie_only_works_unchanged_and_in_its_place(hosted: Hosted) -> None:
@@ -493,27 +487,6 @@ async def test_a_session_too_large_for_a_cookie_is_an_outage(hosted: Hosted) -> 
     hosted.workos.claims = {"extra": "x" * 3000}
     assert await hosted.sign_in() == "/?sign_in=unavailable"
     assert SESSION_COOKIE not in hosted.browser.cookies
-
-
-async def test_a_decision_counts_from_the_next_request(hosted: Hosted) -> None:
-    browser, workos, database = hosted.browser, hosted.workos, hosted.database
-    workos.subject, workos.email = "user_Waiting", "waiting@example.org"
-    assert await hosted.sign_in() == "/"
-    for status, code in (("pending", 403), ("active", 404), ("revoked", 403)):
-        if status != "pending":
-            await database.set_status(workos.subject, status)
-        answer = await browser.get(PAPER)
-        assert answer.status_code == code
-        assert (await hosted.session())["account"] == status
-    assert answer.json()["code"] == "account_revoked"
-    # An invite does not undo a revocation.
-    await database.invite(workos.email)
-    assert await hosted.sign_in() == "/"
-    assert await database.status(workos.subject) == "revoked"
-
-    await database.run("DELETE FROM app.accounts")
-    assert (await browser.get(PAPER)).status_code == 401
-    assert SESSION_COOKIE not in browser.cookies
 
 
 async def test_without_the_database_nobody_gets_in_or_loses_the_session(
@@ -632,168 +605,26 @@ async def test_a_slow_identity_service_does_not_stop_the_app(
     await sql.close()
 
 
-async def test_an_invite_admits_one_verified_address_once(hosted: Hosted) -> None:
-    database = hosted.database
-    await database.invite("expired@example.org", days=-1)
-    await database.invite("withdrawn@example.org", withdrawn=True)
-    engine = pool(database.connect)
-    accounts = Accounts(engine, ISSUER)
-
-    async def sign_in(subject: str, email: str, verified: bool = True) -> str:
-        person = Person(subject=subject, email=email, email_verified=verified)
-        account = await accounts.sign_in(person, "session_1")
-        assert account
-        return account.status
-
-    try:
-        assert await sign_in("user_A", "invited@example.org", verified=False) == "pending"
-        assert await sign_in("user_B", "expired@example.org") == "pending"
-        assert await sign_in("user_C", "withdrawn@example.org") == "pending"
-        both = await asyncio.gather(
-            sign_in("user_D", "Invited@example.org"), sign_in("user_E", " invited@example.org")
-        )
-        assert sorted(both) == ["active", "pending"]
-        await database.invite("twice@example.org")
-        twice = await asyncio.gather(
-            sign_in("user_F", "twice@example.org"), sign_in("user_F", "twice@example.org")
-        )
-        assert twice == ["active", "active"]
-
-        # The first address can still change. A verified one stays until another is verified.
-        for email, verified, stored in (
-            ("new@example.org", False, "new@example.org"),
-            ("own@example.org", True, "own@example.org"),
-            ("other@example.org", False, "own@example.org"),
-            ("later@example.org", True, "later@example.org"),
-        ):
-            await sign_in("user_A", email, verified)
-            rows = await database.run(
-                "SELECT email, email_verified FROM app.accounts WHERE subject = 'user_A'"
-            )
-            assert rows == [(stored, email != "new@example.org")]
-    finally:
-        await accounts.close()
-
-
-async def test_an_address_that_can_mislead_gets_no_account(hosted: Hosted) -> None:
-    await hosted.database.invite("kim@example.org")
-    # Hidden letters, one that looks like "i", and two that many locales lower to "i" and "k".
-    for start in ("\u202ein", "\u200bin", "in\u00a0", "in\u0085", "\u0456n", "\u0130n"):
-        hosted.workos.email = f"{start}vited@example.org"
-        assert await hosted.sign_in() == "/?sign_in=retry"
-    hosted.workos.email = "\u212aim@example.org"
-    assert await hosted.sign_in() == "/?sign_in=retry"
-    assert SESSION_COOKIE not in hosted.browser.cookies
-    assert await hosted.database.run("TABLE app.accounts") == []
-
-
-async def test_database_roles_have_only_their_rights(hosted: Hosted) -> None:
+async def test_the_app_has_only_its_rights_in_the_database(hosted: Hosted) -> None:
     await hosted.sign_in()
-    engines = {role: connect(role) for role in (RUNTIME, OPERATOR)}
-
-    async def run(role: str, sql: str) -> None:
-        async with engines[role].begin() as connection:
-            await connection.execute(text(sql))
-
-    allowed = [
-        (OPERATOR, "INSERT INTO app.invites (email) VALUES ('new@example.org')"),
-        (OPERATOR, "UPDATE app.invites SET withdrawn_at = now() WHERE accepted_at IS NULL"),
-        (OPERATOR, "UPDATE app.accounts SET status = 'revoked'"),
-    ]
-
-    async def deciders() -> list[str]:
-        return [row.status_by for row in await hosted.database.run("TABLE app.accounts")]
-
-    denied = [
-        (RUNTIME, "INSERT INTO app.invites (email) VALUES ('new@example.org')"),
-        (RUNTIME, "UPDATE app.invites SET email = 'new@example.org'"),
-        (RUNTIME, "UPDATE app.invites SET accepted_at = NULL, account_id = NULL"),
-        (RUNTIME, "DELETE FROM app.invites"),
-        (RUNTIME, "DELETE FROM app.accounts"),
-        (RUNTIME, "UPDATE app.accounts SET subject = 'user_Other'"),
-        (RUNTIME, "UPDATE app.accounts SET status = 'active'"),
-        (RUNTIME, "UPDATE app.accounts SET status_by = 'invite'"),
-        (RUNTIME, "INSERT INTO app.ended_sessions (issuer, sid) VALUES ('i', 's')"),
-        (RUNTIME, "DELETE FROM app.ended_sessions"),
-        (
-            RUNTIME,
-            "INSERT INTO app.accounts (issuer, subject, email, email_verified, status) "
-            "VALUES ('i', 's', 'e', true, 'active')",
-        ),
-        (OPERATOR, "INSERT INTO app.accounts (issuer, subject) VALUES ('i', 's')"),
-        # Nobody decides or invites in the name of somebody else.
-        (OPERATOR, "UPDATE app.accounts SET status = 'active', status_by = 'invite'"),
-        (OPERATOR, "SELECT app.accept_invite(id) FROM app.accounts"),
-        (OPERATOR, "SELECT app.end_session('i', 's')"),
-        (OPERATOR, "INSERT INTO app.invites (email, created_by) VALUES ('new@example.org', 'x')"),
-        (OPERATOR, "UPDATE app.invites SET created_by = 'x'"),
-        (OPERATOR, "UPDATE app.accounts SET subject = 'user_Other'"),
-        *(
-            (role, sql)
-            for role in engines
-            for sql in (
-                "TRUNCATE app.accounts CASCADE",
-                "CREATE TABLE app.shadow (id int)",
-                "SET ROLE app_owner",
-            )
-        ),
-    ]
+    engine = connect(RUNTIME)
     try:
-        for role, sql in denied:
-            with pytest.raises(DBAPIError, match="permission denied|must be owner"):
-                await run(role, sql)
-        assert await deciders() == ["invite"]
-        for role, sql in allowed:
-            await run(role, sql)
-        assert await deciders() == [OPERATOR]
-
-        # A revocation that is not committed yet still wins.
-        await hosted.database.invite(hosted.workos.email)
-        await hosted.database.set_status(hosted.workos.subject, "pending")
-        accept = "SELECT app.accept_invite(id) FROM app.accounts"
-        async with engines[OPERATOR].begin() as connection:
-            await connection.execute(text("UPDATE app.accounts SET status = 'revoked'"))
-            late = asyncio.create_task(run(RUNTIME, accept))
-            await asyncio.sleep(0.2)
-        await late
-        assert await deciders() == [OPERATOR]
-
-        # Whatever the app asks for, only an open invite for a verified address activates an
-        # account, and only one that nobody has decided about.
-        for status, verified, days, decider in (
-            ("revoked", True, 7, "graph_test"),
-            ("pending", True, None, "graph_test"),
-            ("pending", True, -1, "graph_test"),
-            ("pending", False, 7, "graph_test"),
-            ("pending", True, 7, "invite"),
+        for sql in (
+            "DELETE FROM app.accounts",
+            "UPDATE app.accounts SET subject = 'user_Other'",
+            "UPDATE app.accounts SET created_at = now()",
+            "INSERT INTO app.accounts (issuer, subject, introduced_at) VALUES ('i', 's', now())",
+            "INSERT INTO app.ended_sessions (issuer, sid) VALUES ('i', 's')",
+            "DELETE FROM app.ended_sessions",
+            "TRUNCATE app.accounts",
+            "CREATE TABLE app.shadow (id int)",
+            "SET ROLE app_owner",
         ):
-            await hosted.database.run("DELETE FROM app.invites WHERE email <> 'new@example.org'")
-            if days:
-                await hosted.database.invite(hosted.workos.email, days=days)
-            await hosted.database.run("UPDATE app.accounts SET email_verified = :v", v=verified)
-            await hosted.database.set_status(hosted.workos.subject, status)
-            await run(RUNTIME, accept)
-            assert await deciders() == [decider]
-        # Functions that somebody puts before the built-in ones have no effect.
-        admin = connect()
-        async with admin.connect() as connection:
-            for sql in (
-                "CREATE SCHEMA own",
-                "CREATE FUNCTION own.now() RETURNS timestamptz LANGUAGE sql RETURN to_timestamp(0)",
-                "SET LOCAL search_path = own, pg_catalog",
-                "UPDATE app.accounts SET status = 'active'",
-            ):
-                await connection.execute(text(sql))
-            decided = await connection.execute(text("SELECT max(status_at) FROM app.accounts"))
-            assert decided.scalar_one() > datetime.now(UTC) - timedelta(minutes=1)
-        await admin.dispose()
-        await run(OPERATOR, "DELETE FROM app.accounts")
-        # The accepted invite went with its account.
-        left = await hosted.database.run("SELECT email FROM app.invites")
-        assert [invite.email for invite in left] == ["new@example.org"]
+            with pytest.raises(DBAPIError, match="permission denied"):
+                async with engine.begin() as connection:
+                    await connection.execute(text(sql))
     finally:
-        for engine in engines.values():
-            await engine.dispose()
+        await engine.dispose()
 
 
 async def test_renewal_keeps_the_session(hosted: Hosted) -> None:
@@ -810,9 +641,7 @@ async def test_renewal_keeps_the_session(hosted: Hosted) -> None:
         assert browser.cookies[SESSION_COOKIE] != before
 
     await renewed(404)
-    # A refusal and an outage must carry the renewed session too.
-    await database.set_status(workos.subject, "revoked")
-    await renewed(403)
+    # An outage must carry the renewed session too.
     await database.reachable(False)
     await renewed(503)
     await database.reachable(True)
@@ -835,16 +664,37 @@ async def test_renewal_keeps_the_session(hosted: Hosted) -> None:
     workos.claims = {"iss": "https://other.example"}
     await renewed(503)
     workos.claims = {}
-    await renewed(403)
+    await renewed(404)
+    workos.trouble["authenticate"] = httpx.Response(403, json={"code": "mfa_challenge"})
+    assert (await browser.get(PAPER)).status_code == 401
+    assert SESSION_COOKIE not in browser.cookies
+
+
+async def test_a_person_deleted_at_workos_is_signed_out(hosted: Hosted) -> None:
+    browser, workos = hosted.browser, hosted.workos
+    workos.lifetime = 0
+    await hosted.sign_in()
     session = browser.cookies[SESSION_COOKIE]
-    for refusal in (
-        httpx.Response(400, json={"error": "invalid_grant"}),
-        httpx.Response(403, json={"code": "mfa_challenge"}),
-    ):
-        browser.cookies.set(SESSION_COOKIE, session, domain="app.example")
-        workos.trouble["authenticate"] = refusal
-        assert (await browser.get(PAPER)).status_code == 401
+    workos.trouble["authenticate"] = httpx.Response(400, json={"error": "invalid_grant"})
+    workos.calls.clear()
+    refused = await browser.get(PAPER)
+    assert refused.status_code == 401 and refused.json()["code"] == "signed_out"
+    assert SESSION_COOKIE not in browser.cookies
+    # The web client asks for the session first.
+    browser.cookies.set(SESSION_COOKIE, session, domain="app.example")
+    for _ in range(2):
+        state = await hosted.session()
+        assert state["account"] == "anonymous" and not state["authenticated"]
         assert SESSION_COOKIE not in browser.cookies
+    # Without the cookie nothing is renewed again.
+    assert workos.calls == ["authenticate"] * 2
+
+
+async def test_a_session_without_an_account_row_is_signed_out(hosted: Hosted) -> None:
+    await hosted.sign_in()
+    await hosted.database.run("DELETE FROM app.accounts")
+    assert (await hosted.browser.get(PAPER)).status_code == 401
+    assert SESSION_COOKIE not in hosted.browser.cookies
 
 
 async def test_calls_to_workos_are_limited_per_session(

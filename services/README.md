@@ -54,8 +54,8 @@ OK_APP_MODE=dev uv run --locked --only-group services --only-group app uvicorn s
 ```
 
 Dev requires direct loopback HTTP with a matching numeric host and port. Do not proxy or
-tunnel it. Leave app origin, WorkOS, cookie and database settings unset. There is one
-fixed, active account and no database, and a restart signs you out. Search is optional and
+tunnel it. Leave app origin, WorkOS, cookie and database settings unset. **Dev login** always uses
+the same built-in account without a database, and a restart signs you out. Search is optional and
 must use a loopback IP in this mode. Keep proxy header handling disabled for dev.
 
 For `OK_APP_MODE=workos`, set `OK_APP_ORIGIN` to the external HTTPS origin and
@@ -68,21 +68,21 @@ Set `WORKOS_CLIENT_ID`, `WORKOS_API_KEY` and the exact `WORKOS_ISSUER` from the 
 RS256 access token with `client_id` and no custom audience. Register the app origin plus
 `/api/v1/auth/callback` as the redirect URI, plus `/api/v1/auth/login` as the initiate login URI
 and plus `/` as the sign-out URI. Set the maximum session length there to 14 days, the inactivity
-limit to 335 hours, because it must be shorter, and the access token to 5 minutes. Allow the email
-code as the only sign-in method and switch sign-up off. The other required settings are under
+limit to 335 hours, because it must be shorter, and the access token to 5 minutes. Allow Google,
+GitHub, Apple, passkeys and the email code as sign-in methods, keep passwords off and
+[switch sign-up off](#who-has-an-account). The other required settings are under
 [accounts](#accounts).
 
 WorkOS holds the session and ends it after 14 days at the latest. The browser keeps its tokens in an
 encrypted cookie, and the app stores only which sessions were signed out, so a restart signs nobody
 out. The app checks the access token itself and renews it at WorkOS once it has run out. Every
-account route also reads the account from Postgres. So a revoked account is refused on its next
-request, and so is a session that was signed out here, even with a copied cookie. A session that was
-ended only at WorkOS stays usable until its access token runs out.
+account route also reads the account from Postgres, so a session that was signed out here is refused
+on its next request, even with a copied cookie. A session that was ended only at WorkOS stays usable
+until its access token runs out.
 
 | Answer | Meaning |
 | --- | --- |
 | `401 signed_out` | No session, or a clear refusal by WorkOS. The cookie is removed |
-| `403 account_pending`, `403 account_revoked` | Signed in, but the account is not active |
 | `503 accounts_unavailable` | WorkOS or Postgres cannot answer, WorkOS sent an unusable token, or there are too many [account requests](#limits). The cookie stays |
 
 `GET /api/v1/session` always answers and calls it `unavailable` in the last case. The log names the
@@ -100,8 +100,8 @@ WorkOS refuses its next renewal. A record is kept for 15 days, so the maximum se
 WorkOS must not be longer than the 14 days above. Later logouts delete old records.
 
 If neither the call nor the hosted logout reached WorkOS, it continues the same session at the next
-sign-in. The callback then changes no account or invite and sets no session cookie. It logs
-`signed_out` and sends the browser to the hosted logout, after which a new sign-in works.
+sign-in. The callback then changes no account and sets no session cookie. It logs `signed_out` and
+sends the browser to the hosted logout, after which a new sign-in works.
 
 Login needs no single instance, but the [limits](#limits) count within one process. Run **one app
 instance with one worker** until they are shared.
@@ -119,11 +119,8 @@ The service account needs the roles Cloud SQL Client and Cloud SQL Instance User
 connects on the first use and starts without a database. An account check ends after 6 seconds.
 If the connection breaks at that moment, giving it up can take 4.5 seconds more.
 
-A new account is `pending`. It becomes `active` when its verified address has an open invite, or
-when an operator decides so. Only the WorkOS user identifies an account. An address never links
-two of them. An unverified address is marked as such and never replaces a verified one. Addresses
-consist of visible ASCII characters, and a sign-in with any other ends in `/?sign_in=retry` without
-an account or a session.
+The first sign-in creates the account. It holds the ID of the WorkOS user and a few dates. Names and
+addresses stay in WorkOS.
 
 The schema is in `migrations/postgres`, for [goose](https://github.com/pressly/goose). Before the
 first migration, run this once as `postgres` in the database:
@@ -131,22 +128,17 @@ first migration, run this once as `postgres` in the database:
 ```sql
 CREATE ROLE app_owner NOLOGIN;
 CREATE ROLE app_runtime NOLOGIN;
-CREATE ROLE app_operator NOLOGIN;
 GRANT app_owner TO CURRENT_USER;
 CREATE SCHEMA app AUTHORIZATION app_owner;
 REVOKE CONNECT ON DATABASE openknowledge FROM PUBLIC;
-GRANT CONNECT ON DATABASE openknowledge TO app_owner, app_runtime, app_operator;
+GRANT CONNECT ON DATABASE openknowledge TO app_owner, app_runtime;
 ```
 
 The `REVOKE` cuts off every role that only had `CONNECT` through `PUBLIC`. Prefect and MLflow use
 other databases and are not affected.
 
-Then make the app's database user a member of `app_runtime` only. `app_operator` is for the people
-who invite and approve. The database itself records who did, in `status_by` and `created_by`, so
-each of them needs a database user of their own. The app cannot change the status of an account
-itself. It can only call `app.accept_invite`, which activates a pending account whose verified address
-has an open invite. The database has to believe the app which address that is. The app can also end
-a session with `app.end_session`, but not undo that.
+Then make the app's database user a member of `app_runtime` only. The app can end a session with
+`app.end_session`, but not undo that, and it cannot delete accounts.
 
 Whoever migrates must be a member of `app_owner`. Migrate before the deployment that needs it, with
 `GOOSE_DBSTRING` holding the connection and `options='-c role=app_owner'`:
@@ -154,6 +146,32 @@ Whoever migrates must be a member of `app_owner`. Migrate before the deployment 
 ```sh
 GOOSE_DRIVER=postgres goose -dir migrations/postgres -table app.goose_db_version up
 ```
+
+### Who has an account
+
+WorkOS alone decides that, and everybody it lets in can use the app. **Sign-up must stay off there.
+Otherwise anyone can get an account.** Do not add organizations with SSO or verified domains
+there, or turn just-in-time provisioning off for them, because it can create users without an
+invitation. The team manages people in the WorkOS dashboard, in the environment that the app uses:
+
+- **Invite:** send an invitation to the person's address. Whoever uses its link first gets the
+  account, also if the email was forwarded.
+- **Resend:** do this on the invitation, as long as nobody has used it.
+- **Withdraw:** withdraw the invitation, then delete the user with that address if WorkOS has one.
+  They may be able to sign in without the invitation. Do the same after an invitation expired.
+- **Remove:** withdraw any other open invitation that the person could use, then delete the user.
+  The app signs them out when their access token runs out, after at most the 5 minutes set in the
+  dashboard.
+- **Cut off at once:** remove the person as above, wait 30 seconds, and only then delete their account
+  row. In the other order, or without the wait, a sign-in that is still running creates the row again.
+
+  ```sql
+  SET ROLE app_owner;
+  DELETE FROM app.accounts WHERE subject = 'user_...'; -- the user ID in WorkOS
+  ```
+
+Without that last step, our database keeps the row with the WorkOS ID and its dates, but no name or
+address. Somebody who was removed and is invited again gets a new, empty account.
 
 ## Public search
 

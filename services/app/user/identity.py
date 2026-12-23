@@ -1,6 +1,5 @@
-"""Who somebody is comes from WorkOS. What they may do comes from our own account."""
+"""Who somebody is and whether they have an account comes from WorkOS."""
 
-from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel
@@ -8,20 +7,9 @@ from pydantic import BaseModel
 # How long somebody may take to sign in.
 ATTEMPT_SECONDS = 600
 
-type Status = Literal["pending", "active", "revoked"]
-
-
-class Person(BaseModel, frozen=True):
-    """Somebody who has just signed in at WorkOS."""
-
-    subject: str
-    email: str
-    email_verified: bool
-
 
 class Account(BaseModel, frozen=True):
     id: UUID
-    status: Status
     introduced: bool
 
 

@@ -13,7 +13,7 @@ from workos._errors import AuthenticationFlowError  # pyright: ignore[reportPriv
 
 from services.app.limits import RENEWAL, SIGN_OUT, Limiter
 from services.app.settings import Settings
-from services.app.user.identity import ATTEMPT_SECONDS, Attempt, Grant, Person
+from services.app.user.identity import ATTEMPT_SECONDS, Attempt, Grant
 from services.http import Problem
 from services.signing import SigningKeys
 
@@ -36,8 +36,6 @@ class _Claims(BaseModel, strict=True):
 
 class _User(BaseModel, strict=True, from_attributes=True):
     id: str
-    email: str
-    email_verified: bool
 
 
 class _Answer(BaseModel, strict=True, from_attributes=True):
@@ -100,16 +98,14 @@ class WorkOS:
         )
         return started["url"], attempt
 
-    async def exchange(self, code: str, verifier: str) -> tuple[Grant, Person]:
+    async def exchange(self, code: str, verifier: str) -> Grant:
         answer = await self._authenticate(
             self._users.authenticate_with_code_pkce(code=code, code_verifier=verifier)
         )
         claims = await self._verify(answer.access_token)
         if claims.sub != answer.user.id:
             raise _signed_out()
-        user = answer.user
-        person = Person(subject=claims.sub, email=user.email, email_verified=user.email_verified)
-        return _grant(answer, claims), person
+        return _grant(answer, claims)
 
     async def check(self, grant: Grant) -> None:
         await self._verify(grant.access_token)
