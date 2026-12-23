@@ -1,5 +1,6 @@
 """A WorkOS that answers over HTTP, and the accounts schema in a real, disposable Postgres."""
 
+import asyncio
 import json
 import secrets
 from base64 import urlsafe_b64encode
@@ -147,6 +148,10 @@ class FakeWorkOS:
     trouble: dict[str, httpx.Response | Exception] = field(
         default_factory=dict[str, httpx.Response | Exception]
     )
+    # Every answer waits for this.
+    reachable: asyncio.Event = field(default_factory=asyncio.Event)
+    # Give out a new refresh token with each renewal, and accept only the newest.
+    rotates: bool = False
     calls: list[str] = field(default_factory=list[str])
     ended: list[str] = field(default_factory=list[str])
     kid: str = "first"
@@ -156,6 +161,10 @@ class FakeWorkOS:
     # The PKCE challenge of each code that was not used yet.
     _codes: dict[str, str] = field(default_factory=dict[str, str])
     _count: int = 0
+    _refresh: str = ""
+
+    def __post_init__(self) -> None:
+        self.reachable.set()
 
     def sign_in(self, challenge: str) -> str:
         """The person signs in at WorkOS, which sends this code to the callback."""
@@ -184,8 +193,11 @@ class FakeWorkOS:
             if self._codes.pop(body["code"], None) != expected:
                 return httpx.Response(400, json={"error": "invalid_grant"})
             self._count += 1
+            self._refresh = f"refresh-{self._count}"
         else:
-            assert body["refresh_token"] == f"refresh-{self._count}"
+            assert body["refresh_token"] == self._refresh
+            if self.rotates:
+                self._refresh += "x"
         user = dict(
             id=self.subject,
             email=self.email,
@@ -203,7 +215,7 @@ class FakeWorkOS:
             json=dict(
                 user=user,
                 access_token=self._token(),
-                refresh_token=f"refresh-{self._count}",
+                refresh_token=self._refresh,
                 impersonator=self.impersonator,
             ),
         )
@@ -212,6 +224,7 @@ class FakeWorkOS:
         assert request.url.host == "api.workos.com"
         step = request.url.path.split("/")[-1]
         self.calls.append(step)
+        await self.reachable.wait()
         prepared = self.trouble.get(step)
         if isinstance(prepared, Exception):
             raise prepared

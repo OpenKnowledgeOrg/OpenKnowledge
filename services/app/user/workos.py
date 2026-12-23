@@ -1,6 +1,7 @@
 """Sign-in and sessions at WorkOS. Anything but a clear refusal is raised as an outage."""
 
 from collections.abc import Awaitable
+from contextlib import suppress
 from time import time
 from typing import Literal
 
@@ -11,6 +12,7 @@ from workos import AsyncWorkOSClient, BadRequestError, NotFoundError
 # The package does not export it, although it documents these errors.
 from workos._errors import AuthenticationFlowError  # pyright: ignore[reportPrivateUsage]
 
+from services.app.limits import RENEWAL, Limiter
 from services.app.settings import Settings
 from services.app.user.identity import ATTEMPT_SECONDS, Attempt, Grant, Person
 from services.http import Problem
@@ -52,9 +54,20 @@ def _signed_out() -> Problem:
     return Problem(401, "signed_out")
 
 
+def _grant(answer: _Answer, claims: _Claims) -> Grant:
+    return Grant(
+        subject=claims.sub,
+        sid=claims.sid,
+        expires=claims.exp,
+        access_token=answer.access_token,
+        refresh_token=answer.refresh_token,
+    )
+
+
 class WorkOS:
-    def __init__(self, config: Settings) -> None:
+    def __init__(self, config: Settings, limiter: Limiter) -> None:
         assert config.workos_client_id and config.workos_api_key and config.workos_issuer
+        self._limiter = limiter
         self.issuer = config.workos_issuer
         self._client_id = config.workos_client_id
         self._origin = str(config.ok_app_origin)
@@ -89,33 +102,44 @@ class WorkOS:
         return started["url"], attempt
 
     async def exchange(self, code: str, verifier: str) -> tuple[Grant, Person]:
-        return await self._authenticate(
+        answer = await self._authenticate(
             self._users.authenticate_with_code_pkce(code=code, code_verifier=verifier)
         )
+        claims = await self._verify(answer.access_token)
+        if claims.sub != answer.user.id:
+            raise _signed_out()
+        user = answer.user
+        person = Person(subject=claims.sub, email=user.email, email_verified=user.email_verified)
+        return _grant(answer, claims), person
 
     async def current(self, grant: Grant) -> Grant:
         """Check the session's token, or renew the session if the token has run out."""
         if grant.expires > time():
             await self._verify(grant.access_token)
             return grant
-        renewed, _ = await self._authenticate(
+        self._limiter.spend(grant.sid, RENEWAL)
+        answer = await self._authenticate(
             self._users.authenticate_with_refresh_token(refresh_token=grant.refresh_token)
         )
-        if (renewed.subject, renewed.sid) != (grant.subject, grant.sid):
+        try:
+            claims = await self._verify(answer.access_token)
+        except Problem:
+            # WorkOS renewed the session, so a token that we cannot use says nothing about it.
+            raise Problem(503, "upstream_unavailable") from None
+        if (claims.sub, claims.sid) != (grant.subject, grant.sid):
             raise _signed_out()
-        return renewed
+        return _grant(answer, claims)
 
     async def end(self, grant: Grant) -> None:
-        try:
+        self._limiter.spend(grant.sid, RENEWAL)
+        # Not found means that it has ended. WorkOS documents no other answer for that.
+        with suppress(NotFoundError):
             await self._users.revoke_session(session_id=grant.sid)
-        except (BadRequestError, NotFoundError):
-            # It has ended already.
-            pass
 
     def sign_out_url(self, grant: Grant) -> str:
         return self._users.get_logout_url(session_id=grant.sid, return_to=self._origin)
 
-    async def _authenticate(self, call: Awaitable[object]) -> tuple[Grant, Person]:
+    async def _authenticate(self, call: Awaitable[object]) -> _Answer:
         try:
             answer = _Answer.model_validate(await call)
         except AuthenticationFlowError:
@@ -126,22 +150,9 @@ class WorkOS:
                 # Our settings are wrong, which says nothing about the person.
                 raise
             raise _signed_out() from None
-        claims = await self._verify(answer.access_token)
-        if claims.sub != answer.user.id or answer.impersonator is not None:
+        if answer.impersonator is not None:
             raise _signed_out()
-        grant = Grant(
-            subject=claims.sub,
-            sid=claims.sid,
-            expires=claims.exp,
-            access_token=answer.access_token,
-            refresh_token=answer.refresh_token,
-        )
-        person = Person(
-            subject=claims.sub,
-            email=answer.user.email,
-            email_verified=answer.user.email_verified,
-        )
-        return grant, person
+        return answer
 
     async def _verify(self, token: str) -> _Claims:
         try:

@@ -21,6 +21,22 @@ class CookieTooLarge(Exception):
     pass
 
 
+def _read(request: Request, name: str) -> str:
+    """Return the one cookie of exactly this name.
+
+    Starlette strips more characters around a name than browsers do, so it takes other names for
+    ours, which another subdomain can set.
+    """
+    pairs = ";".join(request.headers.getlist("cookie")).split(";")
+    [value] = [
+        value
+        for key, _, value in (pair.strip(" \t").partition("=") for pair in pairs)
+        if key == name
+    ]
+    # Written with quotes because of the "=" at its end.
+    return value.strip('"')
+
+
 class Cookies:
     def __init__(self, key: SecretStr, *, secure: bool) -> None:
         self._key = key.get_secret_value()
@@ -30,7 +46,7 @@ class Cookies:
 
     def _open[T: BaseModel](self, request: Request, name: str, model: type[T]) -> T | None:
         try:
-            return model.model_validate(unseal_data(request.cookies.get(name, ""), self._key))
+            return model.model_validate(unseal_data(_read(request, name), self._key))
         except (InvalidToken, ValueError):
             return None
 

@@ -4,6 +4,7 @@ import asyncio
 import secrets
 import threading
 from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -24,6 +25,7 @@ from sqlalchemy.exc import DBAPIError
 
 from openknowledge_contracts.api import PaperLookup
 from services.app.ingress import CLIENT_IP_HEADER, EDGE_SECRET_HEADER
+from services.app.limits import ACCOUNT, RENEWAL, Bounds, Limiter
 from services.app.main import create_app
 from services.app.settings import Settings
 from services.app.user.accounts import Accounts
@@ -268,7 +270,12 @@ async def test_an_invited_person_signs_in_and_out(
 
     # Again with the old cookie, as if the answer was lost, then without WorkOS.
     old = browser.cookies[SESSION_COOKIE]
-    for trouble in (None, httpx.Response(404, json={}), httpx.ReadTimeout(old)):
+    for trouble, logged in (
+        (None, "null"),
+        (httpx.Response(404, json={}), "null"),
+        (httpx.Response(400, json={"message": old}), '"BadRequestError"'),
+        (httpx.ReadTimeout(old), "timeout"),
+    ):
         browser.cookies.set(SESSION_COOKIE, old, domain="app.example")
         if trouble:
             workos.trouble["revoke"] = trouble
@@ -276,11 +283,13 @@ async def test_an_invited_person_signs_in_and_out(
         target = httpx.URL(signed_out.json()["redirect_url"])
         assert (target.scheme, target.host) == ("https", "api.workos.com")
         assert SESSION_COOKIE not in browser.cookies
+        last = caplog.messages[-1]
+        assert "/auth/logout" in last and logged.lower() in last.partition("exception")[2].lower()
     assert workos.ended == ["session_1"]
     assert (await browser.get(PAPER)).status_code == 401
 
     logs = caplog.text
-    assert '"outcome":"signed_in"' in logs and "timeout" in logs.lower()
+    assert '"outcome":"signed_in"' in logs
     private = [old, *params.values(), *csrf.values(), workos.api_key, EDGE_SECRET]
     private += [workos.subject, workos.email, "refresh-1", "session_1"]
     assert not [value for value in private if value in logs]
@@ -359,6 +368,10 @@ async def test_a_cookie_only_works_unchanged_and_in_its_place(hosted: Hosted) ->
         assert (await browser.get(PAPER)).status_code == 401
         assert (await hosted.session())["account"] == "anonymous"
     browser.cookies.clear()
+    # Browsers let another subdomain set the second name, and servers often strip it.
+    for second, status in ((f"\xa0{SESSION_COOKIE}", 404), (SESSION_COOKIE, 401)):
+        cookies = f"{SESSION_COOKIE}={session}; {second}={login}".encode("latin-1")
+        assert (await browser.get(PAPER, headers={b"Cookie": cookies})).status_code == status
     browser.cookies.set(LOGIN_COOKIE, session, domain="app.example")
     assert await hosted.finish(params) == "/?sign_in=retry"
     assert hosted.workos.calls == []
@@ -640,6 +653,7 @@ async def test_renewal_keeps_the_session(hosted: Hosted) -> None:
     browser, workos, database = hosted.browser, hosted.workos, hosted.database
     # Every request has to renew this session.
     workos.lifetime = 0
+    workos.rotates = True
     await hosted.sign_in()
     csrf = await hosted.csrf()
 
@@ -669,6 +683,12 @@ async def test_renewal_keeps_the_session(hosted: Hosted) -> None:
         workos.trouble["authenticate"] = trouble
         assert (await browser.get(PAPER)).status_code == 503
         assert browser.cookies[SESSION_COOKIE] == session
+    # Renewed, but with a token that we cannot use.
+    workos.trouble.clear()
+    workos.rotates = False
+    workos.claims = {"iss": "https://other.example"}
+    assert (await browser.get(PAPER)).status_code == 503
+    assert browser.cookies[SESSION_COOKIE] == session
     for refusal in (
         httpx.Response(400, json={"error": "invalid_grant"}),
         httpx.Response(403, json={"code": "mfa_challenge"}),
@@ -677,6 +697,58 @@ async def test_renewal_keeps_the_session(hosted: Hosted) -> None:
         workos.trouble["authenticate"] = refusal
         assert (await browser.get(PAPER)).status_code == 401
         assert SESSION_COOKIE not in browser.cookies
+
+
+async def test_account_requests_are_limited(
+    hosted: Hosted, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workos = hosted.workos
+    workos.lifetime = 0
+    # The clock stands still, so budgets do not refill.
+    monkeypatch.setattr("services.app.main.Limiter", partial(Limiter, clock=lambda: 0))
+    monkeypatch.setenv("OK_PUBLIC_SEARCH", "true")
+    cookies: list[str] = []
+    for _ in range(4):
+        await hosted.sign_in()
+        cookies.append(hosted.browser.cookies[SESSION_COOKIE])
+    app = create_app(connect=hosted.database.connect)
+
+    async with AsyncExitStack() as stack:
+        browsers = [await stack.enter_async_context(client(app)) for _ in cookies]
+        for browser, cookie in zip(browsers, cookies, strict=True):
+            browser.cookies.set(SESSION_COOKIE, cookie, domain="app.example")
+        browser = browsers[-1]
+
+        async def session() -> dict[str, Any]:
+            return (await browser.get(SESSION)).json()
+
+        # Ten tabs that were opened at once after the token ran out.
+        tabs = await asyncio.gather(*(session() for _ in range(10)))
+        assert [tab["account"] for tab in tabs] == ["active"] * 10
+        for _ in range(RENEWAL.burst - 10):
+            assert (await session())["account"] == "active"
+        workos.calls.clear()
+        spent = await session()
+        assert spent["account"] == "unavailable" and SESSION_COOKIE in browser.cookies
+        csrf = {"X-CSRF-Token": spent["csrf_token"]}
+        signed_out = await browser.post(LOGOUT, json={}, headers=csrf)
+        assert "logout" in signed_out.json()["redirect_url"]
+        assert SESSION_COOKIE not in browser.cookies and workos.calls == []
+
+        # While WorkOS hangs, account requests take a limited number of places.
+        workos.reachable.clear()
+        waiting = [asyncio.create_task(b.get(SESSION)) for b in browsers[:3] for _ in range(20)]
+        refused, held = await asyncio.wait(waiting, timeout=1)
+        assert len(held) == ACCOUNT.slots + Bounds().waiting == 22
+        assert {task.result().json()["account"] for task in refused} == {"unavailable"}
+        assert (await browser.get(PAPER)).status_code == 404
+        busy = next(task for task in waiting[:20] if task in refused)
+        csrf = {"X-CSRF-Token": busy.result().json()["csrf_token"]}
+        signed_out = await browsers[0].post(LOGOUT, json={}, headers=csrf)
+        assert signed_out.status_code == 200 and SESSION_COOKIE not in browsers[0].cookies
+        workos.trouble["authenticate"] = httpx.Response(500)
+        workos.reachable.set()
+        await asyncio.gather(*held)
 
 
 async def test_a_renewal_for_another_person_or_session_is_refused(hosted: Hosted) -> None:

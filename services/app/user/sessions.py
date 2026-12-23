@@ -1,7 +1,7 @@
 """Sign-in, sign-out and the one check that every account route shares."""
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Hashable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from secrets import compare_digest, token_urlsafe
@@ -22,7 +22,7 @@ from openknowledge_contracts.api import (
     SessionResponse,
 )
 from services.app.ingress import identify, require_origin
-from services.app.limits import LOGIN, Limiter
+from services.app.limits import ACCOUNT, LOGIN, Limiter
 from services.app.settings import Settings
 from services.app.user.accounts import Accounts
 from services.app.user.cookies import LOGIN_COOKIE, Cookies
@@ -42,22 +42,6 @@ _UNAVAILABLE = "/?sign_in=unavailable"
 _DEV_ACCOUNT = Account(id=UUID(int=0), status="active", introduced=True)
 
 
-@asynccontextmanager
-async def _checking(request: Request) -> AsyncGenerator[None]:
-    """Turn every kind of trouble into one 503. Only the log tells what it was."""
-    try:
-        async with asyncio.timeout(_CHECK_SECONDS):
-            yield
-    except Exception as error:
-        cause = type(error).__name__
-        if isinstance(error, Problem):
-            if error.status != 503:
-                raise
-            cause = error.code
-        request.state.trouble = getattr(request.state, "trouble", cause)
-        raise Problem(503, "accounts_unavailable") from None
-
-
 @dataclass(frozen=True)
 class _Hosted:
     workos: WorkOS
@@ -71,7 +55,7 @@ class Sessions:
         self._limiter = limiter
         self._hosted: _Hosted | None = None
         if config.ok_app_mode == "workos":
-            workos = WorkOS(config)
+            workos = WorkOS(config, limiter)
             sql = CloudSQL(config)
             accounts = Accounts(pool(connect or sql.connect), workos.issuer)
             self._hosted = _Hosted(workos, accounts, sql)
@@ -112,37 +96,57 @@ class Sessions:
             raise Problem(403, "access_denied")
         return grant
 
-    async def _account(self, request: Request, grant: Grant) -> Account:
+    @asynccontextmanager
+    async def _checking(self, request: Request, client: Hashable) -> AsyncGenerator[None]:
+        """Turn every kind of trouble, and too many requests, into one 503. The log tells which."""
+        try:
+            async with asyncio.timeout(_CHECK_SECONDS), self._limiter.admit(client, ACCOUNT):
+                yield
+        except Exception as error:
+            cause = type(error).__name__
+            if isinstance(error, Problem):
+                if error.status not in (429, 503):
+                    raise
+                cause = error.code
+            request.state.trouble = cause
+            raise Problem(503, "accounts_unavailable") from None
+
+    @asynccontextmanager
+    async def _account(self, request: Request, grant: Grant) -> AsyncGenerator[Account]:
         """Only a clear refusal drops the cookie. A renewed one is sent with every answer."""
         if not self._hosted:
-            return _DEV_ACCOUNT
+            yield _DEV_ACCOUNT
+            return
         try:
-            async with _checking(request):
+            async with self._checking(request, grant.sid):
                 current = await self._hosted.workos.current(grant)
                 if current is not grant:
                     self.cookies.keep(request, current)
                 account = await self._hosted.accounts.find(current.subject)
                 if account is None:
                     raise Problem(401, "signed_out")
-                return account
+                yield account
         except Problem as problem:
             if problem.status == 401:
                 self.cookies.drop(request)
             raise
 
-    async def _active(self, request: Request, grant: Grant) -> Account:
-        account = await self._account(request, grant)
-        if account.status != "active":
-            raise Problem(403, f"account_{account.status}")
-        return account
+    @asynccontextmanager
+    async def _active(self, request: Request, grant: Grant) -> AsyncGenerator[Account]:
+        async with self._account(request, grant) as account:
+            if account.status != "active":
+                raise Problem(403, f"account_{account.status}")
+            yield account
 
     async def require_active(self, request: Request) -> None:
-        await self._active(request, self._grant(request))
+        async with self._active(request, self._grant(request)):
+            pass
 
     async def _finish(self, request: Request, hosted: _Hosted, response: Response) -> str:
         """Complete a sign-in and return where to go. Nothing in the request can choose that."""
+        client = identify(request, self._config)
         try:
-            self._limiter.spend(identify(request, self._config), LOGIN)
+            self._limiter.spend(client, LOGIN)
         except RateLimited:
             return _UNAVAILABLE
         attempt = self.cookies.attempt(request)
@@ -159,7 +163,7 @@ class Sessions:
         if "error" in request.query_params or not 0 < len(code) <= 2048:
             return _RETRY
         try:
-            async with _checking(request):
+            async with self._checking(request, client):
                 grant, person = await hosted.workos.exchange(code, attempt.verifier)
                 account = await hosted.accounts.sign_in(person)
                 # Always a new cookie, so nobody continues in a session that was there before.
@@ -187,9 +191,9 @@ class Sessions:
                 if mode != "disabled":
                     grant = self._grant(request)
                     csrf = self.cookies.csrf(grant)
-                    account = await self._account(request, grant)
-                    state = account.status
-                    introduction = state == "active" and not account.introduced
+                    async with self._account(request, grant) as account:
+                        state = account.status
+                        introduction = state == "active" and not account.introduced
             except Problem as problem:
                 if problem.status == 503:
                     state = "unavailable"
@@ -208,8 +212,7 @@ class Sessions:
         @router.post("/introduction", status_code=204)
         async def introduction(request: Request) -> None:
             grant = self._grant_to_change(request)
-            async with _checking(request):
-                account = await self._active(request, grant)
+            async with self._active(request, grant) as account:
                 if self._hosted:
                     await self._hosted.accounts.close_introduction(account)
 
@@ -247,16 +250,19 @@ class Sessions:
         @router.post("/auth/logout")
         async def logout(request: Request) -> LogoutResponse:
             grant = self._grant_to_change(request)
-            await read_json(request, LogoutRequest, limit=64)
-            self.cookies.drop(request)
-            if not self._hosted:
-                return LogoutResponse(redirect_url=_HOME)
             try:
-                async with asyncio.timeout(_SIGN_OUT_SECONDS):
-                    await self._hosted.workos.end(grant)
+                async with self._limiter.admit(grant.sid, ACCOUNT):
+                    await read_json(request, LogoutRequest, limit=64)
+                    if self._hosted:
+                        async with asyncio.timeout(_SIGN_OUT_SECONDS):
+                            await self._hosted.workos.end(grant)
             except Exception as error:
+                if isinstance(error, Problem) and not isinstance(error, RateLimited):
+                    raise
                 # The page we send the browser to ends the session as well.
                 request.state.trouble = type(error).__name__
-            return LogoutResponse(redirect_url=self._hosted.workos.sign_out_url(grant))
+            self.cookies.drop(request)
+            url = self._hosted.workos.sign_out_url(grant) if self._hosted else _HOME
+            return LogoutResponse(redirect_url=url)
 
         return router

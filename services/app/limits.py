@@ -36,7 +36,7 @@ class Work(Rate):
 
 @dataclass(frozen=True)
 class Bounds:
-    # Holds exactly as long as it exceeds the clients that can run or wait, under 70.
+    # Holds exactly as long as it exceeds the clients that can run or wait, under 90.
     clients: int = 10_000
     # For each kind of work, so that slow lookups never take the places of searches.
     waiting: int = 16
@@ -72,6 +72,19 @@ SEARCH_BODY = Work(
     slots_per_client=4,
     wait_seconds=BODY_SECONDS,
 )
+# Session checks and sign-ins, which wait for WorkOS and Postgres. Running and waiting they take at
+# most 22 of the 40 requests of an instance, so the rest stays free for public search.
+ACCOUNT = Work(
+    # Without public search, every search and lookup needs a check.
+    per_minute=SEARCH.per_minute + DETAIL.per_minute,
+    burst=SEARCH.burst + DETAIL.burst,
+    slots=6,
+    slots_per_client=4,
+    wait_seconds=3,
+)
+# Calls to WorkOS for one session, whose limits all users share. A session needs one in 5 minutes,
+# but every tab that is open then makes its own.
+RENEWAL = Rate(per_minute=10, burst=20)
 
 
 @dataclass
