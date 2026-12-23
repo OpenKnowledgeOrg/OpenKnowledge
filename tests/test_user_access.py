@@ -286,6 +286,7 @@ async def test_an_invited_person_signs_in_and_out(
         assert SESSION_COOKIE not in browser.cookies
         last = caplog.messages[-1]
         assert "/auth/logout" in last and logged.lower() in last.partition("exception")[2].lower()
+        assert '"outcome":"signed_out"' in last
     assert workos.ended == ["session_1"]
     assert (await browser.get(PAPER)).status_code == 401
 
@@ -707,6 +708,17 @@ async def test_database_roles_have_only_their_rights(hosted: Hosted) -> None:
             await run(role, sql)
         assert await deciders() == [OPERATOR]
 
+        # A revocation that is not committed yet still wins.
+        await hosted.database.invite(hosted.workos.email)
+        await hosted.database.set_status(hosted.workos.subject, "pending")
+        accept = "SELECT app.accept_invite(id) FROM app.accounts"
+        async with engines[OPERATOR].begin() as connection:
+            await connection.execute(text("UPDATE app.accounts SET status = 'revoked'"))
+            late = asyncio.create_task(run(RUNTIME, accept))
+            await asyncio.sleep(0.2)
+        await late
+        assert await deciders() == [OPERATOR]
+
         # Whatever the app asks for, only an open invite for a verified address activates an
         # account, and only one that nobody has decided about.
         for status, verified, days, decider in (
@@ -721,7 +733,7 @@ async def test_database_roles_have_only_their_rights(hosted: Hosted) -> None:
                 await hosted.database.invite(hosted.workos.email, days=days)
             await hosted.database.run("UPDATE app.accounts SET email_verified = :v", v=verified)
             await hosted.database.set_status(hosted.workos.subject, status)
-            await run(RUNTIME, "SELECT app.accept_invite(id) FROM app.accounts")
+            await run(RUNTIME, accept)
             assert await deciders() == [decider]
         # Functions that somebody puts before the built-in ones have no effect.
         admin = connect()

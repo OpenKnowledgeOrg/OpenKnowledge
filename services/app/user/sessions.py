@@ -45,11 +45,12 @@ _DEV_ACCOUNT = Account(id=UUID(int=0), status="active", introduced=True)
 
 @contextmanager
 def _failure_logged(request: Request) -> Generator[None]:
-    """Go on after a failure. Only the log tells."""
+    """Go on after a failure. Only the log tells, and it names the first one."""
     try:
         yield
     except Exception as error:
-        request.state.trouble = type(error).__name__
+        if not hasattr(request.state, "trouble"):
+            request.state.trouble = type(error).__name__
 
 
 @dataclass(frozen=True)

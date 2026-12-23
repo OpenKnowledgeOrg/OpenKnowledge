@@ -92,8 +92,9 @@ Logout ignores its body. It first records the session in `app.ended_sessions`, t
 Each step has 3 seconds, and [limits](#limits) apply only to the second. If a step fails or is
 skipped, logout still removes the cookie and sends the browser to the hosted logout, which ends the
 session at WorkOS too. The log shows the outcome `signed_out` only if the record was stored. Without
-it, a copied cookie works until WorkOS refuses its next renewal. A record is kept for 15 days, so the maximum session length at WorkOS must
-not be longer than the 14 days above. Later logouts delete old records.
+it, a copied cookie works until WorkOS refuses its next renewal. A record is kept for 15 days, so
+the maximum session length at WorkOS must not be longer than the 14 days above. Later logouts delete
+old records.
 
 Login needs no single instance, but the [limits](#limits) count within one process. Run **one app
 instance with one worker** until they are shared.
@@ -137,7 +138,8 @@ Then make the app's database user a member of `app_runtime` only. `app_operator`
 who invite and approve. The database itself records who did, in `status_by` and `created_by`, so
 each of them needs a database user of their own. The app cannot change the status of an account
 itself. It can only call `app.accept_invite`, which activates a pending account whose verified address
-has an open invite. It can also end a session with `app.end_session`, but not undo that.
+has an open invite. The database has to believe the app which address that is. The app can also end
+a session with `app.end_session`, but not undo that.
 
 Whoever migrates must be a member of `app_owner`. Migrate before the deployment that needs it, with
 `GOOSE_DBSTRING` holding the connection and `options='-c role=app_owner'`:
