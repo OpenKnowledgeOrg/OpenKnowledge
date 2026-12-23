@@ -76,7 +76,7 @@ async def search_client(origin: str) -> AsyncGenerator[httpx.AsyncClient]:
                 serving(web()) as public,
                 httpx.AsyncClient(base_url=public, trust_env=False) as client,
             ):
-                assert (await client.post(PAPERS, json={"q": "test"})).status_code == 403
+                assert (await client.post(PAPERS, json={"q": "test"})).status_code == 401
                 login = await client.get(
                     "/api/v1/auth/login", headers={"Sec-Fetch-Site": "same-origin"}
                 )

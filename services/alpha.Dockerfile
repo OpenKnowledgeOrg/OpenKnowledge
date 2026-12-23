@@ -19,6 +19,10 @@ FROM builder AS graph-builder
 RUN uv export --locked --only-group graph --no-emit-workspace -o graph.txt && \
     uv pip install --require-hashes --only-binary :all: -r graph.txt
 
+FROM builder AS app-builder
+RUN uv export --locked --only-group app --no-emit-workspace -o app.txt && \
+    uv pip install --require-hashes --only-binary :all: -r app.txt
+
 # The public web client at one reviewed commit. BuildKit drops the .git directory.
 FROM node:26.15.0-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS web-build
 ADD https://github.com/OpenKnowledgeOrg/OpenKnowledgeWeb.git#14ef6b5ea677595c49b2d6865373945ff8796127 /src
@@ -35,14 +39,13 @@ USER 10001:10001
 EXPOSE 8080
 ENTRYPOINT ["/app/.venv/bin/python", "-m", "uvicorn", "--factory", "--host", "0.0.0.0", "--port", "8080", "--no-access-log"]
 
-FROM runtime AS web
+FROM runtime AS search
 COPY --from=builder /app/.venv .venv
-
-FROM web AS search
 COPY services/search services/search
 CMD ["--no-proxy-headers", "services.search.main:create_app"]
 
-FROM web AS app
+FROM runtime AS app
+COPY --from=app-builder /app/.venv .venv
 COPY services/app services/app
 COPY --from=web-build /src/dist web
 ENV FORWARDED_ALLOW_IPS=""

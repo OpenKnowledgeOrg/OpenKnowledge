@@ -2,7 +2,7 @@
 
 import logging
 from time import monotonic
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import Request, Response
 from pydantic import BaseModel
@@ -21,6 +21,9 @@ class Event(BaseModel):
     elapsed_ms: int
     error: str | None
     exception: str | None
+    # How a sign-in ended, and our own ID of the account. Never an address or a WorkOS ID.
+    outcome: str | None
+    account: UUID | None
 
 
 def failure(request: Request, status: int, code: str) -> Response:
@@ -48,7 +51,7 @@ async def observe(request: Request, call_next: RequestResponseEndpoint) -> Respo
     service = request.app.title
     request.state.request_id = uuid4().hex
     start = monotonic()
-    exception = None
+    exception: str | None = None
     try:
         response = await call_next(request)
     except Exception as exc:
@@ -64,16 +67,19 @@ async def observe(request: Request, call_next: RequestResponseEndpoint) -> Respo
             "Content-Security-Policy": "frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
         }
     )
+    # A route can answer although something it depends on failed, and then names it here.
+    trouble: str | None = getattr(request.state, "trouble", None)
     event = Event(
         service=service,
         route=getattr(request.scope.get("route"), "path", "static_or_unknown"),
         request_id=request.state.request_id,
         status=response.status_code,
         elapsed_ms=round((monotonic() - start) * 1000),
-        exception=exception,
+        exception=exception or trouble,
         error=getattr(request.state, "error", None),
+        outcome=getattr(request.state, "outcome", None),
+        account=getattr(request.state, "account", None),
     )
-    logger.log(
-        logging.ERROR if response.status_code >= 500 else logging.INFO, event.model_dump_json()
-    )
+    failed = response.status_code >= 500 or trouble
+    logger.log(logging.ERROR if failed else logging.INFO, event.model_dump_json())
     return response

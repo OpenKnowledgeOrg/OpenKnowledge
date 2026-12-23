@@ -1,33 +1,54 @@
-"""Offline checks of the actual browser-facing session and access boundaries."""
+"""Sign-in, sessions and accounts, with a fake WorkOS and a real Postgres."""
 
-import json
+import asyncio
 import secrets
-from base64 import urlsafe_b64encode
 from collections.abc import AsyncIterator
-from hashlib import sha256
-from time import time
+from dataclasses import dataclass
+from functools import partial
+from time import monotonic, time
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
-import jwt
 import pytest
-from cryptography.hazmat.primitives.asymmetric import rsa
-from jwt.algorithms import RSAAlgorithm
+from fastapi import FastAPI
 from pydantic import ValidationError
+from sqlalchemy import text
+from sqlalchemy.engine.interfaces import DBAPIConnection
+from sqlalchemy.exc import DBAPIError
 
+from openknowledge_contracts.api import PaperLookup
 from services.app.ingress import CLIENT_IP_HEADER, EDGE_SECRET_HEADER
 from services.app.main import create_app
 from services.app.settings import Settings
-from services.app.user.identity import Identity, Status
+from services.app.user.accounts import Accounts
+from services.app.user.database import pool
+from services.app.user.identity import Person
 from services.observability import logger
+from tests.accounts import (
+    CLIENT,
+    ISSUER,
+    OPERATOR,
+    ORIGIN,
+    RUNTIME,
+    Database,
+    FakeWorkOS,
+    accounts_database,
+    login_settings,
+)
 from tests.test_alpha_search import serving
+from tests.test_graph_postgres import connect
 
 LOGIN = "/api/v1/auth/login"
 CALLBACK = "/api/v1/auth/callback"
 LOGOUT = "/api/v1/auth/logout"
 SESSION = "/api/v1/session"
+INTRODUCTION = "/api/v1/introduction"
 PAPERS = "/api/v1/papers"
+PAPER = f"{PAPERS}/42"
 QUERY = {"q": "private-query"}
+SESSION_COOKIE = "__Host-ok_session"
+LOGIN_COOKIE = "__Host-ok_login"
 EDGE_SECRET = secrets.token_urlsafe(32)
 
 
@@ -46,23 +67,19 @@ def test_cloud_run_rejects_wrong_search_origin(monkeypatch: pytest.MonkeyPatch) 
 
 
 async def test_https_ingress_preserves_browser_origin(monkeypatch: pytest.MonkeyPatch) -> None:
-    origin = "https://app.example.org"
-    monkeypatch.setenv("OK_APP_MODE", "workos")
-    monkeypatch.setenv("OK_APP_ORIGIN", origin)
+    for name, value in login_settings().items():
+        monkeypatch.setenv(name, value)
     monkeypatch.setenv("OK_EDGE_SECRET", EDGE_SECRET)
-    monkeypatch.setenv("WORKOS_CLIENT_ID", "client_Test")
-    monkeypatch.setenv("WORKOS_ISSUER", "https://api.workos.com")
-    monkeypatch.setenv("WORKOS_API_KEY", secrets.token_urlsafe())
     async with (
         serving(create_app(), proxy=True) as url,
         httpx.AsyncClient(
             base_url=url,
-            headers={"Host": "app.example.org", EDGE_SECRET_HEADER: EDGE_SECRET},
+            headers={"Host": "app.example", EDGE_SECRET_HEADER: EDGE_SECRET},
             trust_env=False,
         ) as c,
     ):
         # The visitor check comes before validation: a bad request without an address is still 403.
-        for path in (LOGIN + "?return_to=a&return_to=b", CALLBACK + "?code="):
+        for path in (LOGIN + "?screen=wrong", CALLBACK + "?code="):
             unknown = await c.get(path, headers={"X-Forwarded-Proto": "https"})
             assert unknown.status_code == 403, path
         c.headers[CLIENT_IP_HEADER] = "192.0.2.1"
@@ -72,7 +89,7 @@ async def test_https_ingress_preserves_browser_origin(monkeypatch: pytest.Monkey
         response = await c.get(LOGIN)
         assert response.status_code == 303
         params = parse_qs(urlsplit(response.headers["location"]).query)
-        assert params["redirect_uri"] == [origin + CALLBACK]
+        assert params["redirect_uri"] == [ORIGIN + CALLBACK]
         malformed = await c.get(CALLBACK + "/", params={"code": "private-code"})
         assert malformed.status_code == 404 and "location" not in malformed.headers
 
@@ -103,6 +120,8 @@ async def test_explicit_dev_login(monkeypatch: pytest.MonkeyPatch) -> None:
         assert (
             await c.post(LOGOUT, json={}, headers={**csrf, "Origin": "https://invalid.test"})
         ).status_code == 403
+        # Browsers name the origin of every POST.
+        assert (await c.post(LOGOUT, json={}, headers=csrf)).status_code == 403
         assert (await c.post(LOGOUT, json={}, headers={**csrf, "Origin": url})).status_code == 200
         assert not (await c.get(SESSION)).json()["authenticated"]
     async with httpx.AsyncClient(
@@ -131,7 +150,7 @@ async def test_logout_stream(monkeypatch: pytest.MonkeyPatch) -> None:
         transport=httpx.ASGITransport(app=create_app()), base_url=origin
     ) as c:
         anonymous = await c.post(LOGOUT, headers=headers, content=body())
-        assert anonymous.status_code == 403 and chunks == 0
+        assert anonymous.status_code == 401 and chunks == 0
         await c.get(LOGIN, headers={"Sec-Fetch-Site": "same-origin"})
         token = (await c.get(SESSION)).json()["csrf_token"]
         denied = await c.post(LOGOUT, headers=headers, content=body())
@@ -140,236 +159,478 @@ async def test_logout_stream(monkeypatch: pytest.MonkeyPatch) -> None:
         large = await c.post(LOGOUT, headers=headers, content=body())
         assert large.status_code == 413 and chunks == 2
 
-        async def overlapping() -> AsyncIterator[bytes]:
-            yield b"{"
-            assert (await c.post(LOGOUT, headers=headers, json={})).status_code == 200
-            yield b"}"
 
-        late = await c.post(LOGOUT, headers=headers, content=overlapping())
-        assert late.status_code == 403
-        assert not (await c.get(SESSION)).json()["authenticated"]
+def client(app: FastAPI) -> httpx.AsyncClient:
+    headers = {CLIENT_IP_HEADER: "192.0.2.1", EDGE_SECRET_HEADER: EDGE_SECRET, "Origin": ORIGIN}
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url=ORIGIN, headers=headers
+    )
 
 
-async def test_session_capacity_and_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("OK_APP_MODE", "dev")
-    monkeypatch.setattr("services.app.user.sessions._MAX_SESSIONS", 1)
-    now = 0.0
-    monkeypatch.setattr("services.app.user.sessions.monotonic", lambda: now)
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=create_app()), base_url="http://127.0.0.1:8110"
-    ) as c:
-        headers = {"Sec-Fetch-Site": "same-origin"}
-        assert (await c.get(LOGIN, headers=headers)).status_code == 303
-        assert (await c.get(LOGIN, headers=headers)).status_code == 429
-        assert (await c.get(SESSION)).json()["authenticated"]
-        now = 8 * 3600
-        assert (await c.post(PAPERS, json=QUERY)).status_code == 403
-        assert (await c.get(LOGIN, headers=headers)).status_code == 303
+@dataclass
+class Hosted:
+    app: FastAPI
+    # One browser. Others come from `client`.
+    browser: httpx.AsyncClient
+    workos: FakeWorkOS
+    database: Database
 
+    async def start(self) -> dict[str, str]:
+        """Go to WorkOS and sign in there. Return what the callback then gets."""
+        response = await self.browser.get(LOGIN)
+        query = parse_qs(urlsplit(response.headers["location"]).query)
+        return {
+            "code": self.workos.sign_in(query["code_challenge"][0]),
+            "state": query["state"][0],
+        }
 
-async def test_authkit_boundary(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    origin = "https://app.example"
-    issuer = "https://api.workos.com/user_management/client_Test"
-    secret = secrets.token_urlsafe()
-    for name, value in dict(
-        OK_APP_MODE="workos",
-        OK_APP_ORIGIN=origin,
-        OK_EDGE_SECRET=EDGE_SECRET,
-        WORKOS_API_KEY=secret,
-        WORKOS_ISSUER=issuer,
-        WORKOS_CLIENT_ID="client_Test",
-    ).items():
-        monkeypatch.setenv(name, value)
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    public = RSAAlgorithm.to_jwk(key.public_key(), as_dict=True)
-    account: dict[Identity, Status] = {}
-    ident = Identity(issuer=issuer, subject="user_Test")
-    challenge = ""
-    active = True
-    outage = False
-    revoked = False
-    refreshes = 0
-    sessions_unavailable = False
-    client_id = "client_Test"
-    actor = False
-    impersonated = False
+    async def sign_in(self) -> str:
+        """Return where the browser lands."""
+        return await self.finish(await self.start())
 
-    async def workos(self: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
-        nonlocal revoked, refreshes
-        assert request.url.host == "api.workos.com"
-        path = request.url.path
-        payload: object
-        if path == "/sso/jwks/client_Test":
-            payload = {"keys": [{**public, "kid": "test"}]}
-        elif path == "/user_management/authenticate":
-            body = json.loads(request.content)
-            assert body["client_secret"] == secret and body["client_id"] == "client_Test"
-            if body["grant_type"] == "authorization_code":
-                digest = sha256(body["code_verifier"].encode()).digest()
-                assert urlsafe_b64encode(digest).decode().rstrip("=") == challenge
-                assert body["code"] == "private-code"
-            else:
-                assert body["grant_type"] == "refresh_token" and body["refresh_token"] == secret
-                refreshes += 1
-            now = int(time())
-            claims: dict[str, object] = dict(
-                iss=issuer,
-                sub=ident.subject,
-                sid="session_Test",
-                client_id=client_id,
-                exp=now + (600 if refreshes > 1 else 300 if refreshes else 6),
-                iat=now,
-            )
-            if actor:
-                claims["act"] = {"sub": "user_Other"}
-            token = jwt.encode(
-                claims,
-                key,
-                algorithm="RS256",
-                headers={"kid": "test"},
-            )
-            payload = {"access_token": token, "refresh_token": secret}
-        else:
-            assert request.headers["authorization"] == "Bearer " + secret
-            if path == "/user_management/sessions/revoke":
-                assert json.loads(request.content) == {"session_id": "session_Test"}
-                if revoke_failure:
-                    raise httpx.ReadTimeout(secret)
-                revoked = True
-                return httpx.Response(204, stream=httpx.ByteStream(b""))
-            assert path == "/user_management/users/user_Test/sessions"
-            if sessions_unavailable:
-                return httpx.Response(503, stream=httpx.ByteStream(b""))
-            payload = {
-                "data": [
-                    dict(
-                        id="session_Test",
-                        user_id=ident.subject,
-                        status="active",
-                        impersonator={"id": "user_Admin"} if impersonated else None,
-                    )
-                ]
-                if active
-                else []
-            }
-        return httpx.Response(200, stream=httpx.ByteStream(json.dumps(payload).encode()))
-
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", workos)
-
-    async def lookup(user: Identity) -> Status | None:
-        if outage:
-            raise TimeoutError(secret)
-        return account.get(user)
-
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=create_app(account_lookup=lookup)),
-        base_url=origin,
-        headers={CLIENT_IP_HEADER: "192.0.2.1", EDGE_SECRET_HEADER: EDGE_SECRET},
-    ) as c:
-        monkeypatch.setattr(logger, "handlers", [caplog.handler])
-
-        async def login() -> dict[str, str]:
-            nonlocal challenge
-            response = await c.get(LOGIN)
-            url = urlsplit(response.headers["location"])
-            args = parse_qs(url.query)
-            assert url.netloc == "api.workos.com" and args["redirect_uri"] == [origin + CALLBACK]
-            challenge = args["code_challenge"][0]
-            return {"code": "private-code", "state": args["state"][0]}
-
-        # A full queue of abandoned sign-ins must still accept a new browser.
-        monkeypatch.setattr("services.app.user.sessions._MAX_PENDING", 1)
-        await login()
-        c.cookies.clear()
-        params = await login()
-        assert (
-            await c.get(CALLBACK, params={**params, "state": secrets.token_urlsafe()})
-        ).status_code == 403
-        account[Identity(issuer="other", subject=ident.subject)] = "active"
-        assert (await c.get(CALLBACK, params=await login())).status_code == 403
-        assert refreshes == 1
-        account[ident] = "active"
-        client_id = "client_Other"
-        assert (await c.get(CALLBACK, params=await login())).status_code == 403
-        client_id = "client_Test"
-        actor = True
-        assert (await c.get(CALLBACK, params=await login())).status_code == 403
-        actor = False
-        impersonated = True
-        assert (await c.get(CALLBACK, params=await login())).status_code == 403
-        impersonated = False
-        params = await login()
-        response = await c.get(CALLBACK, params=params)
+    async def finish(self, params: dict[str, str]) -> str:
+        response = await self.browser.get(CALLBACK, params=params)
         assert response.status_code == 303
-        cookie = response.headers.get_list("set-cookie")[0]
-        assert all(
-            flag in cookie for flag in ("Secure", "HttpOnly", "SameSite=lax", "__Host-ok_session=")
+        return response.headers["location"]
+
+    async def session(self) -> dict[str, Any]:
+        response = await self.browser.get(SESSION)
+        assert response.status_code == 200
+        return response.json()
+
+    async def csrf(self) -> dict[str, str]:
+        return {"X-CSRF-Token": (await self.session())["csrf_token"]}
+
+
+@pytest.fixture
+async def hosted(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Hosted]:
+    """The app with login, one invited person and a search service that knows no paper."""
+    settings = login_settings()
+    for name, value in settings.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("OK_EDGE_SECRET", EDGE_SECRET)
+    monkeypatch.setenv("OK_SEARCH_URL", "https://search.example")
+    monkeypatch.setenv("OK_SEARCH_TOKEN", secrets.token_urlsafe())
+    workos = FakeWorkOS(settings["WORKOS_API_KEY"])
+
+    async def answer(_: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        return await workos.answer(request)
+
+    async def no_paper(*_: object, **__: object) -> bytes:
+        return PaperLookup(data=None).model_dump_json().encode()
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", answer)
+    monkeypatch.setattr("services.app.papers.fetch", no_paper)
+    async with accounts_database() as database:
+        await database.invite(workos.email)
+        app = create_app(connect=database.connect)
+        async with app.router.lifespan_context(app), client(app) as browser:
+            yield Hosted(app, browser, workos, database)
+
+
+async def test_an_invited_person_signs_in_and_out(
+    hosted: Hosted, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
+    browser, workos = hosted.browser, hosted.workos
+    assert await hosted.session() == dict(
+        mode="workos",
+        public_search=False,
+        authenticated=False,
+        account="anonymous",
+        introduction=False,
+        csrf_token=None,
+    )
+    assert (await browser.get(PAPER)).status_code == 401
+    params = await hosted.start()
+    signed_in = await browser.get(CALLBACK, params=params)
+    assert signed_in.headers["location"] == "/"
+    cookies = signed_in.headers.get_list("set-cookie")
+    kept = next(cookie for cookie in cookies if cookie.startswith(SESSION_COOKIE))
+    assert all(flag in kept for flag in ("Secure", "HttpOnly", "SameSite=lax", "Path=/"))
+    assert "Domain" not in kept
+    session = await hosted.session()
+    assert session["account"] == "active" and session["introduction"]
+    assert (await browser.get(PAPER)).status_code == 404
+
+    # A change needs our own page: its token and its origin.
+    csrf = {"X-CSRF-Token": session["csrf_token"]}
+    for path in (INTRODUCTION, LOGOUT):
+        for headers in ({}, {"X-CSRF-Token": "wrong"}, {**csrf, "Origin": "https://evil.example"}):
+            assert (await browser.post(path, json={}, headers=headers)).status_code == 403
+    assert (await browser.post(INTRODUCTION, headers=csrf)).status_code == 204
+    assert not (await hosted.session())["introduction"]
+
+    # Again with the old cookie, as if the answer was lost, then without WorkOS.
+    old = browser.cookies[SESSION_COOKIE]
+    for trouble in (None, httpx.Response(404, json={}), httpx.ReadTimeout(old)):
+        browser.cookies.set(SESSION_COOKIE, old, domain="app.example")
+        if trouble:
+            workos.trouble["revoke"] = trouble
+        signed_out = await browser.post(LOGOUT, json={}, headers=csrf)
+        target = httpx.URL(signed_out.json()["redirect_url"])
+        assert (target.scheme, target.host) == ("https", "api.workos.com")
+        assert SESSION_COOKIE not in browser.cookies
+    assert workos.ended == ["session_1"]
+    assert (await browser.get(PAPER)).status_code == 401
+
+    logs = caplog.text
+    assert '"outcome":"signed_in"' in logs and "timeout" in logs.lower()
+    private = [old, *params.values(), *csrf.values(), workos.api_key, EDGE_SECRET]
+    private += [workos.subject, workos.email, "refresh-1", "session_1"]
+    assert not [value for value in private if value in logs]
+
+
+async def test_an_expired_session_can_be_signed_out(hosted: Hosted) -> None:
+    hosted.workos.lifetime = 0
+    await hosted.sign_in()
+    hosted.workos.trouble["authenticate"] = httpx.Response(500)
+    csrf = await hosted.csrf()
+    assert (await hosted.browser.post(LOGOUT, json={}, headers=csrf)).status_code == 200
+    assert hosted.workos.ended == ["session_1"]
+    assert SESSION_COOKIE not in hosted.browser.cookies
+
+
+async def test_the_callback_only_completes_the_sign_in_of_this_browser(hosted: Hosted) -> None:
+    browser, workos = hosted.browser, hosted.workos
+    # Somebody else's sign-in, sent to this browser as a link.
+    foreign = await hosted.start()
+    browser.cookies.clear()
+    assert await hosted.finish(foreign) == "/?sign_in=retry"
+    own = await hosted.start()
+    assert await hosted.finish(foreign) == "/?sign_in=retry"
+    assert await hosted.finish({**own, "state": ""}) == "/?sign_in=retry"
+    assert workos.calls == [] and SESSION_COOKIE not in browser.cookies
+    # That did not end the browser's own sign-in. What else is in the address has no effect.
+    login = browser.cookies[LOGIN_COOKIE]
+    noise = {"next": "https://evil.example", "return_to": "//evil.example"}
+    assert await hosted.finish({**own, **noise}) == "/"
+    assert LOGIN_COOKIE not in browser.cookies
+    first = browser.cookies[SESSION_COOKIE]
+
+    # The Back button, and a replay with the login cookie.
+    calls = len(workos.calls)
+    assert await hosted.finish(own) == "/"
+    assert len(workos.calls) == calls and browser.cookies[SESSION_COOKIE] == first
+    browser.cookies.set(LOGIN_COOKIE, login, domain="app.example")
+    assert await hosted.finish(own) == "/?sign_in=retry"
+
+    refused = {**await hosted.start(), "error": "access_denied"}
+    refused["error_description"] = "https://evil.example"
+    assert await hosted.finish(refused) == "/?sign_in=retry"
+
+
+async def test_a_late_callback_starts_again(
+    hosted: Hosted, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    params = await hosted.start()
+    monkeypatch.setattr("services.app.user.sessions.time", lambda: time() + 601)
+    assert await hosted.finish(params) == "/?sign_in=retry"
+    assert hosted.workos.calls == []
+
+
+async def test_a_planted_session_is_replaced(hosted: Hosted) -> None:
+    await hosted.sign_in()
+    planted = hosted.browser.cookies[SESSION_COOKIE]
+    csrf = await hosted.csrf()
+    hosted.workos.subject, hosted.workos.email = "user_Victim", "victim@example.org"
+    await hosted.sign_in()
+    assert hosted.browser.cookies[SESSION_COOKIE] != planted
+    assert (await hosted.session())["account"] == "pending"
+    assert await hosted.csrf() != csrf
+
+
+async def test_a_cookie_only_works_unchanged_and_in_its_place(hosted: Hosted) -> None:
+    browser = hosted.browser
+    params = await hosted.start()
+    login = browser.cookies[LOGIN_COOKIE]
+    await hosted.finish(params)
+    session = browser.cookies[SESSION_COOKIE]
+    hosted.workos.calls.clear()
+    middle = len(session) // 2
+    changed = session[:middle] + ("A" if session[middle] != "A" else "B") + session[middle + 1 :]
+    for value in (login, changed, session[:-8], "x"):
+        browser.cookies.set(SESSION_COOKIE, value, domain="app.example")
+        assert (await browser.get(PAPER)).status_code == 401
+        assert (await hosted.session())["account"] == "anonymous"
+    browser.cookies.clear()
+    browser.cookies.set(LOGIN_COOKIE, session, domain="app.example")
+    assert await hosted.finish(params) == "/?sign_in=retry"
+    assert hosted.workos.calls == []
+
+
+@pytest.mark.parametrize(
+    "claims",
+    [
+        {"client_id": "client_Other"},
+        {"iss": "https://api.workos.com/user_management/client_Other"},
+        {"act": {"sub": "user_Admin"}},
+        {"sub": "user_Other"},
+        {"sub_profile": "agent"},
+        # WorkOS names the impersonator beside the token as well.
+        {},
+    ],
+)
+async def test_a_token_that_is_not_for_this_person_and_app_is_refused(
+    hosted: Hosted, claims: dict[str, object]
+) -> None:
+    hosted.workos.claims = claims
+    if not claims:
+        hosted.workos.impersonator = {"email": "admin@example.org", "reason": "support"}
+    assert await hosted.sign_in() == "/?sign_in=retry"
+    assert SESSION_COOKIE not in hosted.browser.cookies
+    assert await hosted.database.run("SELECT 1 FROM app.accounts") == []
+
+
+async def test_a_session_too_large_for_a_cookie_is_an_outage(hosted: Hosted) -> None:
+    hosted.workos.claims = {"extra": "x" * 3000}
+    assert await hosted.sign_in() == "/?sign_in=unavailable"
+    assert SESSION_COOKIE not in hosted.browser.cookies
+
+
+async def test_a_decision_counts_from_the_next_request(hosted: Hosted) -> None:
+    browser, workos, database = hosted.browser, hosted.workos, hosted.database
+    workos.subject, workos.email = "user_Waiting", "waiting@example.org"
+    assert await hosted.sign_in() == "/"
+    for status, code in (("pending", 403), ("active", 404), ("revoked", 403)):
+        if status != "pending":
+            await database.set_status(workos.subject, status)
+        answer = await browser.get(PAPER)
+        assert answer.status_code == code
+        assert (await hosted.session())["account"] == status
+    assert answer.json()["code"] == "account_revoked"
+    # An invite does not undo a revocation.
+    await database.invite(workos.email)
+    assert await hosted.sign_in() == "/"
+    assert await database.status(workos.subject) == "revoked"
+
+    await database.run("DELETE FROM app.accounts")
+    assert (await browser.get(PAPER)).status_code == 401
+    assert SESSION_COOKIE not in browser.cookies
+
+
+async def test_without_the_database_nobody_gets_in_or_loses_the_session(
+    hosted: Hosted, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    browser = hosted.browser
+    await hosted.sign_in()
+    session = browser.cookies[SESSION_COOKIE]
+    csrf = await hosted.csrf()
+    await hosted.database.reachable(False)
+    refused = await browser.get(PAPER)
+    assert refused.status_code == 503 and refused.json()["code"] == "accounts_unavailable"
+    state = await hosted.session()
+    assert state["account"] == "unavailable" and state["authenticated"]
+    assert (await browser.post(INTRODUCTION, headers=csrf)).status_code == 503
+    assert await hosted.sign_in() == "/?sign_in=unavailable"
+    assert browser.cookies[SESSION_COOKIE] == session
+    await hosted.database.reachable(True)
+    assert (await browser.get(PAPER)).status_code == 404
+
+    async def never(**_: object) -> DBAPIConnection:
+        await asyncio.sleep(60)
+        raise AssertionError("waited for a database that does not answer")
+
+    monkeypatch.setattr("services.app.user.sessions._CHECK_SECONDS", 0.2)
+    async with client(create_app(connect=never)) as other:
+        other.cookies.set(SESSION_COOKIE, session, domain="app.example")
+        assert (await other.get(PAPER)).status_code == 503
+        assert SESSION_COOKIE in other.cookies
+
+
+async def test_an_invite_admits_one_verified_address_once(hosted: Hosted) -> None:
+    database = hosted.database
+    await database.invite("expired@example.org", days=-1)
+    await database.invite("withdrawn@example.org", withdrawn=True)
+    engine = pool(database.connect)
+    accounts = Accounts(engine, ISSUER)
+
+    async def sign_in(subject: str, email: str, verified: bool = True) -> str:
+        person = Person(subject=subject, email=email, email_verified=verified)
+        return (await accounts.sign_in(person)).status
+
+    try:
+        assert await sign_in("user_A", "invited@example.org", verified=False) == "pending"
+        assert await sign_in("user_B", "expired@example.org") == "pending"
+        assert await sign_in("user_C", "withdrawn@example.org") == "pending"
+        both = await asyncio.gather(
+            sign_in("user_D", "Invited@example.org"), sign_in("user_E", " invited@example.org")
         )
-        assert (await c.get(CALLBACK, params=params)).status_code == 403
-        assert (await c.get(SESSION)).json()["authenticated"]
-        # Force a refresh, then lose the provider session lookup after rotation.
-        monkeypatch.setattr("services.app.user.workos.time", lambda: time() + 295)
-        sessions_unavailable = True
-        assert (await c.get(SESSION)).status_code == 503
-        sessions_unavailable = False
-        assert (await c.get(SESSION)).json()["authenticated"]
-        assert refreshes == 2
-        outage = True
-        denied = await c.post(PAPERS, json=QUERY)
-        assert denied.status_code == 503 and secret not in denied.text
-        assert denied.json()["request_id"] == denied.headers["x-request-id"]
-        outage = False
-        account[ident] = "revoked"
-        assert (await c.post(PAPERS, json=QUERY)).status_code == 403
-        account[ident] = "active"
-        assert not (await c.get(SESSION)).json()["authenticated"]
-        assert (await c.get(CALLBACK, params=await login())).status_code == 303
-        active = False
-        assert not (await c.get(SESSION)).json()["authenticated"]
-        active = True
-        for revoke_failure in (False, True):
-            revoked = False
-            assert (await c.get(CALLBACK, params=await login())).status_code == 303
-            csrf = (await c.get(SESSION)).json()["csrf_token"]
-            session = c.cookies["__Host-ok_session"]
-            response = await c.post(
-                LOGOUT, json={}, headers={"Origin": origin, "X-CSRF-Token": csrf}
-            )
-            assert revoked != revoke_failure
-            assert response.json()["redirect_url"].startswith(
-                "https://api.workos.com/user_management/sessions/logout?"
-            )
-            assert "__Host-ok_session" not in c.cookies
-            # Replay the original request as if the browser never received the response.
-            c.cookies.set("__Host-ok_session", session, domain="app.example")
-            assert (await c.post(PAPERS, json=QUERY)).status_code == 403
-            headers = {"Origin": origin, "X-CSRF-Token": csrf}
-            bad = await c.post(LOGOUT, json={}, headers={**headers, "X-CSRF-Token": "wrong"})
-            assert bad.status_code == 403
-            retry = await c.post(LOGOUT, json={}, headers=headers)
-            if revoke_failure:
-                assert retry.status_code == 200 and retry.json() == response.json()
-                assert "__Host-ok_session" not in c.cookies
-                c.cookies.set("__Host-ok_session", session, domain="app.example")
-                assert not (await c.get(SESSION)).json()["authenticated"]
-                monkeypatch.setattr("services.app.user.sessions.monotonic", lambda: float("inf"))
-                assert (await c.post(LOGOUT, json={}, headers=headers)).status_code == 403
-            else:
-                assert retry.status_code == 403
-            c.cookies.clear()
-        logs = caplog.text
-        assert denied.headers["x-request-id"] in logs and "provider_revoke_unavailable" in logs
-        assert not any(
-            v in logs
-            for v in (
-                secret,
-                EDGE_SECRET,
-                session,
-                csrf,
-                "private-query",
-                "private-code",
-                ident.subject,
-            )
+        assert sorted(both) == ["active", "pending"]
+        await database.invite("twice@example.org")
+        twice = await asyncio.gather(
+            sign_in("user_F", "twice@example.org"), sign_in("user_F", "twice@example.org")
         )
+        assert twice == ["active", "active"]
+    finally:
+        await accounts.close()
+
+
+async def test_database_roles_have_only_their_rights(hosted: Hosted) -> None:
+    await hosted.sign_in()
+    engines = {role: connect(role) for role in (RUNTIME, OPERATOR)}
+
+    async def run(role: str, sql: str) -> None:
+        async with engines[role].begin() as connection:
+            await connection.execute(text(sql))
+
+    allowed = [
+        (OPERATOR, "INSERT INTO app.invites (email) VALUES ('new@example.org')"),
+        (OPERATOR, "UPDATE app.invites SET withdrawn_at = now() WHERE accepted_at IS NULL"),
+        (
+            OPERATOR,
+            "UPDATE app.accounts SET status = 'revoked', status_at = now(), status_by = 'x'",
+        ),
+        (OPERATOR, "DELETE FROM app.accounts"),
+    ]
+    denied = [
+        (RUNTIME, "INSERT INTO app.invites (email) VALUES ('new@example.org')"),
+        (RUNTIME, "UPDATE app.invites SET email = 'new@example.org'"),
+        (RUNTIME, "UPDATE app.invites SET expires_at = now() + interval '1 year'"),
+        (RUNTIME, "DELETE FROM app.invites"),
+        (RUNTIME, "DELETE FROM app.accounts"),
+        (RUNTIME, "UPDATE app.accounts SET subject = 'user_Other'"),
+        (
+            RUNTIME,
+            "INSERT INTO app.accounts (issuer, subject, email, status) "
+            "VALUES ('i', 's', 'e', 'active')",
+        ),
+        (OPERATOR, "INSERT INTO app.accounts (issuer, subject, email) VALUES ('i', 's', 'e')"),
+        (OPERATOR, "UPDATE app.accounts SET subject = 'user_Other'"),
+        *(
+            (role, sql)
+            for role in engines
+            for sql in (
+                "TRUNCATE app.accounts CASCADE",
+                "CREATE TABLE app.shadow (id int)",
+                "SET ROLE app_owner",
+            )
+        ),
+    ]
+    try:
+        for role, sql in denied:
+            with pytest.raises(DBAPIError, match="permission denied|must be owner"):
+                await run(role, sql)
+        for role, sql in allowed:
+            await run(role, sql)
+        # The accepted invite went with its account.
+        left = await hosted.database.run("SELECT email FROM app.invites")
+        assert [invite.email for invite in left] == ["new@example.org"]
+    finally:
+        for engine in engines.values():
+            await engine.dispose()
+
+
+async def test_renewal_keeps_the_session(hosted: Hosted) -> None:
+    browser, workos, database = hosted.browser, hosted.workos, hosted.database
+    # Every request has to renew this session.
+    workos.lifetime = 0
+    await hosted.sign_in()
+    csrf = await hosted.csrf()
+
+    async def renewed(status: int) -> None:
+        before = browser.cookies[SESSION_COOKIE]
+        assert (await browser.get(PAPER)).status_code == status
+        assert browser.cookies[SESSION_COOKIE] != before
+
+    await renewed(404)
+    # A refusal and an outage must carry the renewed session too.
+    await database.set_status(workos.subject, "revoked")
+    await renewed(403)
+    await database.reachable(False)
+    await renewed(503)
+    await database.reachable(True)
+    assert await hosted.csrf() == csrf
+
+    session = browser.cookies[SESSION_COOKIE]
+    for trouble in (
+        httpx.Response(401, json={"message": "wrong key"}),
+        httpx.Response(429, headers={"retry-after": "60"}),
+        httpx.Response(400, json={"error": "invalid_client"}),
+        httpx.Response(200, json={"access_token": 1}),
+        httpx.Response(500),
+        httpx.ReadTimeout("slow"),
+    ):
+        workos.trouble["authenticate"] = trouble
+        assert (await browser.get(PAPER)).status_code == 503
+        assert browser.cookies[SESSION_COOKIE] == session
+    for refusal in (
+        httpx.Response(400, json={"error": "invalid_grant"}),
+        httpx.Response(403, json={"code": "mfa_challenge"}),
+    ):
+        browser.cookies.set(SESSION_COOKIE, session, domain="app.example")
+        workos.trouble["authenticate"] = refusal
+        assert (await browser.get(PAPER)).status_code == 401
+        assert SESSION_COOKIE not in browser.cookies
+
+
+async def test_a_renewal_for_another_person_or_session_is_refused(hosted: Hosted) -> None:
+    browser, workos = hosted.browser, hosted.workos
+    workos.lifetime = 0
+    await hosted.sign_in()
+    session = browser.cookies[SESSION_COOKIE]
+    workos.claims = {"sid": "session_Other"}
+    assert (await browser.get(PAPER)).status_code == 401
+    # The other account may do everything, so only the mismatch can refuse it.
+    await hosted.database.run("UPDATE app.accounts SET subject = 'user_Other'")
+    workos.claims, workos.subject = {}, "user_Other"
+    browser.cookies.set(SESSION_COOKIE, session, domain="app.example")
+    assert (await browser.get(PAPER)).status_code == 401
+
+
+@pytest.mark.parametrize("seconds", [-5, 5])
+async def test_the_clock_may_be_off(hosted: Hosted, seconds: int) -> None:
+    now = int(time()) + seconds
+    hosted.workos.claims = {"iat": now, "exp": now + 300}
+    assert await hosted.sign_in() == "/"
+    assert (await hosted.browser.get(PAPER)).status_code == 404
+
+
+def later(seconds: int) -> float:
+    return monotonic() + seconds
+
+
+async def test_a_new_signing_key_signs_nobody_out(
+    hosted: Hosted, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hosted.workos.lifetime = 0
+    await hosted.sign_in()
+    hosted.workos.kid = "second"
+    # The key list was loaded a moment ago and is not loaded again yet.
+    assert (await hosted.browser.get(PAPER)).status_code == 503
+    monkeypatch.setattr("services.signing.monotonic", partial(later, 31))
+    assert (await hosted.browser.get(PAPER)).status_code == 404
+
+
+async def test_known_keys_outlive_an_outage_of_the_key_list(
+    hosted: Hosted, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await hosted.sign_in()
+    hosted.workos.trouble[CLIENT] = httpx.Response(500)
+    for seconds, status in ((400, 404), (4000, 503)):
+        monkeypatch.setattr("services.signing.monotonic", partial(later, seconds))
+        assert (await hosted.browser.get(PAPER)).status_code == status
+    assert SESSION_COOKIE in hosted.browser.cookies
+
+
+async def test_public_search_leaves_accounts_alone(
+    hosted: Hosted, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hosted.workos.lifetime = 0
+    await hosted.sign_in()
+    expired = hosted.browser.cookies[SESSION_COOKIE]
+    hosted.workos.lifetime = 300
+    await hosted.sign_in()
+    valid = hosted.browser.cookies[SESSION_COOKIE]
+    hosted.workos.calls.clear()
+
+    async def no_database(**_: object) -> DBAPIConnection:
+        raise AssertionError("public search used the database")
+
+    monkeypatch.setenv("OK_PUBLIC_SEARCH", "true")
+    async with client(create_app(connect=no_database)) as visitor:
+        for cookie in (valid, expired, "broken"):
+            visitor.cookies.set(SESSION_COOKIE, cookie, domain="app.example")
+            answer = await visitor.get(PAPER)
+            assert answer.status_code == 404 and "set-cookie" not in answer.headers
+    assert hosted.workos.calls == []

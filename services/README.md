@@ -50,11 +50,12 @@ web version, review it and change that SHA. `search` and `graph` have no web fil
 build for authenticated requests. For local development, open `http://127.0.0.1:8110/` directly and choose **Dev login**.
 
 ```sh
-OK_APP_MODE=dev uv run --locked --only-group services uvicorn services.app.main:create_app --factory --host 127.0.0.1 --port 8110 --no-proxy-headers --no-access-log
+OK_APP_MODE=dev uv run --locked --only-group services --only-group app uvicorn services.app.main:create_app --factory --host 127.0.0.1 --port 8110 --no-proxy-headers --no-access-log
 ```
 
 Dev requires direct loopback HTTP with a matching numeric host and port. Do not proxy or
-tunnel it. Leave app origin, WorkOS settings and allowlist unset. Search is optional and
+tunnel it. Leave app origin, WorkOS, cookie and database settings unset. There is one
+fixed, active account and no database, and a restart signs you out. Search is optional and
 must use a loopback IP in this mode. Keep proxy header handling disabled for dev.
 
 For `OK_APP_MODE=workos`, set `OK_APP_ORIGIN` to the external HTTPS origin and
@@ -65,26 +66,75 @@ load balancer and service request logs before enabling traffic, including OAuth 
 Set `WORKOS_CLIENT_ID`, `WORKOS_API_KEY` and the exact `WORKOS_ISSUER` from the environment's
 [AuthKit session configuration](https://workos.com/docs/authkit/sessions). Use the standard
 RS256 access token with `client_id` and no custom audience. Register the app origin plus
-`/api/v1/auth/callback` as the redirect URI and the origin plus `/` as the sign-out URI.
-`OK_ALLOWED_USERS` is a JSON array of invited WorkOS user IDs for that issuer. Empty denies
-everyone. Restart to apply changes. Email never links accounts.
+`/api/v1/auth/callback` as the redirect URI, plus `/api/v1/auth/login` as the initiate login URI
+and plus `/` as the sign-out URI. Set the maximum session length and the inactivity limit there to
+14 days and the access token to 5 minutes, and switch sign-up off. The other required settings are under [accounts](#accounts).
 
-Run **one app instance with one worker**. Opaque cookies refer to in-memory sessions
-(maximum 1,024, eight hours). Restarts lose sessions and pending logins. On each protected
-request the app rechecks account access and the active WorkOS session within the first
-100 sessions. Provider outages deny reads. Logout clears local access first and sends the
-browser to hosted logout even if server revocation fails. Shared transactional storage for
-sessions, refresh rotation and pending logins is required before scaling out. Account
-persistence, libraries and history require separate storage.
+WorkOS holds the session and ends it after 14 days. The browser keeps its tokens in an encrypted
+cookie, and the app stores no session, so a restart signs nobody out. The app checks the access
+token itself and renews it at WorkOS once it has run out. Every account route also reads the account from
+Postgres, so a revoked account is refused on its next request. A session that was ended at WorkOS
+stays usable until its access token runs out.
+
+| Answer | Meaning |
+| --- | --- |
+| `401 signed_out` | No session, or a clear refusal by WorkOS. The cookie is removed |
+| `403 account_pending`, `403 account_revoked` | Signed in, but the account is not active |
+| `503 accounts_unavailable` | WorkOS or Postgres cannot answer. The cookie stays |
+
+`GET /api/v1/session` always answers and calls it `unavailable` in the last case. The log names the
+kind of error, and for a sign-in the account ID, but never an address, token or WorkOS ID.
+Logout removes the cookie first and sends the browser to the hosted logout even if WorkOS did not
+answer.
+
+Login needs no single instance, but the [limits](#limits) count within one process. Run **one app
+instance with one worker** until they are shared.
+
+### Accounts
+
+| Setting | Value |
+| --- | --- |
+| `OK_COOKIE_KEY` | From `Fernet.generate_key()`. A new key signs everybody out |
+| `OK_DATABASE_INSTANCE` | Cloud SQL instance as `project:region:name`, reached over its private address |
+| `OK_DATABASE_USER` | IAM database user of the app's service account, without `.gserviceaccount.com` |
+| `OK_DATABASE_NAME` | `openknowledge` unless set |
+
+The service account needs the roles Cloud SQL Client and Cloud SQL Instance User. The app
+connects on the first use and starts without a database.
+
+A new account is `pending`. It becomes `active` when its verified address has an open invite, or
+when an operator decides so. Only the WorkOS user identifies an account. An address never links
+two of them.
+
+The schema is in `migrations/postgres`, for [goose](https://github.com/pressly/goose). Before the
+first migration, run this once as `postgres` in the database:
+
+```sql
+CREATE ROLE app_owner NOLOGIN;
+CREATE ROLE app_runtime NOLOGIN;
+CREATE ROLE app_operator NOLOGIN;
+GRANT app_owner TO CURRENT_USER;
+CREATE SCHEMA app AUTHORIZATION app_owner;
+REVOKE CONNECT ON DATABASE openknowledge FROM PUBLIC;
+GRANT CONNECT ON DATABASE openknowledge TO app_owner, app_runtime, app_operator;
+```
+
+Then make the app's database user a member of `app_runtime` only. `app_operator` is for the people
+who invite and approve. Migrate as `app_owner` before the deployment that needs it, with
+`GOOSE_DBSTRING` holding the connection and `options='-c role=app_owner'`:
+
+```sh
+GOOSE_DRIVER=postgres goose -dir migrations/postgres -table app.goose_db_version up
+```
 
 ## Public search
 
 Search is `POST /api/v1/papers` with a JSON search request, so the search text never appears in
 a URL. A query string there is refused. Paper pages are `GET /api/v1/papers/{id}`.
 `OK_PUBLIC_SEARCH=true` opens both without login, and `public_search` in `GET /api/v1/session`
-tells the web client so. These two routes then never read a session or call WorkOS, and results
-end at `PUBLIC_WINDOW` in `services/app/papers.py`. The switch is off by default, needs an
-HTTPS `OK_APP_ORIGIN`, works with login `disabled` or `workos`, and is refused in `dev`.
+tells the web client so. These two routes then never read a session or call WorkOS or Postgres,
+and results end at `PUBLIC_WINDOW` in `services/app/papers.py`. The switch is off by default, needs
+an HTTPS `OK_APP_ORIGIN`, works with login `disabled` or `workos`, and is refused in `dev`.
 Abstracts and TLDRs stay null there, with `text_hidden` true, until `OK_PUBLIC_ABSTRACTS=true`.
 The TLS, `FORWARDED_ALLOW_IPS` and Host rules for WorkOS apply here too.
 
@@ -125,7 +175,6 @@ instance and worker described above.
 
 Still open before switching this on: the public edge with its own limits and the cost of
 common-word searches under load. `OK_PUBLIC_ABSTRACTS` also waits for a legal check.
-Pending logins still share one table, which many addresses together can fill.
 
 ## Private graph worker
 

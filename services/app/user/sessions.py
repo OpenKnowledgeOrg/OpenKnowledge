@@ -1,19 +1,21 @@
-"""Bounded server-side sessions for a single Alpha app process."""
+"""Sign-in, sign-out and the one check that every account route shares."""
 
 import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from hashlib import sha256
+from dataclasses import dataclass
 from secrets import compare_digest, token_urlsafe
-from time import monotonic
+from time import time
 from typing import Annotated
+from uuid import UUID
 
+from cryptography.fernet import Fernet
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import SecretStr
 
 from openknowledge_contracts.api import (
-    CallbackRequest,
+    AccountState,
     LoginRequest,
     LogoutRequest,
     LogoutResponse,
@@ -22,246 +24,239 @@ from openknowledge_contracts.api import (
 from services.app.ingress import identify, require_origin
 from services.app.limits import LOGIN, Limiter
 from services.app.settings import Settings
-from services.app.user.identity import Access, AccountLookup, Identity, Status
-from services.app.user.workos import Grant, WorkOS
+from services.app.user.accounts import Accounts
+from services.app.user.cookies import LOGIN_COOKIE, Cookies
+from services.app.user.database import CloudSQL, Connect, pool
+from services.app.user.identity import Account, Grant
+from services.app.user.workos import WorkOS
 from services.http import Problem, RateLimited, read_json
 
-_LIFETIME = 8 * 3600
-_MAX_PENDING = 512
-_MAX_SESSIONS = 1024
-_STATE_COOKIE = "__Host-ok_login"
-_DEV_USER = Identity(issuer="loopback", subject="development")
+# For everything one request needs from WorkOS and Postgres.
+_CHECK_SECONDS = 6
+_SIGN_OUT_SECONDS = 3
+# The only places a sign-in can end. "retry": start again, "unavailable": try again later.
+_HOME = "/"
+_RETRY = "/?sign_in=retry"
+_UNAVAILABLE = "/?sign_in=unavailable"
 
-
-class _Pending(BaseModel):
-    state: SecretStr
-    verifier: SecretStr
-    expires: float
-
-
-class _Handoff(BaseModel):
-    redirect: SecretStr
-    expires: float
-
-
-class _Session(BaseModel):
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-    csrf: SecretStr = Field(default_factory=lambda: SecretStr(token_urlsafe()))
-    grant: Grant | None
-    expires: float
-    lock: asyncio.Lock = Field(default_factory=asyncio.Lock, exclude=True)
+_DEV_ACCOUNT = Account(id=UUID(int=0), status="active", introduced=True)
 
 
 @asynccontextmanager
-async def _deadline() -> AsyncGenerator[None]:
+async def _checking(request: Request) -> AsyncGenerator[None]:
+    """Turn every kind of trouble into one 503. Only the log tells what it was."""
     try:
-        async with asyncio.timeout(7):
+        async with asyncio.timeout(_CHECK_SECONDS):
             yield
-    except Problem:
-        raise
-    except Exception:
-        raise Problem(503, "access_unavailable") from None
+    except Exception as error:
+        cause = type(error).__name__
+        if isinstance(error, Problem):
+            if error.status != 503:
+                raise
+            cause = error.code
+        request.state.trouble = getattr(request.state, "trouble", cause)
+        raise Problem(503, "accounts_unavailable") from None
+
+
+@dataclass(frozen=True)
+class _Hosted:
+    workos: WorkOS
+    accounts: Accounts
+    sql: CloudSQL
 
 
 class Sessions:
-    def __init__(
-        self, config: Settings, limiter: Limiter, lookup: AccountLookup | None = None
-    ) -> None:
-        self.config = config
-        self.limiter = limiter
-        self.provider = WorkOS(config) if config.ok_app_mode == "workos" else None
-        self.cookie = "__Host-ok_session" if self.provider else "ok_dev_session"
-        self.access = Access(lookup or self._status)
-        self.pending: dict[str, _Pending] = {}
-        self.sessions: dict[str, _Session] = {}
-        self.handoffs: dict[str, _Handoff] = {}
+    def __init__(self, config: Settings, limiter: Limiter, connect: Connect | None = None) -> None:
+        self._config = config
+        self._limiter = limiter
+        self._hosted: _Hosted | None = None
+        if config.ok_app_mode == "workos":
+            workos = WorkOS(config)
+            sql = CloudSQL(config)
+            accounts = Accounts(pool(connect or sql.connect), workos.issuer)
+            self._hosted = _Hosted(workos, accounts, sql)
+        key = config.ok_cookie_key or SecretStr(Fernet.generate_key().decode())
+        self.cookies = Cookies(key, secure=config.ok_app_mode != "dev")
 
-    async def _status(self, identity: Identity) -> Status | None:
-        if self.config.ok_app_mode == "dev" and identity == _DEV_USER:
-            return "active"
-        if (
-            self.provider
-            and identity.issuer == self.provider.issuer
-            and identity.subject in self.config.ok_allowed_users
-        ):
-            return "active"
-        return None
+    async def close(self) -> None:
+        if self._hosted:
+            await self._hosted.workos.close()
+            await self._hosted.accounts.close()
+            await self._hosted.sql.close()
 
     def _origin(self, request: Request) -> str:
         # Public search accepts the app origin while login stays disabled.
-        if self.config.ok_app_mode == "disabled":
+        if self._config.ok_app_mode == "disabled":
             raise Problem(403, "access_denied")
-        return require_origin(request, self.config)
+        return require_origin(request, self._config)
 
     # A dependency, so that it runs before the parameters are validated.
     async def _admit_login(self, request: Request) -> None:
         self._origin(request)
-        self.limiter.spend(identify(request, self.config), LOGIN)
+        self._limiter.spend(identify(request, self._config), LOGIN)
 
-    def _prune(self) -> None:
-        now = monotonic()
-        for records in (self.pending, self.sessions, self.handoffs):
-            for key in [k for k, v in records.items() if v.expires <= now]:
-                del records[key]
-
-    async def _current(self, request: Request) -> _Session | None:
+    def _grant(self, request: Request) -> Grant:
         self._origin(request)
-        key = request.cookies.get(self.cookie, "")
-        session = self.sessions.get(key)
-        if session is None:
-            return None
-        try:
-            async with _deadline(), session.lock:
-                if session.expires <= monotonic():
-                    raise Problem(403, "access_denied")
-                if self.provider:
-                    if not session.grant:
-                        raise Problem(403, "access_denied")
-                    # Refresh may rotate the token. Keep it even if the next lookup times out.
-                    session.grant = await self.provider.refresh_if_needed(session.grant)
-                    await self.provider.require_active(session.grant)
-                    identity = session.grant.identity
-                else:
-                    identity = _DEV_USER
-                await self.access.require_active(identity)
-                if self.sessions.get(key) is session:
-                    return session
-        except Problem as error:
-            if error.status != 403:
-                raise
-            self.sessions.pop(key, None)
-        return None
+        grant = self.cookies.grant(request)
+        if grant is None:
+            raise Problem(401, "signed_out")
+        return grant
 
-    async def require_access(self, request: Request) -> None:
-        if not await self._current(request):
+    def _grant_to_change(self, request: Request) -> Grant:
+        """Refuse a change that another site asked for."""
+        grant = self._grant(request)
+        supplied = request.headers.get("x-csrf-token", "")
+        if not request.headers.get("origin") or not compare_digest(
+            supplied.encode(), self.cookies.csrf(grant).encode()
+        ):
             raise Problem(403, "access_denied")
+        return grant
 
-    async def _start(self, request: Request, grant: Grant | None) -> RedirectResponse:
-        async with _deadline():
-            if self.provider and grant:
-                grant = await self.provider.refresh_if_needed(grant)
-                await self.provider.require_active(grant)
-            await self.access.require_active(grant.identity if grant else _DEV_USER)
-        self._prune()
-        if len(self.sessions) >= _MAX_SESSIONS:
-            raise RateLimited(60)
-        self.sessions.pop(request.cookies.get(self.cookie, ""), None)
-        key = token_urlsafe()
-        self.sessions[key] = _Session(grant=grant, expires=monotonic() + _LIFETIME)
-        response = RedirectResponse("/", 303)
-        response.set_cookie(
-            self.cookie,
-            key,
-            max_age=_LIFETIME,
-            secure=bool(self.provider),
-            httponly=True,
-            samesite="lax",
-        )
-        if self.provider:
-            response.delete_cookie(_STATE_COOKIE, secure=True, httponly=True)
-        return response
+    async def _account(self, request: Request, grant: Grant) -> Account:
+        """Only a clear refusal drops the cookie. A renewed one is sent with every answer."""
+        if not self._hosted:
+            return _DEV_ACCOUNT
+        try:
+            async with _checking(request):
+                current = await self._hosted.workos.current(grant)
+                if current is not grant:
+                    self.cookies.keep(request, current)
+                account = await self._hosted.accounts.find(current.subject)
+                if account is None:
+                    raise Problem(401, "signed_out")
+                return account
+        except Problem as problem:
+            if problem.status == 401:
+                self.cookies.drop(request)
+            raise
+
+    async def _active(self, request: Request, grant: Grant) -> Account:
+        account = await self._account(request, grant)
+        if account.status != "active":
+            raise Problem(403, f"account_{account.status}")
+        return account
+
+    async def require_active(self, request: Request) -> None:
+        await self._active(request, self._grant(request))
+
+    async def _finish(self, request: Request, hosted: _Hosted, response: Response) -> str:
+        """Complete a sign-in and return where to go. Nothing in the request can choose that."""
+        try:
+            self._limiter.spend(identify(request, self._config), LOGIN)
+        except RateLimited:
+            return _UNAVAILABLE
+        attempt = self.cookies.attempt(request)
+        state = request.query_params.get("state", "")
+        if (
+            attempt is None
+            or attempt.expires <= time()
+            or not compare_digest(state.encode(), attempt.state.encode())
+        ):
+            # Often the Back button after a sign-in that worked.
+            return _HOME if self.cookies.grant(request) else _RETRY
+        self.cookies.clear(response, LOGIN_COOKIE)
+        code = request.query_params.get("code", "")
+        if "error" in request.query_params or not 0 < len(code) <= 2048:
+            return _RETRY
+        try:
+            async with _checking(request):
+                grant, person = await hosted.workos.exchange(code, attempt.verifier)
+                account = await hosted.accounts.sign_in(person)
+                # Always a new cookie, so nobody continues in a session that was there before.
+                self.cookies.keep(request, grant)
+        except Problem as problem:
+            if problem.status != 401:
+                return _UNAVAILABLE
+            request.state.outcome = "denied"
+            return _RETRY
+        outcomes = {"active": "signed_in", "pending": "pending", "revoked": "denied"}
+        request.state.outcome = outcomes[account.status]
+        request.state.account = account.id
+        return _HOME
 
     def routes(self) -> APIRouter:
         router = APIRouter()
 
         @router.get("/session")
         async def session(request: Request) -> SessionResponse:
-            mode = self.config.ok_app_mode
-            current = await self._current(request) if mode != "disabled" else None
+            mode = self._config.ok_app_mode
+            state: AccountState = "anonymous"
+            csrf = None
+            introduction = False
+            try:
+                if mode != "disabled":
+                    grant = self._grant(request)
+                    csrf = self.cookies.csrf(grant)
+                    account = await self._account(request, grant)
+                    state = account.status
+                    introduction = state == "active" and not account.introduced
+            except Problem as problem:
+                if problem.status == 503:
+                    state = "unavailable"
+                elif problem.status != 401:
+                    raise
+            authenticated = state != "anonymous"
             return SessionResponse(
                 mode=mode,
-                public_search=self.config.ok_public_search,
-                authenticated=current is not None,
-                csrf_token=current.csrf.get_secret_value() if current else None,
+                public_search=self._config.ok_public_search,
+                authenticated=authenticated,
+                account=state,
+                introduction=introduction,
+                csrf_token=csrf if authenticated else None,
             )
+
+        @router.post("/introduction", status_code=204)
+        async def introduction(request: Request) -> None:
+            grant = self._grant_to_change(request)
+            async with _checking(request):
+                account = await self._active(request, grant)
+                if self._hosted:
+                    await self._hosted.accounts.close_introduction(account)
 
         @router.get("/auth/login", dependencies=[Depends(self._admit_login)])
         async def login(
             request: Request, query: Annotated[LoginRequest, Query()]
         ) -> RedirectResponse:
-            if not self.provider:
+            if not self._hosted:
                 if request.headers.get("sec-fetch-site") != "same-origin":
                     raise Problem(403, "access_denied")
-                return await self._start(request, None)
-            self._prune()
-            self.pending.pop(request.cookies.get(_STATE_COOKIE, ""), None)
-            if len(self.pending) >= _MAX_PENDING:
-                # Retire only the oldest unfinished sign-in, never an active session.
-                del self.pending[next(iter(self.pending))]
-            key, state, verifier = token_urlsafe(), token_urlsafe(), token_urlsafe(48)
-            self.pending[key] = _Pending(
-                state=SecretStr(state), verifier=SecretStr(verifier), expires=monotonic() + 600
-            )
-            response = RedirectResponse(self.provider.login(state, verifier, query.screen), 303)
-            response.set_cookie(
-                _STATE_COOKIE, key, max_age=600, httponly=True, secure=True, samesite="lax"
-            )
+                grant = Grant(
+                    subject="development",
+                    sid=token_urlsafe(),
+                    expires=0,
+                    access_token="",
+                    refresh_token="",
+                )
+                self.cookies.keep(request, grant)
+                return RedirectResponse(_HOME, 303)
+            url, attempt = await self._hosted.workos.begin(query.screen, query.invitation_token)
+            response = RedirectResponse(url, 303)
+            self.cookies.begin(response, attempt)
             return response
 
-        @router.get("/auth/callback", dependencies=[Depends(self._admit_login)])
-        async def callback(
-            request: Request, query: Annotated[CallbackRequest, Query()]
-        ) -> RedirectResponse:
-            pending = self.pending.pop(request.cookies.get(_STATE_COOKIE, ""), None)
-            if (
-                not self.provider
-                or not pending
-                or pending.expires <= monotonic()
-                or not compare_digest(query.state, pending.state.get_secret_value())
-            ):
+        # Takes no declared parameters: a validation error would show JSON instead of the app.
+        @router.get("/auth/callback")
+        async def callback(request: Request) -> RedirectResponse:
+            self._origin(request)
+            if not self._hosted:
                 raise Problem(403, "access_denied")
-            async with _deadline():
-                grant = await self.provider.exchange(
-                    "authorization_code",
-                    code=query.code,
-                    code_verifier=pending.verifier.get_secret_value(),
-                )
-                return await self._start(request, grant)
+            response = RedirectResponse(_HOME, 303)
+            response.headers["location"] = await self._finish(request, self._hosted, response)
+            return response
 
         @router.post("/auth/logout")
-        async def logout(request: Request, response: Response) -> LogoutResponse:
-            origin = self._origin(request)
-            key = request.cookies.get(self.cookie, "")
-            csrf = request.headers.get("x-csrf-token", "")
-            if not key or not csrf or request.headers.get("origin") != origin:
-                raise Problem(403, "access_denied")
-            # A retry must present both original secrets. Never cache either one.
-            proof = sha256(f"{key}:{csrf}".encode()).hexdigest()
-            record = self.sessions.get(key)
-            if record is None:
-                handoff = self.handoffs.get(proof)
-                if not handoff or handoff.expires <= monotonic():
-                    raise Problem(403, "access_denied")
-                await read_json(request, LogoutRequest, limit=64)
-                if self.handoffs.get(proof) is not handoff or handoff.expires <= monotonic():
-                    raise Problem(403, "access_denied")
-                response.delete_cookie(self.cookie, secure=True, httponly=True)
-                return LogoutResponse(redirect_url=handoff.redirect.get_secret_value())
-            if not compare_digest(csrf.encode(), record.csrf.get_secret_value().encode()):
-                raise Problem(403, "access_denied")
+        async def logout(request: Request) -> LogoutResponse:
+            grant = self._grant_to_change(request)
             await read_json(request, LogoutRequest, limit=64)
-            # Another request may have ended the session while we read the body.
-            if self.sessions.get(key) is not record:
-                raise Problem(403, "access_denied")
-            del self.sessions[key]
-            response.delete_cookie(self.cookie, secure=bool(self.provider), httponly=True)
-            redirect = "/"
-            if self.provider and record.grant:
-                redirect = self.provider.logout_url(record.grant)
-                # A lost response or cancelled revoke cannot restore local access.
-                if len(self.handoffs) >= _MAX_SESSIONS:
-                    del self.handoffs[next(iter(self.handoffs))]
-                self.handoffs[proof] = _Handoff(
-                    redirect=SecretStr(redirect), expires=monotonic() + 60
-                )
-                try:
-                    async with _deadline():
-                        await self.provider.revoke(record.grant)
-                except Problem:
-                    # The browser can still end the hosted session after local sign-out.
-                    request.state.error = "provider_revoke_unavailable"
-                else:
-                    self.handoffs.pop(proof, None)
-            return LogoutResponse(redirect_url=redirect)
+            self.cookies.drop(request)
+            if not self._hosted:
+                return LogoutResponse(redirect_url=_HOME)
+            try:
+                async with asyncio.timeout(_SIGN_OUT_SECONDS):
+                    await self._hosted.workos.end(grant)
+            except Exception as error:
+                # The page we send the browser to ends the session as well.
+                request.state.trouble = type(error).__name__
+            return LogoutResponse(redirect_url=self._hosted.workos.sign_out_url(grant))
 
         return router

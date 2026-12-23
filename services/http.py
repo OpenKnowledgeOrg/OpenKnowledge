@@ -11,6 +11,7 @@ from fastapi.exceptions import RequestValidationError
 from pydantic import AfterValidator, BaseModel, HttpUrl, SecretStr, ValidationError
 from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect
+from starlette.types import Lifespan
 
 from services.observability import configure_logging, failure, observe
 from services.problem import Problem, RateLimited
@@ -51,10 +52,10 @@ def matches(expected: SecretStr | None, supplied: str) -> bool:
     return bool(value.strip()) and compare_digest(value.encode(), supplied.encode())
 
 
-def api(name: str) -> FastAPI:
+def api(name: str, lifespan: Lifespan[FastAPI] | None = None) -> FastAPI:
     configure_logging()
     # Never reflect callback codes or private queries into slash-correction redirects.
-    app = FastAPI(title=name, openapi_url=None, redirect_slashes=False)
+    app = FastAPI(title=name, openapi_url=None, redirect_slashes=False, lifespan=lifespan)
     app.middleware("http")(observe)
 
     @app.exception_handler(Problem)

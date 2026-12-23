@@ -1,6 +1,8 @@
 """Same-origin web entry point."""
 
 import os
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, FastAPI, Request
@@ -12,7 +14,7 @@ from services.app import papers
 from services.app.ingress import require_edge
 from services.app.limits import Limiter
 from services.app.settings import Settings
-from services.app.user.identity import AccountLookup
+from services.app.user.database import Connect
 from services.app.user.sessions import Sessions
 from services.http import api
 
@@ -36,13 +38,20 @@ class HashedAssets(StaticFiles):
 
 def create_app(
     *,
-    account_lookup: AccountLookup | None = None,
+    connect: Connect | None = None,
     dist: Path = _DIST,
 ) -> FastAPI:
-    app = api("ok-app")
     config = Settings()
     limiter = Limiter()
-    sessions = Sessions(config, limiter, account_lookup)
+    sessions = Sessions(config, limiter, connect)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
+        yield
+        await sessions.close()
+
+    app = api("ok-app", lifespan)
+    app.middleware("http")(sessions.cookies.middleware)
 
     async def through_edge(request: Request) -> None:
         require_edge(request, config)

@@ -1,10 +1,19 @@
 from typing import Annotated, Self
 
-from pydantic import Field, model_validator
+from cryptography.fernet import Fernet
+from pydantic import AfterValidator, Field, SecretStr, model_validator
 
 from openknowledge_contracts.api import LoginMode
 from services.http import Origin, Token
 from services.service_auth import CallerSettings
+
+
+def _cookie_key(secret: SecretStr) -> SecretStr:
+    try:
+        Fernet(secret.get_secret_value())
+    except ValueError:
+        raise ValueError("expected a key made by Fernet.generate_key()") from None
+    return secret
 
 
 class Settings(CallerSettings):
@@ -20,7 +29,14 @@ class Settings(CallerSettings):
         default=None, pattern=r"^https://[a-zA-Z0-9.-]+(/[a-zA-Z0-9_/-]*)?$"
     )
     workos_api_key: Token | None = None
-    ok_allowed_users: frozenset[Annotated[str, Field(pattern=r"^user_[a-zA-Z0-9]+$")]] = frozenset()
+    # Seals the cookies. A new key signs everybody out.
+    ok_cookie_key: Annotated[SecretStr, AfterValidator(_cookie_key)] | None = None
+    # The Cloud SQL instance as project:region:name, and the IAM database user of this service.
+    ok_database_instance: str | None = Field(
+        default=None, pattern=r"^[a-z0-9.:-]+:[a-z0-9-]+:[a-z0-9-]+$"
+    )
+    ok_database_user: str | None = Field(default=None, min_length=1)
+    ok_database_name: str = Field(default="openknowledge", min_length=1)
 
     @property
     def hosted(self) -> bool:
@@ -46,6 +62,10 @@ class Settings(CallerSettings):
                 raise ValueError(
                     "WorkOS requires an HTTPS app origin, client ID, issuer and API key"
                 )
+            if not (self.ok_cookie_key and self.ok_database_instance and self.ok_database_user):
+                raise ValueError(
+                    "WorkOS mode requires OK_COOKIE_KEY, OK_DATABASE_INSTANCE and OK_DATABASE_USER"
+                )
             if self.ok_search_url and self.ok_search_url.scheme != "https":
                 raise ValueError("WorkOS mode requires HTTPS search")
         if self.hosted and not self.ok_edge_secret:
@@ -57,7 +77,9 @@ class Settings(CallerSettings):
                 or self.workos_client_id
                 or self.workos_issuer
                 or self.workos_api_key
-                or self.ok_allowed_users
+                or self.ok_cookie_key
+                or self.ok_database_instance
+                or self.ok_database_user
                 or self.ok_search_auth != "bearer"
                 or (self.ok_search_url and self.ok_search_url.host not in {"127.0.0.1", "[::1]"})
             ):

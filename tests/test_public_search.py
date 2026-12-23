@@ -36,6 +36,7 @@ from services.app.user.sessions import Sessions
 from services.observability import logger
 from services.search.main import create_app as search
 from services.search.papers import Settings as SearchSettings
+from tests.accounts import login_settings
 from tests.test_alpha_search import serving
 
 PAPERS = "/api/v1/papers"
@@ -55,12 +56,7 @@ def public(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def with_login(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name, value in dict(
-        OK_APP_MODE="workos",
-        WORKOS_CLIENT_ID="client_Test",
-        WORKOS_ISSUER="https://api.workos.com",
-        WORKOS_API_KEY=secrets.token_urlsafe(),
-    ).items():
+    for name, value in login_settings().items():
         monkeypatch.setenv(name, value)
 
 
@@ -233,10 +229,6 @@ async def test_one_client_cannot_starve_another(monkeypatch: pytest.MonkeyPatch)
 
 
 async def test_sessions_and_sender(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def no_session(*_: object) -> None:
-        raise AssertionError("public search read a session")
-
-    monkeypatch.setattr(Sessions, "_current", no_session)
     # The clock stands still, so budgets do not refill.
     monkeypatch.setattr("services.app.main.Limiter", partial(Limiter, clock=lambda: 0))
     with_login(monkeypatch)
@@ -270,9 +262,9 @@ async def test_sessions_and_sender(monkeypatch: pytest.MonkeyPatch) -> None:
             assert (await c.get(SIGN_IN, headers=sender("192.0.2.1"))).status_code == 303
         callback = "/api/v1/auth/callback"
         answer = {"code": "x", "state": "x" * 43}
-        for status in (403, 429):
+        for target in ("retry", "unavailable"):
             late = await c.get(callback, params=answer, headers=sender("192.0.2.1"))
-            assert late.status_code == status
+            assert late.headers["location"] == f"/?sign_in={target}"
         assert (await c.get(SIGN_IN, headers=sender("192.0.2.2"))).status_code == 303
 
 

@@ -27,7 +27,13 @@ openknowledge-adapters = { workspace = true }
 openknowledge-pipelines = { workspace = true }
 
 [dependency-groups]
-graph = ["asyncpg>=0.32,<1", "sqlalchemy[asyncio]>=2.1.10,<3"]
+postgres = ["asyncpg>=0.32,<1", "sqlalchemy[asyncio]>=2.1.10,<3"]
+graph = [{ include-group = "postgres" }]
+app = [
+    { include-group = "postgres" },
+    "cloud-sql-python-connector[asyncpg]>=1.24.4,<2",
+    "workos>=11.1.1,<12",
+]
 services = [
     "openknowledge-contracts",
     # Prefect 3.8.8 sends null filter limits, rejected from FastAPI 0.151.
@@ -40,6 +46,7 @@ services = [
 dev = [
     { include-group = "services" },
     { include-group = "graph" },
+    { include-group = "app" },
     "openknowledge-pipelines",
     "import-linter>=2.17,<3",
     "pyarrow-stubs>=20.0.0.20261214,<21",
@@ -303,3 +310,9 @@ forbidden_modules = ["services"]
 name = "Services communicate through their external interfaces"
 type = "independence"
 modules = ["services.app", "services.search", "services.graph"]
+
+[[tool.importlinter.contracts]]
+name = "Only user accounts and the graph worker reach Postgres, and only accounts reach WorkOS"
+type = "protected"
+protected_modules = ["google", "sqlalchemy", "workos"]
+allowed_importers = ["services.app.user", "services.graph"]

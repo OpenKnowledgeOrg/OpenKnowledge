@@ -47,7 +47,8 @@ pipelines that prepare it live in this repository; see the
 | `packages/adapters` | Connections to storage, databases, search and data sources |
 | `pipelines` | Prefect flows and the `okp` command line |
 | `services` | [Web API, private search and graph worker](services/README.md) |
-| `migrations/clickhouse` | Database schema migrations |
+| `migrations/clickhouse` | Schema of the paper database |
+| `migrations/postgres` | Schema and roles of the [accounts](services/README.md#accounts) |
 | `docs` | Detailed documentation |
 
 Architecture rules are in [AGENTS.md](AGENTS.md).
