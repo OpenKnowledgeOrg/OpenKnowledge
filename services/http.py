@@ -15,6 +15,9 @@ from starlette.requests import ClientDisconnect
 from services.observability import configure_logging, failure, observe
 from services.problem import Problem, RateLimited
 
+# Longest wait for a whole request body.
+BODY_SECONDS = 3
+
 
 def _origin(url: HttpUrl) -> HttpUrl:
     if (
@@ -81,7 +84,7 @@ async def read_json[T: BaseModel](request: Request, model: type[T], *, limit: in
         raise Problem(400, "invalid_parameter")
     body = bytearray()
     try:
-        async with asyncio.timeout(3):
+        async with asyncio.timeout(BODY_SECONDS):
             async for chunk in request.stream():
                 if len(body) + len(chunk) > limit:
                     raise Problem(413, "payload_too_large")

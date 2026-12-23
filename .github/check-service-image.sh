@@ -24,7 +24,7 @@ with httpx.Client(base_url="http://127.0.0.1:8080", transport=httpx.HTTPTranspor
         assert asset.status_code == 200 and "immutable" in asset.headers["cache-control"]
         assert client.get("/api/missing").headers["content-type"] == "application/problem+json"
         assert client.get("/api/v1/session").json()["mode"] == "disabled"
-        assert client.get("/api/v1/papers", params={"q": "example"}).status_code == 403
+        assert client.post("/api/v1/papers", json={"q": "example"}).status_code == 403
     elif target == "graph":
         import asyncio
         from services.graph.main import compute_in_child

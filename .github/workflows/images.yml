@@ -273,8 +273,8 @@ jobs:
             echo "An embedding run's first \`okp embeddings embed\` takes \`--image-digest ${DIGEST}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # Every push to main publishes ok-app and ok-search, so a run replaced in the queue loses
-  # nothing. Pull requests build and check them in alpha.yml. ok-graph is never published.
+  # Every push to main publishes ok-app and ok-search, so for these two a run replaced in the queue
+  # loses nothing. Pull requests build and check them in alpha.yml. ok-graph is never published.
   publish-services:
     if: github.event_name == 'push' && github.repository == 'OpenKnowledgeOrg/OpenKnowledge'
     runs-on: ubuntu-latest
@@ -317,7 +317,7 @@ jobs:
         run: |
           docker push --quiet "$SERVICE_IMAGE"
           digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$SERVICE_IMAGE")
-          echo "Pin ok-$TARGET to \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Pin ok-$TARGET to \`${digest#*@}\`" >> "$GITHUB_STEP_SUMMARY"
 
   # Opens or updates one rolling pull request in Infra that pins the new image.
   # Skipped until the INFRA_PIN_APP_ID variable names the GitHub App.

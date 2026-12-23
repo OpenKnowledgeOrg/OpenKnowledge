@@ -5,13 +5,23 @@ from ipaddress import IPv4Address, IPv6Address, IPv6Network, ip_address
 from fastapi import Request
 
 from services.app.settings import Settings
-from services.http import Problem
+from services.http import Problem, matches
 
 # Set by Cloudflare, which overwrites what a browser sends.
 CLIENT_IP_HEADER = "CF-Connecting-IP"
+# Added by our own rule at Cloudflare.
+EDGE_SECRET_HEADER = "X-OK-Edge-Secret"
 _LOOPBACK = ("127.0.0.1", "::1")
 
 type Client = IPv4Address | IPv6Network
+
+
+def require_edge(request: Request, config: Settings) -> None:
+    """Admit only what came through Cloudflare. The settings demand a secret when hosted."""
+    if config.ok_edge_secret:
+        supplied = request.headers.getlist(EDGE_SECRET_HEADER)
+        if len(supplied) != 1 or not matches(config.ok_edge_secret, supplied[0]):
+            raise Problem(403, "access_denied")
 
 
 def require_origin(request: Request, config: Settings) -> str:
@@ -31,9 +41,7 @@ def require_origin(request: Request, config: Settings) -> str:
             raise Problem(403, "access_denied")
         address = "[::1]" if server[0] == "::1" else "127.0.0.1"
         origin = f"http://{address}:{server[1]}"
-    elif (
-        config.ok_app_mode == "workos" or config.ok_public_search
-    ) and request.url.scheme == "https":
+    elif config.hosted and request.url.scheme == "https":
         origin = str(config.ok_app_origin).rstrip("/")
     else:
         raise Problem(403, "access_denied")

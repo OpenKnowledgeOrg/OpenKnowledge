@@ -21,10 +21,19 @@ from openknowledge_contracts.api import (
     SearchMeta,
     SearchResponse,
 )
-from services.app.limits import DETAIL, LOGIN, SEARCH, UPSTREAM_SECONDS, Limiter
+from services.app.limits import (
+    DETAIL,
+    LOGIN,
+    SEARCH,
+    SEARCH_BODY,
+    UPSTREAM_SECONDS,
+    Bounds,
+    Limiter,
+)
 from services.app.main import create_app as web
 from services.app.settings import Settings as AppSettings
 from services.app.user.sessions import Sessions
+from services.observability import logger
 from services.search.main import create_app as search
 from services.search.papers import Settings as SearchSettings
 from tests.test_alpha_search import serving
@@ -32,6 +41,8 @@ from tests.test_alpha_search import serving
 PAPERS = "/api/v1/papers"
 SIGN_IN = "/api/v1/auth/login"
 SENDER = "CF-Connecting-IP"
+EDGE = "X-OK-Edge-Secret"
+EDGE_SECRET = secrets.token_urlsafe(32)
 
 
 @pytest.fixture(autouse=True)
@@ -40,11 +51,22 @@ def public(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(name.upper(), raising=False)
     monkeypatch.setenv("OK_PUBLIC_SEARCH", "true")
     monkeypatch.setenv("OK_APP_ORIGIN", "https://app.example")
+    monkeypatch.setenv("OK_EDGE_SECRET", EDGE_SECRET)
+
+
+def with_login(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name, value in dict(
+        OK_APP_MODE="workos",
+        WORKOS_CLIENT_ID="client_Test",
+        WORKOS_ISSUER="https://api.workos.com",
+        WORKOS_API_KEY=secrets.token_urlsafe(),
+    ).items():
+        monkeypatch.setenv(name, value)
 
 
 @asynccontextmanager
 async def browser() -> AsyncGenerator[httpx.AsyncClient]:
-    headers = {"Host": "app.example", "X-Forwarded-Proto": "https"}
+    headers = {"Host": "app.example", "X-Forwarded-Proto": "https", EDGE: EDGE_SECRET}
     async with (
         serving(web(), proxy=True) as url,
         httpx.AsyncClient(base_url=url, headers=headers, trust_env=False) as client,
@@ -66,6 +88,92 @@ def test_unsafe_settings_stop_the_start(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setenv("OK_APP_MODE", "dev")
     with pytest.raises(ValidationError, match="not OK_APP_MODE=dev"):
         web()
+    monkeypatch.delenv("OK_PUBLIC_SEARCH")
+    with pytest.raises(ValidationError, match="dev requires isolated"):
+        web()
+
+
+@pytest.mark.parametrize("login", [False, True])
+def test_a_hosted_app_needs_a_long_edge_secret(
+    monkeypatch: pytest.MonkeyPatch, login: bool
+) -> None:
+    if login:
+        monkeypatch.delenv("OK_PUBLIC_SEARCH")
+        with_login(monkeypatch)
+    short = EDGE_SECRET[:31]
+    monkeypatch.setenv("OK_EDGE_SECRET", short)
+    with pytest.raises(ValidationError, match="at least 32") as refused:
+        web()
+    assert short not in str(refused.value) + repr(refused.value)
+    monkeypatch.delenv("OK_EDGE_SECRET")
+    with pytest.raises(ValidationError, match="require OK_EDGE_SECRET"):
+        web()
+
+
+async def test_every_api_route_needs_the_edge_secret(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def too_early(*_: object) -> None:
+        raise AssertionError("a request passed without the secret")
+
+    for step in ("papers.require_origin", "papers.identify"):
+        monkeypatch.setattr(f"services.app.{step}", too_early)
+    monkeypatch.setattr(Sessions, "_origin", too_early)
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
+    with_login(monkeypatch)
+    app = web()
+    routes = [
+        (method, path.replace("{paper_id}", "42"))
+        for path, methods in app.openapi()["paths"].items()
+        for method in methods
+    ]
+    assert len(routes) >= 6
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url="https://app.example"
+    ) as c:
+        for method, path in routes:
+            for headers in ([], [(EDGE, "wrong")], [(EDGE, EDGE_SECRET)] * 2):
+                refused = await c.request(method, path, headers=headers)
+                assert refused.status_code == 403, path
+                assert refused.json()["code"] == "access_denied"
+    assert caplog.text and EDGE_SECRET not in caplog.text
+
+
+async def test_session_tells_whether_search_is_public() -> None:
+    async with browser() as c:
+        session = (await c.get("/api/v1/session")).json()
+    assert session["public_search"] and session["mode"] == "disabled"
+
+
+async def test_slow_bodies_hold_few_places_and_no_search() -> None:
+    async with asyncio.timeout(10), browser() as c:
+
+        async def stall(address: str) -> int:
+            """Announce a body, never finish it and return the status, if there is one."""
+            reader, writer = await asyncio.open_connection(c.base_url.host, c.base_url.port)
+            fields = {**c.headers, **sender(address), "Content-Type": "application/json"}
+            head = "".join(f"{name}: {value}\r\n" for name, value in fields.items())
+            writer.write(f"POST {PAPERS} HTTP/1.1\r\n{head}Content-Length: 9\r\n\r\n{{".encode())
+            try:
+                return int((await reader.readline()).split()[1])
+            finally:
+                writer.close()
+
+        async def find(address: str) -> int:
+            answer = await c.post(PAPERS, json={"q": "x"}, headers=sender(address))
+            return answer.status_code
+
+        stalled = [asyncio.create_task(stall("192.0.2.1")) for _ in range(20)]
+        places = SEARCH_BODY.slots_per_client + Bounds().waiting_per_client
+        answers = asyncio.as_completed(stalled)
+        assert [await next(answers) for _ in range(20 - places)] == [429] * (20 - places)
+        # Without a search service, an admitted request ends in 503.
+        assert await find("192.0.2.2") == 503
+        assert sum(not task.done() for task in stalled) == places
+        for task in stalled:
+            task.cancel()
+        await asyncio.gather(*stalled, return_exceptions=True)
+        assert await find("192.0.2.1") == 503
 
 
 async def test_one_client_cannot_starve_another(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -94,28 +202,29 @@ async def test_one_client_cannot_starve_another(monkeypatch: pytest.MonkeyPatch)
             monkeypatch.setenv("OK_SEARCH_URL", private)
             async with browser() as c:
 
-                async def get(address: str, q: str = "x", offset: int = 0) -> httpx.Response:
-                    params = {"q": q, "offset": offset}
-                    return await c.get(PAPERS, params=params, headers=sender(address))
+                async def find(address: str, q: str = "x", offset: int = 0) -> httpx.Response:
+                    query = {"q": q, "offset": offset}
+                    return await c.post(PAPERS, json=query, headers=sender(address))
 
-                greedy = [asyncio.create_task(get("2001:db8:1:1::1", "slow")) for _ in range(2)]
+                greedy = [asyncio.create_task(find("2001:db8:1:1::1", "slow")) for _ in range(2)]
                 for _ in greedy:
                     await arrived.get()
                 # The browser leaves, but the store still works on both searches.
                 for task in greedy:
                     task.cancel()
                 await asyncio.gather(*greedy, return_exceptions=True)
-                refused = await get("2001:db8:1:1:ffff::2")
+                refused = await find("2001:db8:1:1:ffff::2")
                 assert refused.status_code == 429 and refused.headers["retry-after"] == "2"
                 for address in ("2001:db8:1:2::1", "::ffff:198.51.100.7"):
-                    assert (await get(address)).status_code == 200
+                    assert (await find(address)).status_code == 200
                 # Once the store has failed them, the slots are free again.
                 finish.set()
-                assert (await get("2001:db8:1:1::1", "slow")).status_code == 503
-                assert (await get("2001:db8:1:1::1")).json()["meta"]["next_offset"] == 10
+                assert (await find("2001:db8:1:1::1", "slow")).status_code == 503
+                assert (await find("2001:db8:1:1::1")).json()["meta"]["next_offset"] == 10
 
-                assert (await get("198.51.100.7", offset=190)).json()["meta"]["next_offset"] is None
-                assert (await get("198.51.100.7", offset=191)).status_code == 400
+                last = await find("198.51.100.7", offset=190)
+                assert last.json()["meta"]["next_offset"] is None
+                assert (await find("198.51.100.7", offset=191)).status_code == 400
                 # Public search must not open a development session on a deployment.
                 sign_in = await c.get(
                     SIGN_IN, headers={**sender("198.51.100.7"), "Sec-Fetch-Site": "same-origin"}
@@ -130,16 +239,15 @@ async def test_sessions_and_sender(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(Sessions, "_current", no_session)
     # The clock stands still, so budgets do not refill.
     monkeypatch.setattr("services.app.main.Limiter", partial(Limiter, clock=lambda: 0))
-    for name, value in dict(
-        OK_APP_MODE="workos",
-        WORKOS_CLIENT_ID="client_Test",
-        WORKOS_ISSUER="https://api.workos.com",
-        WORKOS_API_KEY=secrets.token_urlsafe(),
-    ).items():
-        monkeypatch.setenv(name, value)
+    with_login(monkeypatch)
     query = {"q": "x"}
     async with browser() as c:
-        for path in (PAPERS + "?q=x", PAPERS + "?bad", PAPERS + "/42", PAPERS + "/bad", SIGN_IN):
+        for method, path in (
+            ("POST", PAPERS),
+            ("GET", PAPERS + "/42"),
+            ("GET", PAPERS + "/bad"),
+            ("GET", SIGN_IN),
+        ):
             for headers in (
                 [],
                 [(SENDER, "192.0.2.1")] * 2,
@@ -148,14 +256,14 @@ async def test_sessions_and_sender(monkeypatch: pytest.MonkeyPatch) -> None:
                 [("X-Forwarded-For", "192.0.2.1")],
                 [(SENDER, "192.0.2.1"), ("Host", "other.example")],
             ):
-                assert (await c.get(path, headers=headers)).status_code == 403
+                assert (await c.request(method, path, headers=headers)).status_code == 403
         # Without a search service, an admitted request ends in 503.
         for _ in range(SEARCH.burst):
-            allowed = await c.get(PAPERS, params=query, headers=sender("192.0.2.1"))
+            allowed = await c.post(PAPERS, json=query, headers=sender("192.0.2.1"))
             assert allowed.status_code == 503
-        limited = await c.get(PAPERS, params=query, headers=sender("192.0.2.1"))
+        limited = await c.post(PAPERS, json=query, headers=sender("192.0.2.1"))
         assert limited.status_code == 429 and limited.headers["retry-after"] == "1"
-        mapped = await c.get(PAPERS, params=query, headers=sender("::ffff:192.0.2.1"))
+        mapped = await c.post(PAPERS, json=query, headers=sender("::ffff:192.0.2.1"))
         assert mapped.status_code == 429
 
         for _ in range(LOGIN.burst - 1):
@@ -289,7 +397,7 @@ async def test_public_text_needs_its_own_switch(
     }
     async with browser() as c:
         c.headers.update(sender("192.0.2.1"))
-        found = (await c.get(PAPERS, params={"q": "x"})).json()["data"][0]
+        found = (await c.post(PAPERS, json={"q": "x"})).json()["data"][0]
         opened = (await c.get(PAPERS + "/42")).json()
     for answer, original in ((found, page.data[0]), (opened, detail)):
         expected = original.model_dump()

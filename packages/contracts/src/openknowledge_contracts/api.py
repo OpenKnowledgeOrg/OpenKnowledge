@@ -23,6 +23,8 @@ type Identifier = Literal[
 MAX_PAGE = 20
 WINDOW = 10_000
 MAX_WORDS = 100
+# Bytes of a JSON search request: 500 escaped Unicode characters plus the filters.
+MAX_SEARCH_BODY = 8192
 # Reads that search runs at once. It refuses more, so the app shares these out.
 CONCURRENT_READS = 4
 # Search ends every read, with its work in the store, within this time.
@@ -194,6 +196,8 @@ class LogoutResponse(BaseModel):
 
 class SessionResponse(BaseModel):
     mode: LoginMode
+    # Search and paper pages work without login.
+    public_search: bool
     authenticated: bool
     csrf_token: str | None = Field(default=None, repr=False)
 

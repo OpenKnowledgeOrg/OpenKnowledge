@@ -10,6 +10,8 @@ from services.service_auth import CallerSettings
 class Settings(CallerSettings):
     ok_app_mode: LoginMode = "disabled"
     ok_app_origin: Origin | None = None
+    # Cloudflare adds it to every request, so nobody else reaches a hosted app.
+    ok_edge_secret: Annotated[Token, Field(min_length=32)] | None = None
     ok_search_url: Origin | None = None
     ok_public_search: bool = False
     ok_public_abstracts: bool = False
@@ -19,6 +21,10 @@ class Settings(CallerSettings):
     )
     workos_api_key: Token | None = None
     ok_allowed_users: frozenset[Annotated[str, Field(pattern=r"^user_[a-zA-Z0-9]+$")]] = frozenset()
+
+    @property
+    def hosted(self) -> bool:
+        return self.ok_app_mode == "workos" or self.ok_public_search
 
     @model_validator(mode="after")
     def deployment(self) -> Self:
@@ -42,9 +48,12 @@ class Settings(CallerSettings):
                 )
             if self.ok_search_url and self.ok_search_url.scheme != "https":
                 raise ValueError("WorkOS mode requires HTTPS search")
+        if self.hosted and not self.ok_edge_secret:
+            raise ValueError("Login and public search require OK_EDGE_SECRET")
         if self.ok_app_mode == "dev":
             if (
                 self.ok_app_origin
+                or self.ok_edge_secret
                 or self.workos_client_id
                 or self.workos_issuer
                 or self.workos_api_key

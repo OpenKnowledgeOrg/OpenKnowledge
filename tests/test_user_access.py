@@ -15,7 +15,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 from pydantic import ValidationError
 
-from services.app.ingress import CLIENT_IP_HEADER
+from services.app.ingress import CLIENT_IP_HEADER, EDGE_SECRET_HEADER
 from services.app.main import create_app
 from services.app.settings import Settings
 from services.app.user.identity import Identity, Status
@@ -26,7 +26,9 @@ LOGIN = "/api/v1/auth/login"
 CALLBACK = "/api/v1/auth/callback"
 LOGOUT = "/api/v1/auth/logout"
 SESSION = "/api/v1/session"
-PAPERS = "/api/v1/papers?q=private-query"
+PAPERS = "/api/v1/papers"
+QUERY = {"q": "private-query"}
+EDGE_SECRET = secrets.token_urlsafe(32)
 
 
 @pytest.fixture(autouse=True)
@@ -47,12 +49,17 @@ async def test_https_ingress_preserves_browser_origin(monkeypatch: pytest.Monkey
     origin = "https://app.example.org"
     monkeypatch.setenv("OK_APP_MODE", "workos")
     monkeypatch.setenv("OK_APP_ORIGIN", origin)
+    monkeypatch.setenv("OK_EDGE_SECRET", EDGE_SECRET)
     monkeypatch.setenv("WORKOS_CLIENT_ID", "client_Test")
     monkeypatch.setenv("WORKOS_ISSUER", "https://api.workos.com")
     monkeypatch.setenv("WORKOS_API_KEY", secrets.token_urlsafe())
     async with (
         serving(create_app(), proxy=True) as url,
-        httpx.AsyncClient(base_url=url, headers={"Host": "app.example.org"}, trust_env=False) as c,
+        httpx.AsyncClient(
+            base_url=url,
+            headers={"Host": "app.example.org", EDGE_SECRET_HEADER: EDGE_SECRET},
+            trust_env=False,
+        ) as c,
     ):
         # The visitor check comes before validation: a bad request without an address is still 403.
         for path in (LOGIN + "?return_to=a&return_to=b", CALLBACK + "?code="):
@@ -73,7 +80,8 @@ async def test_https_ingress_preserves_browser_origin(monkeypatch: pytest.Monkey
 async def test_explicit_dev_login(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OK_APP_SESSION", secrets.token_urlsafe())
     async with serving(create_app()) as url, httpx.AsyncClient(base_url=url, trust_env=False) as c:
-        assert (await c.get(SESSION)).json()["mode"] == "disabled"
+        session = (await c.get(SESSION)).json()
+        assert session["mode"] == "disabled" and session["public_search"] is False
         assert (await c.get(LOGIN)).status_code == 403
     monkeypatch.setenv("OK_APP_MODE", "dev")
     browser = {"Sec-Fetch-Site": "same-origin"}
@@ -88,7 +96,8 @@ async def test_explicit_dev_login(monkeypatch: pytest.MonkeyPatch) -> None:
         assert (await c.get(LOGIN, headers=browser)).status_code == 303
         session = (await c.get(SESSION)).json()
         assert session["authenticated"] and session["mode"] == "dev"
-        assert (await c.get(PAPERS)).status_code == 503  # authorized but no search configured
+        # Authorized, but no search is configured.
+        assert (await c.post(PAPERS, json=QUERY)).status_code == 503
         assert (await c.post(LOGOUT, json={}, headers={"Origin": url})).status_code == 403
         csrf = {"X-CSRF-Token": session["csrf_token"]}
         assert (
@@ -154,7 +163,7 @@ async def test_session_capacity_and_expiry(monkeypatch: pytest.MonkeyPatch) -> N
         assert (await c.get(LOGIN, headers=headers)).status_code == 429
         assert (await c.get(SESSION)).json()["authenticated"]
         now = 8 * 3600
-        assert (await c.get(PAPERS)).status_code == 403
+        assert (await c.post(PAPERS, json=QUERY)).status_code == 403
         assert (await c.get(LOGIN, headers=headers)).status_code == 303
 
 
@@ -167,6 +176,7 @@ async def test_authkit_boundary(
     for name, value in dict(
         OK_APP_MODE="workos",
         OK_APP_ORIGIN=origin,
+        OK_EDGE_SECRET=EDGE_SECRET,
         WORKOS_API_KEY=secret,
         WORKOS_ISSUER=issuer,
         WORKOS_CLIENT_ID="client_Test",
@@ -256,7 +266,7 @@ async def test_authkit_boundary(
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=create_app(account_lookup=lookup)),
         base_url=origin,
-        headers={CLIENT_IP_HEADER: "192.0.2.1"},
+        headers={CLIENT_IP_HEADER: "192.0.2.1", EDGE_SECRET_HEADER: EDGE_SECRET},
     ) as c:
         monkeypatch.setattr(logger, "handlers", [caplog.handler])
 
@@ -307,12 +317,12 @@ async def test_authkit_boundary(
         assert (await c.get(SESSION)).json()["authenticated"]
         assert refreshes == 2
         outage = True
-        denied = await c.get(PAPERS)
+        denied = await c.post(PAPERS, json=QUERY)
         assert denied.status_code == 503 and secret not in denied.text
         assert denied.json()["request_id"] == denied.headers["x-request-id"]
         outage = False
         account[ident] = "revoked"
-        assert (await c.get(PAPERS)).status_code == 403
+        assert (await c.post(PAPERS, json=QUERY)).status_code == 403
         account[ident] = "active"
         assert not (await c.get(SESSION)).json()["authenticated"]
         assert (await c.get(CALLBACK, params=await login())).status_code == 303
@@ -334,7 +344,7 @@ async def test_authkit_boundary(
             assert "__Host-ok_session" not in c.cookies
             # Replay the original request as if the browser never received the response.
             c.cookies.set("__Host-ok_session", session, domain="app.example")
-            assert (await c.get(PAPERS)).status_code == 403
+            assert (await c.post(PAPERS, json=QUERY)).status_code == 403
             headers = {"Origin": origin, "X-CSRF-Token": csrf}
             bad = await c.post(LOGOUT, json={}, headers={**headers, "X-CSRF-Token": "wrong"})
             assert bad.status_code == 403
@@ -353,5 +363,13 @@ async def test_authkit_boundary(
         assert denied.headers["x-request-id"] in logs and "provider_revoke_unavailable" in logs
         assert not any(
             v in logs
-            for v in (secret, session, csrf, "private-query", "private-code", ident.subject)
+            for v in (
+                secret,
+                EDGE_SECRET,
+                session,
+                csrf,
+                "private-query",
+                "private-code",
+                ident.subject,
+            )
         )
