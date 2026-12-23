@@ -84,6 +84,12 @@ async def search_client(origin: str) -> AsyncGenerator[httpx.AsyncClient]:
                 yield client
 
 
+def words(body: dict[str, Any]) -> dict[str, Any]:
+    """What a paper search looks for in each field."""
+    queries = body["query"]["bool"]["should"][0]["dis_max"]["queries"]
+    return {field: match for query in queries for field, match in query["match"].items()}
+
+
 async def check_indexed_search(origin: str, index: str) -> None:
     """Exercise both services on the real base index created by test_search_e2e."""
     async with search_client(origin) as client:
@@ -203,10 +209,41 @@ async def test_search(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCapture
             error = await client.post(PAPERS, json={"q": "tset paper"})
             assert error.status_code == code and "Test paper" not in error.text
             assert error.headers["content-type"] == "application/problem+json"
-            del reply[key]
-        query = received[-1]["query"]["function_score"]["query"]["bool"]
-        assert query["should"][0]["multi_match"]["fuzziness"] == "AUTO"
-        # Eight characters are eight terms, too many for the fuzzy query.
-        await client.post(PAPERS, json={"q": "深度学习图像识别"})
-        query = received[-1]["query"]["function_score"]["query"]["bool"]
-        assert query["must"][0]["multi_match"]["minimum_should_match"] == "-1"
+            reply[key] = False
+
+        # A likely misspelling is searched again with the correction added.
+        option = {"text": "test", "score": 0.8, "freq": 1000}
+        unsure = {"text": "papers", "score": 0.7, "freq": 1000}
+        reply["suggest"] = {
+            "spelling": [
+                {"text": "tset", "offset": 0, "length": 4, "options": [option]},
+                {"text": "papr", "offset": 9, "length": 4, "options": [unsure]},
+            ]
+        }
+        received.clear()
+        result = await client.post(PAPERS, json={"q": "Tset the papr"})
+        assert result.status_code == 200
+        first, second = received
+        assert first["suggest"]["spelling"]["text"] == "Tset the papr"
+        assert "suggest" not in second
+        assert words(first)["title"]["query"] == "Tset the papr"
+        assert words(second)["title"]["query"] == "Tset the papr test"
+        scored = second["rescore"][0]["query"]["rescore_query"]["bool"]["should"]
+        phrases = [clause["match_phrase"]["title"]["query"] for clause in scored[1:]]
+        assert phrases == ["Tset the papr", "test the papr"]
+        # A whole title may miss one word, and one of each pair of a word and its correction.
+        await client.post(PAPERS, json={"q": "How does tset work on one two three four"})
+        fields = words(received[-1])
+        assert fields["title"]["query"] == "How does tset work on one two three four test"
+        assert fields["title"]["minimum_should_match"] == "-2"
+        assert fields["abstract"]["query"].split() == "tset work on one two three four test".split()
+        # Only title.exact finds a title of nothing but stop words.
+        await client.post(PAPERS, json={"q": "That's it—or not?"})
+        assert "title.exact" in words(received[-1])
+        # A long search without a match is not repeated.
+        del reply["suggest"]
+        reply["hits"] = {"total": {"relation": "eq", "value": 0}, "hits": []}
+        received.clear()
+        for q, searches in (("one two three four five six seven eight", 1), ("one two", 3)):
+            assert (await client.post(PAPERS, json={"q": q})).json()["data"] == []
+            assert len(received) == searches

@@ -104,11 +104,31 @@ class Shards(BaseModel):
     failed: NonNegativeInt
 
 
+class Correction(BaseModel):
+    text: str
+    score: float
+
+
+class Word(BaseModel):
+    text: str
+    options: list[Correction]
+
+
+class Suggest(BaseModel):
+    spelling: list[Word]
+
+
 class Reply(BaseModel):
     timed_out: bool
     terminated_early: bool = False
     shards: Shards = Field(alias="_shards")
     hits: Hits
+    suggest: Suggest | None = None
+
+    def fixes(self) -> dict[str, str]:
+        """The likely spelling of each word that few titles have."""
+        words = self.suggest.spelling if self.suggest else []
+        return {w.text: w.options[0].text for w in words if w.options and w.options[0].score >= 0.8}
 
     def page(self, request: SearchRequest, interpretation: Flow | Identifier) -> SearchResponse:
         if self.timed_out:

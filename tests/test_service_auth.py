@@ -196,4 +196,5 @@ async def test_private_invocation(monkeypatch: pytest.MonkeyPatch) -> None:
         assert (await c.post(path, json={"q": "test"}, headers=rotated)).status_code == 200
         monkeypatch.setattr(signing, "monotonic", lambda: 400)
         assert (await c.post(path, json={"q": "test"}, headers=rotated)).status_code == 503
-        assert reads == 2
+        # Each of the two allowed searches found nothing and looked once more.
+        assert reads == 4
