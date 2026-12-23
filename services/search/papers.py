@@ -96,23 +96,28 @@ def routes(config: Settings) -> APIRouter:
             raise Problem(503, "upstream_unavailable")
         if slots.locked():
             raise RateLimited()
+        auth = httpx.BasicAuth(
+            config.opensearch_username, config.opensearch_password.get_secret_value()
+        )
         async with slots:
-            interpretation, body = build_query(query, detail=detail)
-            request = httpx.Request(
-                "POST",
-                f"{config.opensearch_url}{PAPERS.name}/_search",
-                params={"allow_partial_search_results": "false"},
-                json=body,
-            )
-            auth = httpx.BasicAuth(
-                config.opensearch_username, config.opensearch_password.get_secret_value()
-            )
-            payload = await fetch(request, seconds=READ_SECONDS, auth=auth, tls=tls)
-            try:
-                reply = Reply.model_validate_json(payload, strict=True)
-                return reply, reply.page(query, interpretation)
-            except ValidationError:
-                raise Problem(503, "upstream_unavailable") from None
+            fixes: dict[str, str] | None = None
+            while True:
+                interpretation, body = build_query(query, detail=detail, fixes=fixes)
+                request = httpx.Request(
+                    "POST",
+                    f"{config.opensearch_url}{PAPERS.name}/_search",
+                    params={"allow_partial_search_results": "false"},
+                    json=body,
+                )
+                payload = await fetch(request, seconds=READ_SECONDS, auth=auth, tls=tls)
+                try:
+                    reply = Reply.model_validate_json(payload, strict=True)
+                    page = reply.page(query, interpretation)
+                except ValidationError:
+                    raise Problem(503, "upstream_unavailable") from None
+                # Search once more when the first reply corrects the spelling.
+                if fixes is not None or not (fixes := reply.fixes()):
+                    return reply, page
 
     @router.post("/papers")
     async def papers(request: Request) -> SearchResponse:

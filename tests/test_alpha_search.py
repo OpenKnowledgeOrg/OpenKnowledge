@@ -91,7 +91,7 @@ async def check_indexed_search(origin: str, index: str) -> None:
             ("doi:10.1000/example.1", "DOI"),
             ("https://arxiv.org/abs/2609.00001", "ArXiv"),
             ("https://pubmed.ncbi.nlm.nih.gov/41486930/", "PubMed"),
-            ("synthetci", "paper"),
+            ("synthetic", "paper"),
         ):
             result = await client.post(PAPERS, json={"q": q})
             page = result.raise_for_status().json()
@@ -203,10 +203,29 @@ async def test_search(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCapture
             error = await client.post(PAPERS, json={"q": "tset paper"})
             assert error.status_code == code and "Test paper" not in error.text
             assert error.headers["content-type"] == "application/problem+json"
-            del reply[key]
-        query = received[-1]["query"]["function_score"]["query"]["bool"]
-        assert query["should"][0]["multi_match"]["fuzziness"] == "AUTO"
-        # Eight characters are eight terms, too many for the fuzzy query.
-        await client.post(PAPERS, json={"q": "深度学习图像识别"})
-        query = received[-1]["query"]["function_score"]["query"]["bool"]
-        assert query["must"][0]["multi_match"]["minimum_should_match"] == "-1"
+            reply[key] = False
+
+        # A likely misspelling is searched again with the correction added.
+        option = {"text": "test", "score": 0.8, "freq": 1000}
+        unsure = {"text": "papers", "score": 0.7, "freq": 1000}
+        reply["suggest"] = {
+            "spelling": [
+                {"text": "tset", "offset": 0, "length": 4, "options": [option]},
+                {"text": "papr", "offset": 9, "length": 4, "options": [unsure]},
+            ]
+        }
+        received.clear()
+        result = await client.post(PAPERS, json={"q": "Tset the papr"})
+        assert result.status_code == 200
+        first, second = received
+        assert first["suggest"]["spelling"]["text"] == "Tset the papr"
+        assert first["query"]["bool"]["should"][0]["multi_match"]["query"] == "Tset papr"
+        assert "suggest" not in second
+        assert second["query"]["bool"]["should"][0]["multi_match"]["query"] == "Tset papr test"
+        scored = second["rescore"][0]["query"]["rescore_query"]["bool"]["should"]
+        assert scored[1]["match_phrase"]["title"]["query"] == "test the papr"
+        # A whole title needs all but one word in a field, so there it replaces the word.
+        await client.post(PAPERS, json={"q": "Tset a paper on one two three four"})
+        match = received[-1]["query"]["bool"]["should"][0]["multi_match"]
+        assert match["query"] == "test paper one two three four"
+        assert match["minimum_should_match"] == "-1"

@@ -1,6 +1,7 @@
-"""DevTool's default paper and topic policies, without caller-controlled ranking or scripts."""
+"""Paper and topic search policies, without caller-controlled ranking or scripts."""
 
 import re
+from collections.abc import Mapping
 from urllib.parse import unquote
 
 from pydantic import JsonValue
@@ -32,6 +33,24 @@ _CITATION_PRIOR = (
     "Math.max(0.0, (double) doc['citationcount'].value); "
     "return 1.0 + 0.5 * (c / (c + 100.0));"
 )
+# title.exact repeats most of title. Left out of the first pass, the store can skip weak papers.
+_MATCH = ["title^5", "tldr^2", "abstract", "authors.name^3"]
+_SCORE = [*_MATCH, "title.exact^5"]
+# Lucene's English stop words, which title and abstract drop anyway, and three question words.
+_STOP = frozenset(
+    "a an and are as at be but by for if in into is it no not of on or such that the their then"
+    " there these they this to was will with how does what".split()
+)
+
+# Per shard: correct only words in few titles, and only to words in many.
+_SPELLING: dict[str, JsonValue] = {
+    "field": "title.exact",
+    "size": 1,
+    "suggest_mode": "popular",
+    "prefix_length": 1,
+    "max_term_freq": 200,
+    "min_doc_freq": 1000,
+}
 
 
 def _arxiv_id(value: str) -> str:
@@ -118,10 +137,26 @@ return [
 """
 
 
+def _content(q: str) -> str:
+    return " ".join(w for w in q.split() if w.strip(",.:;?!").lower() not in _STOP)
+
+
+def _best_field(text: str, fields: list[str], required: str = "1") -> JsonValue:
+    match: dict[str, JsonValue] = {"query": text, "type": "best_fields", "fields": list(fields)}
+    return {"multi_match": {**match, "minimum_should_match": required}}
+
+
+def _rescore(window: int, mode: str, query: JsonValue, *, keep: int = 1) -> JsonValue:
+    rescore = {"rescore_query": query, "score_mode": mode, "query_weight": keep}
+    return {"window_size": window, "query": rescore}
+
+
 def build_query(
-    request: SearchRequest, *, detail: bool = False
+    request: SearchRequest, *, detail: bool = False, fixes: Mapping[str, str] | None = None
 ) -> tuple[Flow | Identifier, dict[str, JsonValue]]:
+    """Build the store's search. ``fixes`` maps misspelled words to their likely spelling."""
     q = request.q
+    fixed = re.sub(r"\w+", lambda m: (fixes or {}).get(m[0].lower(), m[0]), q)
     filters: list[JsonValue] = []
     for field, low, high in (
         ("year", request.year_from, request.year_to),
@@ -138,7 +173,7 @@ def build_query(
         filters.append({"term": {"isopenaccess": request.open_access}})
 
     exact = identifier(q)
-    required: dict[str, JsonValue] = {"minimum_should_match": 1}
+    text = q
     clauses: list[JsonValue] = []
     if exact:
         clauses.append(_term(*exact))
@@ -155,23 +190,17 @@ def build_query(
                 }
             )
         else:
-            # Five fields at 25 expansions per term approach 1,024 clauses at eight words.
-            match: dict[str, JsonValue] = {
-                "query": q,
-                "type": "best_fields",
-                "fields": ["title^5", "title.exact^5", "tldr^2", "abstract", "authors.name^3"],
-            }
+            # Only title.exact keeps stop words, so a title of nothing else needs it here.
+            fields = _MATCH if (text := _content(q)) else _SCORE
+            text = text or q
+            required = "1"
             if estimated_words(q) >= 8:
-                # Require all but one term in a field. The phrase can boost the
-                # match, but scoring it independently times out on common words.
-                match["minimum_should_match"] = "-1"
-                required = {"must": [{"multi_match": match}]}
-            else:
-                match.update(
-                    fuzziness="AUTO", prefix_length=1, max_expansions=25, minimum_should_match="1"
-                )
-                clauses.append({"multi_match": match})
-            clauses.append({"match_phrase": {"title": {"query": q, "boost": 8}}})
+                # Probably a whole title: a field needs all but one word, so correct the others.
+                text, required = _content(fixed) or q, "-1"
+            elif fixes:
+                # A rare word can also be a name, so keep it next to the correction.
+                text = " ".join([text, *fixes.values()])
+            clauses.append(_best_field(text, fields, required))
         if not any(c.isspace() for c in q):
             for kind in dict.fromkeys(_PREFIXES.values()):
                 if kind not in ("DOI", "corpusid"):
@@ -179,19 +208,33 @@ def build_query(
             if q.isascii() and q.isdigit():
                 clauses.append(_term("corpusid", q))
 
-    query: JsonValue = {"bool": {**required, "should": clauses, "filter": filters}}
-    sort: JsonValue = {"_score": "desc"}
-    if request.sort != "relevance":
-        field = "year" if request.sort == "year_desc" else "citationcount"
-        sort = {field: {"order": "desc", "missing": "_last"}}
-    elif not exact and request.flow == "paper":
-        query = {
+    query: JsonValue = {"bool": {"minimum_should_match": 1, "should": clauses, "filter": filters}}
+    order: dict[str, JsonValue] = {}
+    if request.sort == "relevance" and request.flow == "paper" and not exact:
+        # Scoring every match by phrase and citations takes seconds on common words, so only each
+        # shard's best matches get it. Many titles tie on one word: citations need more of them.
+        end = request.offset + request.limit
+        window = 10_000 if len(q.split()) == 1 or end > 1_000 else 1_000
+        phrase: JsonValue = {"match_phrase": {"title": {"query": fixed, "boost": 8}}}
+        scored: JsonValue = {"bool": {"should": [_best_field(text, _SCORE), phrase, *clauses[1:]]}}
+        prior: JsonValue = {
             "function_score": {
-                "query": query,
                 "script_score": {"script": {"source": _CITATION_PRIOR}},
-                "boost_mode": "multiply",
+                "boost_mode": "replace",
             }
         }
+        order["rescore"] = [
+            _rescore(window, "total", scored, keep=0),
+            _rescore(window, "multiply", prior),
+        ]
+    else:
+        sort: JsonValue = {"_score": "desc"}
+        if request.sort != "relevance":
+            field = "year" if request.sort == "year_desc" else "citationcount"
+            sort = {field: {"order": "desc", "missing": "_last"}}
+        order["sort"] = [sort, {"corpusid": "asc"}]
+    if request.flow == "paper" and not exact and fixes is None:
+        order["suggest"] = {"spelling": {"text": q, "term": _SPELLING}}
 
     if detail and request.limit != 1:
         raise ValueError("detail requires one hit")
@@ -200,7 +243,7 @@ def build_query(
         "from": request.offset,
         "size": request.limit,
         "timeout": "4s",
-        "sort": [sort, {"corpusid": "asc"}],
+        **order,
         "track_total_hits": 1000,
         "_source": False,
         "script_fields": {
