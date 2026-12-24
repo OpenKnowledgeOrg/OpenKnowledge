@@ -140,7 +140,9 @@ other databases and are not affected.
 
 Then make the app's database user a member of `app_runtime` only. The app can end a session with
 `app.end_session`, but not undo that, and it cannot delete accounts. `app_operator` can do only
-that, for [cutting somebody off](#who-has-an-account).
+that, for [cutting somebody off](#who-has-an-account). Whoever does it must be a member of it, as the
+statements above make `postgres`. A database from before this role needs its `CREATE ROLE` and `GRANT`
+once before the next migration.
 
 Whoever migrates must be a member of `app_owner`. Migrate before the deployment that needs it, with
 `GOOSE_DBSTRING` holding the connection and `options='-c role=app_owner'`:
