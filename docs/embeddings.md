@@ -286,6 +286,8 @@ order:
 | `unsure` | bool | `input_kind = title_only` and `confidence < 0.9` |
 | `created_at` | timestamp (ms, UTC) | when the shard was tagged; the same for the whole shard |
 
+- **Unsure cut-off:** 0.9 for now. `confidence` and all 27 probabilities are on every row, so
+  another cut-off is a filter on `confidence` and needs no classifier rerun.
 - **Decision rule:** the v0.5 reports recommend `tags_argmax`. `tags_tuned` is kept beside
   it, so either rule works without a rerun.
 - **Metadata:** the Parquet key-value metadata repeats the run, config sha256, corpus release,
