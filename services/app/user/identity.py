@@ -21,6 +21,8 @@ class Grant(BaseModel, strict=True, frozen=True, extra="forbid"):
     expires: int
     access_token: str
     refresh_token: str
+    # The cookie outlives the browser window, which only the person can ask for.
+    remember: bool = False
 
 
 class Attempt(BaseModel, strict=True, frozen=True, extra="forbid"):
@@ -29,3 +31,4 @@ class Attempt(BaseModel, strict=True, frozen=True, extra="forbid"):
     state: str
     verifier: str
     expires: int
+    remember: bool = False

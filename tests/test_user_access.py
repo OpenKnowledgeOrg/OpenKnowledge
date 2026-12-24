@@ -180,9 +180,9 @@ class Hosted:
     workos: FakeWorkOS
     database: Database
 
-    async def start(self) -> dict[str, str]:
+    async def start(self, login: str = LOGIN) -> dict[str, str]:
         """Go to WorkOS and sign in there. Return what the callback then gets."""
-        response = await self.browser.get(LOGIN)
+        response = await self.browser.get(login)
         query = parse_qs(urlsplit(response.headers["location"]).query)
         return {
             "code": self.workos.sign_in(query["code_challenge"][0]),
@@ -689,6 +689,20 @@ async def test_renewal_keeps_the_session(hosted: Hosted) -> None:
     workos.trouble["authenticate"] = httpx.Response(403, json={"code": "mfa_challenge"})
     assert (await browser.get(PAPER)).status_code == 401
     assert SESSION_COOKIE not in browser.cookies
+
+
+@pytest.mark.parametrize("remember", [False, True])
+async def test_only_a_remembered_session_outlives_the_browser(
+    hosted: Hosted, remember: bool
+) -> None:
+    # Every request has to renew this session.
+    hosted.workos.lifetime = 0
+    params = await hosted.start(f"{LOGIN}?remember=true" if remember else LOGIN)
+    signed_in = await hosted.browser.get(CALLBACK, params=params)
+    for response in (signed_in, await hosted.browser.get(PAPER)):
+        cookies = response.headers.get_list("set-cookie")
+        [kept] = [cookie for cookie in cookies if cookie.startswith(SESSION_COOKIE)]
+        assert ("Max-Age=1209600" in kept) is remember and "expires=" not in kept.lower()
 
 
 async def test_a_person_deleted_at_workos_is_signed_out(hosted: Hosted) -> None:

@@ -186,6 +186,8 @@ class LoginRequest(BaseModel):
 
     screen: Literal["sign-in", "sign-up"] = "sign-in"
     invitation_token: str | None = Field(default=None, min_length=1, max_length=512, repr=False)
+    # Stay signed in after the browser closes.
+    remember: bool = False
 
 
 class LogoutResponse(BaseModel):

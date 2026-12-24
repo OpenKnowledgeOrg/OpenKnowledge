@@ -74,11 +74,12 @@ sign-in methods, keep passwords off and [switch sign-up off](#who-has-an-account
 settings are under [accounts](#accounts).
 
 WorkOS holds the session and ends it after 14 days at the latest. The browser keeps its tokens in an
-encrypted cookie, and the app stores only which sessions were signed out, so a restart signs nobody
-out. The app checks the access token itself and renews it at WorkOS once it has run out. Every
-account route also reads the account from Postgres, so a session that was signed out here is refused
-on its next request, even with a copied cookie. A session that was ended only at WorkOS stays usable
-until its access token runs out.
+encrypted cookie, which ends when the browser closes unless the login address had `remember=true`.
+The app stores only which sessions were signed out, so a restart signs nobody out. The app checks
+the access token itself and renews it at WorkOS once it has run out. Every account route also reads
+the account from Postgres, so a session that was signed out here is refused on its next request,
+even with a copied cookie. A session that was ended only at WorkOS stays usable until its access
+token runs out.
 
 | Answer | Meaning |
 | --- | --- |
@@ -163,19 +164,19 @@ invitation. The team manages people in the WorkOS dashboard, in the environment 
 - **Resend:** do this on the invitation, as long as nobody has used it.
 - **Withdraw:** withdraw the invitation, then delete the user with that address if WorkOS has one.
   They may be able to sign in without the invitation. Do the same after an invitation expired.
-- **Remove:** withdraw any other open invitation that the person could use, then delete the user.
-  The app signs them out when their access token runs out, after at most the 5 minutes set in the
-  dashboard.
-- **Cut off at once:** remove the person as above, wait 30 seconds, and only then delete their account
-  row. In the other order, or without the wait, a sign-in that is still running creates the row again.
+- **Remove:** note the user ID, withdraw any other open invitation that the person could use, then
+  delete the user. The app signs them out within 5 minutes. Wait at least 30 seconds, then delete their
+  account row, which signs them out at once. In the other order, or without the wait, a sign-in that is
+  still running creates the row again. The privacy page promises this step within 30 days. The row of
+  somebody in the user study may stay until the study ends.
 
   ```sql
   SET ROLE app_operator;
   DELETE FROM app.accounts WHERE subject = 'user_...'; -- the user ID in WorkOS
   ```
 
-Without that last step, our database keeps the row with the WorkOS ID and its dates, but no name or
-address. Somebody who was removed and is invited again gets a new, empty account.
+The row holds the WorkOS ID and a few dates, but no name or address. Somebody who was removed and is
+invited again gets a new, empty account.
 
 ## Public search
 
