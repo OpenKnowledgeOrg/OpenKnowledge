@@ -12,8 +12,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from openknowledge_contracts.manifests import ObjectPath
-from openknowledge_core.embedding_runs import ARCHETYPE_V05_S20261120, GRANITE_R2_V1, TagRunConfig
+from openknowledge_core.embedding_runs import ARCHETYPE_V05_R1, GRANITE_R2_V1, TagRunConfig
 from openknowledge_core.embedding_runs.models import (
+    ClassifierSpec,
     InputReceipt,
     ModelFile,
     ObjectBinding,
@@ -71,8 +72,16 @@ def input_paths() -> RunPaths:
     return RunPaths(bucket=BUCKET, run=GRANITE_R2_V1.run)
 
 
+FROZEN = {"papers": "2026-12-08", "paper_abstract_best@openalex_works": "2026-10-14"}
+
+
 async def write_input_run(
-    store: FakeStore, shards: int, exported: tuple[int, ...], *, empty: tuple[int, ...] = ()
+    store: FakeStore,
+    shards: int,
+    exported: tuple[int, ...],
+    *,
+    empty: tuple[int, ...] = (),
+    releases: dict[str, str] | None = None,
 ) -> None:
     """The embedding run's plan, and for each exported shard its text and input receipt."""
     config, paths = GRANITE_R2_V1, input_paths()
@@ -112,7 +121,7 @@ async def write_input_run(
             rows=len(rows),
             rows_by_text_source=counts.counts(),
             empty_titles=counts.empty_titles,
-            releases={},
+            releases=FROZEN if releases is None else releases,
             query_sha256="0" * 64,
             producer=PRODUCER,
             completed_at=clock(),
@@ -120,30 +129,35 @@ async def write_input_run(
         store.put(paths.input_receipt(shard), receipt.model_dump_json().encode())
 
 
-def calibration_meta(tags: tuple[str, ...], weights: str = "seed1.pt") -> dict[str, object]:
+def calibration_meta(
+    tags: tuple[str, ...], weights: str = "seed1.pt", title_temperature: float = 1.5
+) -> dict[str, object]:
     """A meta.json with neutral calibration: temperature 1, thresholds 0.5."""
     half = [0.5] * len(tags)
     return {
-        "model_id": ARCHETYPE_V05_S20261120.model_id,
+        "model_id": ARCHETYPE_V05_R1.model_id,
         "weights": [weights],
         "tags": list(tags),
         "temperature": 1.0,
         "thr_main": half,
         "thr_any": half,
-        "temperature_title": 1.5,
+        "temperature_title": title_temperature,
         "thr_main_title": half,
         "thr_any_title": half,
     }
 
 
-def bundle_config(files: dict[str, bytes], run: str = TAG_RUN) -> TagRunConfig:
-    """The production tag run's config with this bundle pinned instead, under another run id."""
+TA_ID, TITLE_ID = "ta_test_seed1", "title_test_seed2"
+
+
+def spec_of(base: ClassifierSpec, classifier_id: str, files: dict[str, bytes]) -> ClassifierSpec:
+    """``base`` with this bundle pinned instead."""
     meta = json.loads(files["meta.json"])
-    return ARCHETYPE_V05_S20261120.model_copy(
+    return base.model_copy(
         update={
-            "run": run,
-            "model_name": "test-bundle",
-            "model_files": tuple(
+            "classifier_id": classifier_id,
+            "weights_file": meta["weights"][0],
+            "files": tuple(
                 ModelFile(name=name, sha256=hashlib.sha256(data).hexdigest(), size=len(data))
                 for name, data in sorted(files.items())
             ),
@@ -152,7 +166,23 @@ def bundle_config(files: dict[str, bytes], run: str = TAG_RUN) -> TagRunConfig:
     )
 
 
-def upload_bundle(store: FakeStore, run: str, files: dict[str, bytes]) -> None:
+def bundle_config(
+    ta: dict[str, bytes], title: dict[str, bytes], run: str = TAG_RUN
+) -> TagRunConfig:
+    """The production tag run's config with these two bundles pinned, under another run id."""
+    return ARCHETYPE_V05_R1.model_copy(
+        update={
+            "run": run,
+            "classifiers": (
+                spec_of(ARCHETYPE_V05_R1.classifier_for("title_abstract"), TA_ID, ta),
+                spec_of(ARCHETYPE_V05_R1.classifier_for("title_only"), TITLE_ID, title),
+            ),
+        }
+    )
+
+
+def upload_bundles(store: FakeStore, run: str, bundles: dict[str, dict[str, bytes]]) -> None:
     paths = RunPaths(bucket=BUCKET, run=run)
-    for name, data in files.items():
-        store.put(paths.model(name), data)
+    for classifier, files in bundles.items():
+        for name, data in files.items():
+            store.put(paths.model(classifier, name), data)

@@ -106,7 +106,7 @@ async def test_a_filtered_answer_still_checks_the_run_label() -> None:
 
 def test_tag_jobs_run_tag_shard_on_the_same_gpu_task() -> None:
     job = TagJob(
-        run="archetype-v05-s20261120",
+        run="archetype-v05-r1",
         bucket="curated",
         shards=(15, 255),
         image_digest="sha256:" + "a" * 64,
@@ -121,7 +121,7 @@ def test_tag_jobs_run_tag_shard_on_the_same_gpu_task() -> None:
         "embeddings",
         "tag-shard",
         "--run",
-        "archetype-v05-s20261120",
+        "archetype-v05-r1",
         "--bucket",
         "curated",
     ]
@@ -130,7 +130,7 @@ def test_tag_jobs_run_tag_shard_on_the_same_gpu_task() -> None:
         task["lifecyclePolicies"]
         == embed_spec(CONFIG, JOB)["taskGroups"][0]["taskSpec"]["lifecyclePolicies"]
     )
-    assert spec["labels"]["okp-run"] == "archetype-v05-s20261120"
+    assert spec["labels"]["okp-run"] == "archetype-v05-r1"
     assert spec["labels"]["source"] == "embedding-run"
     name = tag_job_id(job)
-    assert name.startswith("tag-archetype-v05-s20261120") and len(name) <= 63
+    assert name.startswith("tag-archetype-v05-r1") and len(name) <= 63

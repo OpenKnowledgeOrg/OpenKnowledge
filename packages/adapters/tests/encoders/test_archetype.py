@@ -21,7 +21,7 @@ from transformers import AutoModel, ModernBertConfig, PreTrainedTokenizerFast
 from openknowledge_adapters.encoders import ArchetypeEncoder, connect_archetype
 from openknowledge_adapters.encoders.archetype import _Classifier  # pyright: ignore[reportPrivateUsage]
 from openknowledge_core.embedding_runs import (
-    ARCHETYPE_V05_S20261120,
+    ARCHETYPE_V05_R1,
     TAG_RUNS,
     EncoderUnavailable,
     JobLimits,
@@ -39,20 +39,22 @@ from tests.fakes.ports import PRODUCER, clock
 from tests.fakes.tag_runs import (
     BUCKET,
     IMAGE,
+    TA_ID,
     TAG_RUN,
+    TITLE_ID,
     RunStore,
     bundle_config,
     calibration_meta,
-    upload_bundle,
+    upload_bundles,
     write_input_run,
 )
 
-TAGS = ARCHETYPE_V05_S20261120.tags
+TAGS = ARCHETYPE_V05_R1.tags
 WORDS = "s2 paper an abstract oa from a work title only blank".split()
 MAX_TOKENS = 64
 
 
-def tiny_bundle(root: Path) -> dict[str, bytes]:
+def tiny_bundle(root: Path, weights: str = "seed1.pt", seed: int = 0) -> dict[str, bytes]:
     """Write the bundle under ``root`` and return its files by name."""
     base = root / "base"
     base.mkdir(parents=True)
@@ -89,10 +91,10 @@ def tiny_bundle(root: Path) -> dict[str, bytes]:
         eos_token_id=3,
     )
     config.save_pretrained(str(base))  # pyright: ignore[reportUnknownMemberType]
-    torch.manual_seed(0)  # pyright: ignore[reportUnknownMemberType]
+    torch.manual_seed(seed)  # pyright: ignore[reportUnknownMemberType]
     model = _Classifier(AutoModel.from_config(config), len(TAGS))  # pyright: ignore[reportUnknownMemberType]
-    torch.save(model.state_dict(), root / "seed1.pt")
-    (root / "meta.json").write_text(json.dumps(calibration_meta(TAGS)))
+    torch.save(model.state_dict(), root / weights)
+    (root / "meta.json").write_text(json.dumps(calibration_meta(TAGS, weights)))
     return {
         str(path.relative_to(root)): path.read_bytes()
         for path in sorted(root.rglob("*"))
@@ -153,11 +155,12 @@ async def test_one_shard_dry_run_on_the_tiny_bundle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """submit → lock → download and check the bundle → tag on the CPU → check → receipt."""
-    files = tiny_bundle(tmp_path / "bundle")
-    monkeypatch.setitem(TAG_RUNS, TAG_RUN, bundle_config(files))
+    ta = tiny_bundle(tmp_path / TA_ID)
+    title = tiny_bundle(tmp_path / TITLE_ID, "seed2.pt", seed=1)
+    monkeypatch.setitem(TAG_RUNS, TAG_RUN, bundle_config(ta, title))
     store = RunStore()
     await write_input_run(store, 20, (15,))
-    upload_bundle(store, TAG_RUN, files)
+    upload_bundles(store, TAG_RUN, {TA_ID: ta, TITLE_ID: title})
     jobs = Jobs()
     submission = TagSubmission(store, jobs, JobLimits(max_run_seconds=1200, attempts=3), clock)
     result = await submission.tag(
@@ -173,8 +176,9 @@ async def test_one_shard_dry_run_on_the_tiny_bundle(
     assert result.submitted == (15,) and jobs.submitted[0].phase == "pilot"
 
     @asynccontextmanager
-    async def cpu(bundle: Path) -> AsyncGenerator[ArchetypeEncoder, None]:
-        async with connect_archetype(bundle, max_tokens=MAX_TOKENS, require_gpu=False) as found:
+    async def cpu(bundle: Path, max_tokens: int) -> AsyncGenerator[ArchetypeEncoder, None]:
+        limit = min(max_tokens, MAX_TOKENS)
+        async with connect_archetype(bundle, max_tokens=limit, require_gpu=False) as found:
             yield found
 
     worker = ShardTagging(
@@ -190,8 +194,11 @@ async def test_one_shard_dry_run_on_the_tiny_bundle(
     table = pq.read_table(pa.BufferReader(store.data(paths.tags(15))))  # pyright: ignore[reportUnknownMemberType]
     probs = np.asarray(table.column("probs").to_pylist(), dtype=np.float32).reshape(-1, 9, 3)
     assert np.allclose(probs.sum(-1), 1, atol=1e-5)
-    tags = np.asarray(table.column("tags").to_pylist())
+    tags = np.asarray(table.column("tags_argmax").to_pylist())
     assert ((tags == 2).sum(1) >= 1).all()
+    rows = table.select(["input_kind", "classifier_id", "unsure", "confidence"]).to_pylist()
+    assert [row["classifier_id"] for row in rows] == [TA_ID, TA_ID, TITLE_ID, TITLE_ID]
+    assert not any(row["unsure"] for row in rows if row["input_kind"] == "title_abstract")
     receipt = TagReceipt.model_validate_json(store.data(paths.tag_receipt(15)))
     assert receipt.metrics.device == "cpu" and receipt.metrics.batches >= 3
     assert receipt.rows_by_text_source == {

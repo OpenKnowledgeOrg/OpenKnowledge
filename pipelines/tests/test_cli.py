@@ -1115,4 +1115,4 @@ def test_tag_commands_take_only_known_tag_runs() -> None:
         ],
     )
     assert result.exit_code == 2
-    assert "no tag run 'granite-r2-v1'; known tag runs: archetype-v05-s20261120" in result.output
+    assert "no tag run 'granite-r2-v1'; known tag runs: archetype-v05-r1" in result.output

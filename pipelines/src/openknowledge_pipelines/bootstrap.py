@@ -806,12 +806,13 @@ async def open_shard_tagging(
     # Imported here: only the GPU image has torch, so the control VM never loads it.
     from openknowledge_adapters import encoders
 
-    config = TAG_RUNS[run]
+    if run not in TAG_RUNS:
+        raise ValueError(f"no tag run {run!r}")
     async with gcs.connect(_gcs(settings)) as store:
         yield ShardTagging(
             store=store,
-            classifier=lambda bundle: encoders.connect_archetype(
-                bundle, max_tokens=config.max_tokens
+            classifier=lambda bundle, max_tokens: encoders.connect_archetype(
+                bundle, max_tokens=max_tokens
             ),
             producer=producer(settings),
             clock=lambda: datetime.now(UTC),

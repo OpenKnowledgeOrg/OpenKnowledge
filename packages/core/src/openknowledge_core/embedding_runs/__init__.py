@@ -15,11 +15,12 @@ from openknowledge_core.embedding_runs.commands import (
 )
 from openknowledge_core.embedding_runs.errors import EncoderUnavailable, RunRefused, ShardInvalid
 from openknowledge_core.embedding_runs.models import (
-    ARCHETYPE_V05_S20261120,
+    ARCHETYPE_V05_R1,
     FAMILY,
     GRANITE_R2_V1,
     RUNS,
     TAG_RUNS,
+    ClassifierSpec,
     EmbedJob,
     GpuStats,
     JobSummary,
@@ -55,12 +56,13 @@ from openknowledge_core.embedding_runs.tagging import (
 )
 
 __all__ = [
-    "ARCHETYPE_V05_S20261120",
+    "ARCHETYPE_V05_R1",
     "FAMILY",
     "GRANITE_R2_V1",
     "RUNS",
     "TAG_RUNS",
     "ArchetypeClassifier",
+    "ClassifierSpec",
     "CleanupInputs",
     "EmbedJob",
     "EmbedJobs",

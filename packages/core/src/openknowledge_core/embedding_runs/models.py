@@ -161,9 +161,9 @@ class RunPaths(BaseModel):
     def report(self, name: str) -> ObjectPath:
         return self._at("reports", name)
 
-    def model(self, file: str) -> ObjectPath:
-        """A file of a tag run's classifier bundle, uploaded once by hand."""
-        return self._at("model", file)
+    def model(self, classifier: str, file: str) -> ObjectPath:
+        """A file of one of a tag run's classifier bundles, uploaded once by hand."""
+        return self._at("model", classifier, file)
 
     def tags(self, shard: int) -> ObjectPath:
         return self._at("tags", f"{shard_name(shard)}.parquet")
@@ -381,7 +381,7 @@ class EmbedJob(BaseModel):
 
 TAG_SCHEMA = "ok-arch-v2"
 MODEL_FORMAT = "ok-archetype-model-v1"
-# The a0.4 archetype tags in the classifier's head order.
+# The a0.4 archetype tags in the classifiers' head order.
 ARCHETYPE_TAGS: tuple[str, ...] = (
     "survey",
     "dataset_benchmark",
@@ -394,7 +394,7 @@ ARCHETYPE_TAGS: tuple[str, ...] = (
     "interpretive",
 )
 CLASSES = ("none", "minor", "main")
-# The fields of a bundle's meta.json that decide tags, hashed as calibration_sha256.
+# The fields of a bundle's meta.json that decide tags, hashed as its calibration_sha256.
 CALIBRATION_FIELDS = (
     "tags",
     "temperature",
@@ -404,10 +404,11 @@ CALIBRATION_FIELDS = (
     "thr_main_title",
     "thr_any_title",
 )
+ClassifierId = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_]{2,62}$")]
 
 
 class ModelFile(BaseModel):
-    """One file of a classifier bundle under ``embeddings/<run>/model/``."""
+    """One file of a classifier bundle under ``embeddings/<run>/model/<classifier>/``."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -416,39 +417,70 @@ class ModelFile(BaseModel):
     size: PositiveInt
 
 
+class ClassifierSpec(BaseModel):
+    """One fine-tuned classifier of a tag run and the papers it tags, by input kind."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    classifier_id: ClassifierId
+    """The bundle's name: artifact and seed, as ``v05_production_seed20261120``."""
+    input_kind: InputKind
+    """Every paper of this kind gets its tags from this classifier, and no other does."""
+    weights_file: str
+    files: tuple[ModelFile, ...] = Field(min_length=1)
+    calibration_sha256: Sha256Hex
+    calibration: Literal["main", "title"]
+    """Which of the bundle's two calibrations applies: ``temperature`` and ``thr_*``, or the
+    ``*_title`` fields fitted on title-only validation input."""
+    max_tokens: PositiveInt
+
+    @property
+    def weights_sha256(self) -> str:
+        return self.file(self.weights_file).sha256
+
+    def file(self, name: str) -> ModelFile:
+        return next(item for item in self.files if item.name == name)
+
+
 class TagRunConfig(BaseModel):
     """Everything that changes a tag run's tags, hashed into every receipt.
 
     A tag run reads the exported text of an embedding run (``input_run``) and writes archetype
-    tags of its own; it never writes under the embedding run.
+    tags of its own; it never writes under the embedding run. A finished shard is never written
+    again: a changed model, calibration or rule is a new tag run with a new id.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     run: RunId
+    corpus_release: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{2,62}$")]
+    """The frozen corpus the input run read, written on every row."""
     input_run: RunId
     input_config_sha256: Sha256Hex
     """The embedding run's config, whose input receipts this run accepts."""
+    input_releases: tuple[ReleaseId, ...] = Field(min_length=1)
+    """The only releases an input receipt may name: the frozen corpus's."""
     model_format: Literal["ok-archetype-model-v1"]
-    model_name: str
     model_id: str
-    """The base encoder; its config and tokenizer are in the bundle, its weights are not used."""
+    """The base encoder; its config and tokenizer are in each bundle, its weights are not used."""
     model_revision: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{40}$")]
-    model_files: tuple[ModelFile, ...]
-    """The bundle, each file pinned by sha256; the run lock pins each by generation too."""
-    calibration_sha256: Sha256Hex
+    classifiers: tuple[ClassifierSpec, ...] = Field(min_length=1)
     tags: tuple[str, ...]
     input_encoding: Literal["title-abstract-pair-v1"]
     """Title and abstract as a tokenizer pair, the abstract truncated; a title-only paper as its
-    title alone, with the title-only temperature and thresholds, as the model was trained."""
+    title alone, as each classifier was trained."""
     text_cleaning: Literal["collapse-whitespace-strip"]
-    max_tokens: PositiveInt
     max_batch_tokens: PositiveInt
     dtype: Literal["bfloat16"]
     pooling: Literal["mean"]
     decision_rule: Literal["v05-thresholds-v1"]
-    """Per-tag main and any thresholds, non_research alone or dropped, at least one main; the
-    argmax decisions with the same two rules are written beside them."""
+    """Per-tag main and any thresholds (``tags_tuned``) and argmax (``tags_argmax``), each with
+    non_research alone or dropped and at least one main."""
+    confidence_rule: Literal["min-main-prob-argmax-v1"]
+    """A paper's confidence: the lowest p(main) among the tags argmax decides main."""
+    unsure_below: Annotated[float, Field(gt=0, le=1)]
+    unsure_input_kinds: tuple[InputKind, ...]
+    """Papers of these kinds with a confidence below ``unsure_below`` are flagged unsure."""
     schema_name: Literal["ok-arch-v2"]
     shard_width: PositiveInt
 
@@ -457,19 +489,42 @@ class TagRunConfig(BaseModel):
         canonical = json.dumps(self.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode()).hexdigest()
 
-    def file(self, name: str) -> ModelFile:
-        return next(item for item in self.model_files if item.name == name)
+    def classifier_for(self, kind: InputKind) -> ClassifierSpec:
+        found = [spec for spec in self.classifiers if spec.input_kind == kind]
+        if len(found) != 1:
+            raise ValueError(f"tag run {self.run} has {len(found)} classifiers for {kind}")
+        return found[0]
 
 
-ARCHETYPE_V05_S20261120 = TagRunConfig(
-    run="archetype-v05-s20261120",
-    input_run=GRANITE_R2_V1.run,
-    input_config_sha256=GRANITE_R2_V1.sha256,
-    model_format="ok-archetype-model-v1",
-    model_name="v05_production_seed20261120",
-    model_id="jhu-clsp/ettin-encoder-68m",
-    model_revision="ac19ae4bc51093b31c475665ac872a936d056cc2",
-    model_files=(
+# The base encoder's files at revision ac19ae4b: the same bytes in every v0.5 bundle.
+BASE_FILES = (
+    ModelFile(
+        name="base/config.json",
+        sha256="0b8f2e4c6bff549b5c3fcfcb5da4265d1d24acd7e5159ae6956c7e85ac2de14e",
+        size=1239,
+    ),
+    ModelFile(
+        name="base/tokenizer.json",
+        sha256="9fd55248d51d33976b324fc11592e28071da7d41e0e9401dfb7082e30574b7b1",
+        size=2132967,
+    ),
+    ModelFile(
+        name="base/tokenizer_config.json",
+        sha256="3cd2017ff46d0a527e5d39cae39272eccfa1f19bb9f89b05d166aab2e38354e2",
+        size=20810,
+    ),
+    ModelFile(
+        name="base/special_tokens_map.json",
+        sha256="ea97ecdbcc73713039d8d64dbb05e3689495c96657fbd9a18f5bed381be81049",
+        size=694,
+    ),
+)
+
+V05_TITLE_ABSTRACT = ClassifierSpec(
+    classifier_id="v05_production_seed20261120",
+    input_kind="title_abstract",
+    weights_file="seed20261120.pt",
+    files=(
         ModelFile(
             name="meta.json",
             sha256="112877c553e337fa2c069e15dc9d30662259f5c4b8b70548a08e60bf9d64aa63",
@@ -480,41 +535,59 @@ ARCHETYPE_V05_S20261120 = TagRunConfig(
             sha256="b560d08f8729a0635dee13de2880658aef11da7b51c97d6395a541051ff03033",
             size=272671103,
         ),
-        ModelFile(
-            name="base/config.json",
-            sha256="0b8f2e4c6bff549b5c3fcfcb5da4265d1d24acd7e5159ae6956c7e85ac2de14e",
-            size=1239,
-        ),
-        ModelFile(
-            name="base/tokenizer.json",
-            sha256="9fd55248d51d33976b324fc11592e28071da7d41e0e9401dfb7082e30574b7b1",
-            size=2132967,
-        ),
-        ModelFile(
-            name="base/tokenizer_config.json",
-            sha256="3cd2017ff46d0a527e5d39cae39272eccfa1f19bb9f89b05d166aab2e38354e2",
-            size=20810,
-        ),
-        ModelFile(
-            name="base/special_tokens_map.json",
-            sha256="ea97ecdbcc73713039d8d64dbb05e3689495c96657fbd9a18f5bed381be81049",
-            size=694,
-        ),
+        *BASE_FILES,
     ),
     calibration_sha256="e8718e3f74dae0e93c63565ea65a7b9b58df68d30574d2e16f3233167d3519b9",
+    calibration="main",
+    max_tokens=512,
+)
+V05_TITLE_ONLY = ClassifierSpec(
+    classifier_id="v05_title_production_seed20261119",
+    input_kind="title_only",
+    weights_file="seed20261119.pt",
+    files=(
+        ModelFile(
+            name="meta.json",
+            sha256="c9642ec267a84ccad79d3116972f707c5203158a1daadc07162623a20ba04a2a",
+            size=6916,
+        ),
+        ModelFile(
+            name="seed20261119.pt",
+            sha256="645aa0a9f2ffdab2de888221068b8e4fa0cc785ddd5b4ff98ed291f98d07cf19",
+            size=272671103,
+        ),
+        *BASE_FILES,
+    ),
+    calibration_sha256="891c08d00bbf1ac03177a07719ded9a21fa6764ecaf2d9a69e277da27ea2d4bd",
+    calibration="title",
+    max_tokens=64,
+)
+
+ARCHETYPE_V05_R1 = TagRunConfig(
+    run="archetype-v05-r1",
+    corpus_release="ok-corpus-2026-12-08",
+    input_run=GRANITE_R2_V1.run,
+    input_config_sha256=GRANITE_R2_V1.sha256,
+    input_releases=("2026-12-08", "2026-10-14"),
+    model_format="ok-archetype-model-v1",
+    model_id="jhu-clsp/ettin-encoder-68m",
+    model_revision="ac19ae4bc51093b31c475665ac872a936d056cc2",
+    classifiers=(V05_TITLE_ABSTRACT, V05_TITLE_ONLY),
     tags=ARCHETYPE_TAGS,
     input_encoding="title-abstract-pair-v1",
     text_cleaning="collapse-whitespace-strip",
-    max_tokens=512,
     max_batch_tokens=32768,
     dtype="bfloat16",
     pooling="mean",
     decision_rule="v05-thresholds-v1",
+    confidence_rule="min-main-prob-argmax-v1",
+    unsure_below=0.9,
+    unsure_input_kinds=("title_only",),
     schema_name="ok-arch-v2",
     shard_width=GRANITE_R2_V1.shard_width,
 )
 
-TAG_RUNS: dict[str, TagRunConfig] = {ARCHETYPE_V05_S20261120.run: ARCHETYPE_V05_S20261120}
+TAG_RUNS: dict[str, TagRunConfig] = {ARCHETYPE_V05_R1.run: ARCHETYPE_V05_R1}
 
 
 def tag_run_config(run: str) -> TagRunConfig:
@@ -525,7 +598,7 @@ def tag_run_config(run: str) -> TagRunConfig:
 
 
 class Calibration(BaseModel):
-    """Temperature and per-tag thresholds for one input kind, from the bundle's meta.json."""
+    """Temperature and per-tag thresholds of one classifier, from its bundle's meta.json."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -547,7 +620,23 @@ class TagRunLock(TagDocument):
 
     image_digest: ImageDigest
     model_generations: dict[str, PositiveInt]
+    """By ``<classifier>/<file>``."""
     locked_at: AwareDatetime
+
+
+class ClassifierUse(BaseModel):
+    """What one classifier did in a shard."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    input_kind: InputKind
+    weights_sha256: Sha256Hex
+    calibration_sha256: Sha256Hex
+    rows: NonNegativeInt
+    unsure: NonNegativeInt
+    mains_argmax: dict[str, NonNegativeInt]
+    """Papers with each tag decided main by argmax."""
+    mains_tuned: dict[str, NonNegativeInt]
 
 
 class TagCheck(BaseModel):
@@ -557,22 +646,25 @@ class TagCheck(BaseModel):
 
     probability_sum_error_max: NonNegativeFloat
     """Largest distance of a tag's three probabilities from summing to 1."""
-    mains: dict[TextSource, dict[str, NonNegativeInt]]
-    """Papers per text source with each tag decided main by the thresholds."""
-    mains_argmax: dict[TextSource, dict[str, NonNegativeInt]]
+    classifiers: dict[str, ClassifierUse]
+    """By classifier ID."""
     non_research: NonNegativeInt
-    """Papers decided non_research (thresholds), which then carry no other tag."""
+    """Papers decided non_research by argmax, which then carry no other tag."""
 
 
 class TagReceipt(TagDocument):
-    """Written last for a shard's tags; a shard without one counts as not done."""
+    """Written once, last, for a shard's tags; a shard without one counts as not done."""
 
     shard: NonNegativeInt
+    corpus_release: str
+    input_releases: dict[str, ReleaseId]
+    """What the input receipt says the tables held when the text was read."""
     input: ObjectBinding
     tags: ObjectBinding
     image_digest: ImageDigest
     model_generations: dict[str, PositiveInt]
-    calibration_sha256: Sha256Hex
+    created_at: AwareDatetime
+    """The ``created_at`` of every row of the shard."""
     rows: NonNegativeInt
     rows_by_text_source: dict[TextSource, NonNegativeInt]
     check: TagCheck

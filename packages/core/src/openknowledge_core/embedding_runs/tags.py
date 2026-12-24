@@ -12,6 +12,8 @@ import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -27,6 +29,8 @@ from openknowledge_core.embedding_runs.models import (
     TAG_SCHEMA,
     TEXT_SOURCES,
     Calibration,
+    ClassifierSpec,
+    ClassifierUse,
     InputKind,
     TagCheck,
     TagRunConfig,
@@ -36,6 +40,8 @@ from openknowledge_core.embedding_runs.shards import cleaned_rows
 
 # Largest distance of a tag's three probabilities from 1 that the check accepts.
 MAX_SUM_ERROR = 1e-3
+# Largest difference between a row's confidence and the one recomputed from its probabilities.
+MAX_CONFIDENCE_ERROR = 1e-6
 
 
 @dataclass(frozen=True)
@@ -53,6 +59,9 @@ class ShardPairs:
         for source in self.sources:
             found[source] += 1
         return found
+
+    def kinds(self) -> list[InputKind]:
+        return [PROVENANCE[source][0] for source in self.sources]
 
 
 def read_pairs(file: Path, start: int, stop: int) -> ShardPairs:
@@ -76,43 +85,38 @@ def read_pairs(file: Path, start: int, stop: int) -> ShardPairs:
 def calibration_sha256(meta: Mapping[str, object]) -> str:
     """sha256 of the calibration fields as canonical JSON, as the bundle's maker computed it."""
     body = {key: meta[key] for key in CALIBRATION_FIELDS}
-    return hashlib.sha256(
-        json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
-def calibrations(meta_json: bytes, config: TagRunConfig) -> dict[InputKind, Calibration]:
-    """The bundle's temperature and thresholds per input kind, held to the run's config."""
+def calibration(meta_json: bytes, spec: ClassifierSpec, config: TagRunConfig) -> Calibration:
+    """The classifier's temperature and thresholds from its bundle, held to the run's config."""
+    suffix = "" if spec.calibration == "main" else "_title"
     try:
         meta = cast(dict[str, Any], json.loads(meta_json))
         found = calibration_sha256(meta)
-        kinds: dict[InputKind, Calibration] = {
-            "title_abstract": Calibration(
-                temperature=meta["temperature"],
-                thr_main=tuple(meta["thr_main"]),
-                thr_any=tuple(meta["thr_any"]),
-            ),
-            "title_only": Calibration(
-                temperature=meta["temperature_title"],
-                thr_main=tuple(meta["thr_main_title"]),
-                thr_any=tuple(meta["thr_any_title"]),
-            ),
-        }
-    except (ValueError, KeyError, TypeError) as exc:
-        raise EncoderUnavailable(f"the bundle's meta.json is not a calibration: {exc}") from None
-    if found != config.calibration_sha256:
-        raise EncoderUnavailable(
-            f"the bundle's calibration {found[:12]} is not the run's "
-            f"{config.calibration_sha256[:12]}"
+        chosen = Calibration(
+            temperature=meta[f"temperature{suffix}"],
+            thr_main=tuple(meta[f"thr_main{suffix}"]),
+            thr_any=tuple(meta[f"thr_any{suffix}"]),
         )
-    if tuple(meta["tags"]) != config.tags or meta.get("model_id") != config.model_id:
-        raise EncoderUnavailable("the bundle's tags or base model differ from the run's config")
-    for calibration in kinds.values():
-        if len(calibration.thr_main) != len(config.tags) or len(calibration.thr_any) != len(
-            config.tags
-        ):
-            raise EncoderUnavailable("the bundle has a threshold count unlike its tag count")
-    return kinds
+        tags, base, weights = tuple(meta["tags"]), meta.get("model_id"), meta["weights"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise EncoderUnavailable(
+            f"{spec.classifier_id}: meta.json is not a calibration: {exc}"
+        ) from None
+    if found != spec.calibration_sha256:
+        raise EncoderUnavailable(
+            f"{spec.classifier_id}: calibration {found[:12]} is not the run's "
+            f"{spec.calibration_sha256[:12]}"
+        )
+    if tags != config.tags or base != config.model_id or weights != [spec.weights_file]:
+        raise EncoderUnavailable(
+            f"{spec.classifier_id}: the bundle's tags, base model or weights differ from the run's"
+        )
+    if len(chosen.thr_main) != len(tags) or len(chosen.thr_any) != len(tags):
+        raise EncoderUnavailable(f"{spec.classifier_id}: a threshold count unlike its tag count")
+    return chosen
 
 
 def softmax(logits: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
@@ -155,20 +159,47 @@ def decide(
     return pred
 
 
+def confidence(
+    probs: npt.NDArray[np.float32], argmax: npt.NDArray[np.int8]
+) -> npt.NDArray[np.float32]:
+    """``min-main-prob-argmax-v1``: the lowest p(main) among the tags argmax decides main.
+
+    Every paper has at least one main, so this is always defined; it is high only when every
+    main tag is likely, as the title-only report's confidence filter defines it.
+    """
+    masked = np.where(argmax == 2, probs[..., 2], np.inf)
+    return masked.min(axis=1).astype(np.float32)
+
+
+def unsure(
+    config: TagRunConfig, kinds: list[InputKind], scores: npt.NDArray[np.float32]
+) -> npt.NDArray[np.bool_]:
+    flagged = np.array([kind in config.unsure_input_kinds for kind in kinds], dtype=bool)
+    return flagged & (scores < np.float32(config.unsure_below))
+
+
 def tag_schema(tags: int) -> pa.Schema:
     return pa.schema(
         [
             pa.field("corpusid", pa.uint64(), nullable=False),
+            pa.field("tag_run", pa.string(), nullable=False),
+            pa.field("corpus_release", pa.string(), nullable=False),
             pa.field("text_source", pa.string(), nullable=False),
             pa.field("input_kind", pa.string(), nullable=False),
             pa.field("abstract_source", pa.string()),
+            pa.field("classifier_id", pa.string(), nullable=False),
+            pa.field("weights_sha256", pa.string(), nullable=False),
+            pa.field("calibration_sha256", pa.string(), nullable=False),
             pa.field("n_tokens", pa.int32(), nullable=False),
             pa.field("truncated", pa.bool_(), nullable=False),
             pa.field("probs", pa.list_(pa.float32(), tags * 3), nullable=False),
-            pa.field("tags", pa.list_(pa.int8(), tags), nullable=False),
             pa.field("tags_argmax", pa.list_(pa.int8(), tags), nullable=False),
-            pa.field("model", pa.string(), nullable=False),
-            pa.field("calibration_sha256", pa.string(), nullable=False),
+            pa.field("tags_tuned", pa.list_(pa.int8(), tags), nullable=False),
+            pa.field("main_tags", pa.list_(pa.string()), nullable=False),
+            pa.field("minor_tags", pa.list_(pa.string()), nullable=False),
+            pa.field("confidence", pa.float32(), nullable=False),
+            pa.field("unsure", pa.bool_(), nullable=False),
+            pa.field("created_at", pa.timestamp("ms", tz="UTC"), nullable=False),
         ]
     )
 
@@ -179,6 +210,28 @@ def _fixed(values: npt.NDArray[Any], arrow: pa.DataType, size: int) -> pa.Array[
     return cast("pa.Array[Any]", fixed)
 
 
+def named(config: TagRunConfig, decided: npt.NDArray[np.int8], level: int) -> list[list[str]]:
+    return [[config.tags[j] for j in np.flatnonzero(row == level)] for row in decided]
+
+
+def classifier_metadata(config: TagRunConfig) -> str:
+    return json.dumps(
+        [
+            {
+                "classifier_id": spec.classifier_id,
+                "input_kind": spec.input_kind,
+                "weights_sha256": spec.weights_sha256,
+                "calibration_sha256": spec.calibration_sha256,
+                "calibration": spec.calibration,
+                "max_tokens": spec.max_tokens,
+            }
+            for spec in config.classifiers
+        ],
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
 def tag_table(
     config: TagRunConfig,
     pairs: ShardPairs,
@@ -187,44 +240,69 @@ def tag_table(
     tuned: npt.NDArray[np.int8],
     argmax: npt.NDArray[np.int8],
     *,
+    created_at: datetime,
     input_sha: str,
 ) -> pa.Table:
-    """The shard's ``ok-arch-v2`` rows in corpus ID order, with deterministic metadata only.
+    """The shard's ``ok-arch-v2`` rows in corpus ID order, every row with its provenance.
 
-    ``probs`` holds, per tag in the config's order, p(none), p(minor) and p(main); ``tags``
-    the threshold decisions, ``tags_argmax`` the argmax ones, both 0 none, 1 minor, 2 main.
+    ``probs`` holds, per tag in the config's order, p(none), p(minor) and p(main);
+    ``tags_argmax`` and ``tags_tuned`` the two decisions, 0 none, 1 minor, 2 main.
+    ``main_tags``, ``minor_tags``, ``confidence`` and ``unsure`` follow argmax.
     """
     n, width = len(pairs.corpusids), len(config.tags)
     if probs.shape != (n, width, 3) or tuned.shape != (n, width) or argmax.shape != (n, width):
         raise EncoderUnavailable(f"expected {n} papers of {width} tags, got {probs.shape}")
     if not np.isfinite(probs).all():
         raise EncoderUnavailable("the classifier returned NaN or infinite values")
+    kinds = pairs.kinds()
+    specs = [config.classifier_for(kind) for kind in kinds]
+    scores = confidence(probs, argmax)
     columns: list[pa.Array[Any]] = [
         pa.array(pairs.corpusids, pa.uint64()),
+        pa.array([config.run] * n, pa.string()),
+        pa.array([config.corpus_release] * n, pa.string()),
         pa.array(pairs.sources, pa.string()),
-        pa.array([PROVENANCE[source][0] for source in pairs.sources], pa.string()),
+        pa.array(kinds, pa.string()),
         pa.array([PROVENANCE[source][1] for source in pairs.sources], pa.string()),
-        pa.array([min(count, config.max_tokens) for count in tokens], pa.int32()),
-        pa.array([count > config.max_tokens for count in tokens], pa.bool_()),
+        pa.array([spec.classifier_id for spec in specs], pa.string()),
+        pa.array([spec.weights_sha256 for spec in specs], pa.string()),
+        pa.array([spec.calibration_sha256 for spec in specs], pa.string()),
+        pa.array(
+            [min(count, spec.max_tokens) for count, spec in zip(tokens, specs, strict=True)],
+            pa.int32(),
+        ),
+        pa.array(
+            [count > spec.max_tokens for count, spec in zip(tokens, specs, strict=True)],
+            pa.bool_(),
+        ),
         _fixed(probs.astype(np.float32), pa.float32(), width * 3),
-        _fixed(tuned.astype(np.int8), pa.int8(), width),
         _fixed(argmax.astype(np.int8), pa.int8(), width),
-        pa.array([config.model_name] * n, pa.string()),
-        pa.array([config.calibration_sha256] * n, pa.string()),
+        _fixed(tuned.astype(np.int8), pa.int8(), width),
+        pa.array(named(config, argmax, 2), pa.list_(pa.string())),
+        pa.array(named(config, argmax, 1), pa.list_(pa.string())),
+        pa.array(scores, pa.float32()),
+        pa.array(unsure(config, kinds, scores), pa.bool_()),
+        pa.array([created_at] * n, pa.timestamp("ms", tz="UTC")),
     ]
     schema = tag_schema(width).with_metadata(  # pyright: ignore[reportUnknownMemberType]
         {
             "schema": TAG_SCHEMA,
-            "run": config.run,
+            "tag_run": config.run,
             "config_sha256": config.sha256,
+            "corpus_release": config.corpus_release,
             "input_run": config.input_run,
-            "model_name": config.model_name,
+            "input_sha": input_sha,
+            "classifiers": classifier_metadata(config),
             "model_id": config.model_id,
             "model_revision": config.model_revision,
-            "calibration_sha256": config.calibration_sha256,
             "tags": ",".join(config.tags),
             "classes": "none,minor,main",
-            "input_sha": input_sha,
+            "confidence_rule": config.confidence_rule,
+            "unsure_rule": (
+                f"input_kind in {list(config.unsure_input_kinds)} and confidence < "
+                f"{config.unsure_below}"
+            ),
+            "created_at": created_at.isoformat(),
         }
     )
     return pa.Table.from_arrays(columns, schema=schema)
@@ -239,70 +317,120 @@ def _matrix(column: pa.ChunkedArray[Any], width: int, dtype: type[np.generic]) -
     return np.asarray(flat.to_numpy(zero_copy_only=False), dtype=dtype).reshape(-1, width)
 
 
+def _column(table: pa.Table, name: str) -> list[Any]:
+    return cast(list[Any], table.column(name).to_pylist())
+
+
+def _empty_use(config: TagRunConfig, spec: ClassifierSpec) -> dict[str, Any]:
+    return {
+        "input_kind": spec.input_kind,
+        "weights_sha256": spec.weights_sha256,
+        "calibration_sha256": spec.calibration_sha256,
+        "rows": 0,
+        "unsure": 0,
+        "mains_argmax": dict.fromkeys(config.tags, 0),
+        "mains_tuned": dict.fromkeys(config.tags, 0),
+    }
+
+
 def check_tags(
-    file: Path, config: TagRunConfig, start: int, stop: int, expected: dict[TextSource, int]
+    file: Path,
+    config: TagRunConfig,
+    start: int,
+    stop: int,
+    expected: dict[TextSource, int],
+    created_at: datetime,
 ) -> tuple[TagCheck, list[str]]:
-    """Order, provenance, probabilities, the decision rules, the run's model and the counts."""
+    """Check the written file: order, provenance, probabilities, decisions and counts.
+
+    Every row must name the classifier its input kind maps to, and its confidence and unsure
+    flag must follow from its probabilities and the run's rule.
+    """
     problems: list[str] = []
     width = len(config.tags)
     non_research = config.tags.index("non_research")
     counts: dict[TextSource, int] = dict.fromkeys(TEXT_SOURCES, 0)
-    mains = {kind: dict.fromkeys(config.tags, 0) for kind in TEXT_SOURCES}
-    mains_argmax = {kind: dict.fromkeys(config.tags, 0) for kind in TEXT_SOURCES}
+    uses = {spec.classifier_id: _empty_use(config, spec) for spec in config.classifiers}
     previous, worst, nr_papers = -1, 0.0, 0
     parquet = pq.ParquetFile(file)
     for batch in parquet.iter_batches(batch_size=20_000):  # pyright: ignore[reportUnknownMemberType]
         table = pa.Table.from_batches([batch])
-        ids = cast(list[int], table.column("corpusid").to_pylist())
-        kinds = cast(list[str], table.column("text_source").to_pylist())
-        inputs = cast(list[str], table.column("input_kind").to_pylist())
-        origins = cast(list[str | None], table.column("abstract_source").to_pylist())
-        for corpusid, kind, input_kind, origin in zip(ids, kinds, inputs, origins, strict=True):
+        column = partial(_column, table)
+        ids, sources, kinds = column("corpusid"), column("text_source"), column("input_kind")
+        origins, classifiers = column("abstract_source"), column("classifier_id")
+        weights, cals = column("weights_sha256"), column("calibration_sha256")
+        constant = {
+            "tag_run": config.run,
+            "corpus_release": config.corpus_release,
+            "created_at": created_at,
+        }
+        for name, value in constant.items():
+            if set(column(name)) - {value}:
+                problems.append(f"rows with another {name}")
+        rows_of: dict[str, list[int]] = {cid: [] for cid in uses}
+        for row, (corpusid, source, kind, origin) in enumerate(
+            zip(ids, sources, kinds, origins, strict=True)
+        ):
             if not start <= corpusid < stop or corpusid <= previous:
                 problems.append(f"corpus ID {corpusid} out of order or outside the shard")
             previous = corpusid
-            source = cast(TextSource, kind)
-            if PROVENANCE.get(source) != (input_kind, origin):
-                problems.append(f"corpus ID {corpusid}: {kind} with {input_kind}, {origin}")
-            else:
-                counts[source] += 1
-        if set(cast(list[str], table.column("model").unique().to_pylist())) - {config.model_name}:
-            problems.append("rows of another model")
-        found = set(cast(list[str], table.column("calibration_sha256").unique().to_pylist()))
-        if found - {config.calibration_sha256}:
-            problems.append("rows of another calibration")
+            if PROVENANCE.get(cast(TextSource, source)) != (kind, origin):
+                problems.append(f"corpus ID {corpusid}: {source} with {kind}, {origin}")
+                continue
+            counts[cast(TextSource, source)] += 1
+            spec = config.classifier_for(cast(InputKind, kind))
+            if (classifiers[row], weights[row], cals[row]) != (
+                spec.classifier_id,
+                spec.weights_sha256,
+                spec.calibration_sha256,
+            ):
+                problems.append(f"corpus ID {corpusid}: not tagged by {spec.classifier_id}")
+                continue
+            rows_of[spec.classifier_id].append(row)
         probs = _matrix(table.column("probs"), width * 3, np.float32).reshape(-1, width, 3)
         if not np.isfinite(probs).all() or (probs < 0).any() or (probs > 1).any():
             problems.append("probabilities outside [0, 1] or not finite")
             continue
         if probs.size:
             worst = max(worst, float(np.abs(probs.sum(axis=-1) - 1).max()))
-        for name in ("tags", "tags_argmax"):
-            decided = _matrix(table.column(name), width, np.int8)
-            if ((decided < 0) | (decided > 2)).any():
+        decided = {
+            name: _matrix(table.column(name), width, np.int8)
+            for name in ("tags_argmax", "tags_tuned")
+        }
+        for name, values in decided.items():
+            if ((values < 0) | (values > 2)).any():
                 problems.append(f"{name} values outside 0, 1, 2")
-            if len(decided) and not (decided == 2).any(axis=1).all():
+            if len(values) and not (values == 2).any(axis=1).all():
                 problems.append(f"{name}: a paper without a main tag")
-            nr = decided[:, non_research] == 2
-            others = np.delete(decided, non_research, axis=1)
-            if (nr & (others > 0).any(axis=1)).any():
+            nr = values[:, non_research] == 2
+            if (nr & (np.delete(values, non_research, axis=1) > 0).any(axis=1)).any():
                 problems.append(f"{name}: non_research beside another tag")
-            if name == "tags":
-                nr_papers += int(nr.sum())
-            target = mains if name == "tags" else mains_argmax
-            for kind in TEXT_SOURCES:
-                rows = np.array([value == kind for value in kinds], dtype=bool)
-                if rows.any():
-                    for index, tag in enumerate(config.tags):
-                        target[kind][tag] += int((decided[rows, index] == 2).sum())
+        argmax = decided["tags_argmax"]
+        nr_papers += int((argmax[:, non_research] == 2).sum())
+        if column("main_tags") != named(config, argmax, 2) or column("minor_tags") != named(
+            config, argmax, 1
+        ):
+            problems.append("main_tags or minor_tags disagree with tags_argmax")
+        scores = np.asarray(column("confidence"), dtype=np.float32)
+        if len(scores) and np.abs(scores - confidence(probs, argmax)).max() > MAX_CONFIDENCE_ERROR:
+            problems.append("confidence disagrees with the probabilities")
+        flags = np.asarray(column("unsure"), dtype=bool)
+        if (flags != unsure(config, cast(list[InputKind], kinds), scores)).any():
+            problems.append("unsure disagrees with the rule")
+        for cid, rows in rows_of.items():
+            use = uses[cid]
+            use["rows"] += len(rows)
+            use["unsure"] += int(flags[rows].sum())
+            for j, tag in enumerate(config.tags):
+                use["mains_argmax"][tag] += int((argmax[rows, j] == 2).sum())
+                use["mains_tuned"][tag] += int((decided["tags_tuned"][rows, j] == 2).sum())
     if worst > MAX_SUM_ERROR:
         problems.append(f"a tag's probabilities sum to 1 within {worst:.2e}, above {MAX_SUM_ERROR}")
     if counts != expected:
         problems.append(f"rows by text source {counts} disagree with the input receipt {expected}")
     check = TagCheck(
         probability_sum_error_max=round(worst, 8),
-        mains=cast(dict[TextSource, dict[str, int]], mains),
-        mains_argmax=cast(dict[TextSource, dict[str, int]], mains_argmax),
+        classifiers={cid: ClassifierUse.model_validate(use) for cid, use in uses.items()},
         non_research=nr_papers,
     )
     return check, problems
