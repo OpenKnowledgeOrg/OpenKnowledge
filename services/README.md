@@ -68,10 +68,10 @@ Set `WORKOS_CLIENT_ID`, `WORKOS_API_KEY` and the exact `WORKOS_ISSUER` from the 
 RS256 access token with `client_id` and no custom audience. Register the app origin plus
 `/api/v1/auth/callback` as the redirect URI, plus `/api/v1/auth/login` as the initiate login URI
 and plus `/` as the sign-out URI. Set the maximum session length there to 14 days, the inactivity
-limit to 335 hours, because it must be shorter, and the access token to 5 minutes. Allow Google,
-GitHub, Apple, passkeys and the email code as sign-in methods, keep passwords off and
-[switch sign-up off](#who-has-an-account). The other required settings are under
-[accounts](#accounts).
+limit to 335 hours, because it must be shorter, and the access token to 5 minutes, because the app
+refuses one that is valid for longer. Allow Google, GitHub, Apple, passkeys and the email code as
+sign-in methods, keep passwords off and [switch sign-up off](#who-has-an-account). The other required
+settings are under [accounts](#accounts).
 
 WorkOS holds the session and ends it after 14 days at the latest. The browser keeps its tokens in an
 encrypted cookie, and the app stores only which sessions were signed out, so a restart signs nobody
@@ -120,7 +120,7 @@ connects on the first use and starts without a database. An account check ends a
 If the connection breaks at that moment, giving it up can take 4.5 seconds more.
 
 The first sign-in creates the account. It holds the ID of the WorkOS user and a few dates. Names and
-addresses stay in WorkOS.
+addresses stay in WorkOS. A sign-in whose address WorkOS has not verified is refused.
 
 The schema is in `migrations/postgres`, for [goose](https://github.com/pressly/goose). Before the
 first migration, run this once as `postgres` in the database:
@@ -128,7 +128,8 @@ first migration, run this once as `postgres` in the database:
 ```sql
 CREATE ROLE app_owner NOLOGIN;
 CREATE ROLE app_runtime NOLOGIN;
-GRANT app_owner TO CURRENT_USER;
+CREATE ROLE app_operator NOLOGIN;
+GRANT app_owner, app_operator TO CURRENT_USER;
 CREATE SCHEMA app AUTHORIZATION app_owner;
 REVOKE CONNECT ON DATABASE openknowledge FROM PUBLIC;
 GRANT CONNECT ON DATABASE openknowledge TO app_owner, app_runtime;
@@ -138,7 +139,8 @@ The `REVOKE` cuts off every role that only had `CONNECT` through `PUBLIC`. Prefe
 other databases and are not affected.
 
 Then make the app's database user a member of `app_runtime` only. The app can end a session with
-`app.end_session`, but not undo that, and it cannot delete accounts.
+`app.end_session`, but not undo that, and it cannot delete accounts. `app_operator` can do only
+that, for [cutting somebody off](#who-has-an-account).
 
 Whoever migrates must be a member of `app_owner`. Migrate before the deployment that needs it, with
 `GOOSE_DBSTRING` holding the connection and `options='-c role=app_owner'`:
@@ -166,7 +168,7 @@ invitation. The team manages people in the WorkOS dashboard, in the environment 
   row. In the other order, or without the wait, a sign-in that is still running creates the row again.
 
   ```sql
-  SET ROLE app_owner;
+  SET ROLE app_operator;
   DELETE FROM app.accounts WHERE subject = 'user_...'; -- the user ID in WorkOS
   ```
 

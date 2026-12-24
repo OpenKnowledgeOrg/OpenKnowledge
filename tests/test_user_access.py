@@ -483,6 +483,27 @@ async def test_a_token_that_is_not_for_this_person_and_app_is_refused(
     assert await hosted.database.run("SELECT 1 FROM app.accounts") == []
 
 
+async def test_a_sign_in_needs_a_verified_address(hosted: Hosted) -> None:
+    hosted.workos.email_verified = False
+    assert await hosted.sign_in() == "/?sign_in=retry"
+    assert SESSION_COOKIE not in hosted.browser.cookies
+    assert await hosted.database.run("SELECT 1 FROM app.accounts") == []
+
+
+async def test_a_token_that_is_valid_for_too_long_is_an_outage(hosted: Hosted) -> None:
+    workos = hosted.workos
+    workos.lifetime = 3600
+    assert await hosted.sign_in() == "/?sign_in=unavailable"
+    assert SESSION_COOKIE not in hosted.browser.cookies
+    assert await hosted.database.run("SELECT 1 FROM app.accounts") == []
+    # The same after a renewal. The session goes on once the setting is right again.
+    workos.lifetime = 0
+    await hosted.sign_in()
+    for lifetime, status in ((3600, 503), (300, 404)):
+        workos.lifetime = lifetime
+        assert (await hosted.browser.get(PAPER)).status_code == status
+
+
 async def test_a_session_too_large_for_a_cookie_is_an_outage(hosted: Hosted) -> None:
     hosted.workos.claims = {"extra": "x" * 3000}
     assert await hosted.sign_in() == "/?sign_in=unavailable"
@@ -690,9 +711,32 @@ async def test_a_person_deleted_at_workos_is_signed_out(hosted: Hosted) -> None:
     assert workos.calls == ["authenticate"] * 2
 
 
-async def test_a_session_without_an_account_row_is_signed_out(hosted: Hosted) -> None:
+async def test_an_operator_can_only_delete_accounts(hosted: Hosted) -> None:
     await hosted.sign_in()
-    await hosted.database.run("DELETE FROM app.accounts")
+    engine = connect()
+
+    async def operate(sql: str) -> int:
+        async with engine.begin() as connection:
+            await connection.execute(text("SET LOCAL ROLE app_operator"))
+            return (await connection.execute(text(sql))).rowcount
+
+    try:
+        for sql in (
+            "TABLE app.accounts",
+            "UPDATE app.accounts SET subject = 'user_Other'",
+            "INSERT INTO app.accounts (issuer, subject) VALUES ('i', 's')",
+            "TRUNCATE app.accounts",
+            "TABLE app.ended_sessions",
+            "DELETE FROM app.ended_sessions",
+            "SELECT app.end_session('i', 's')",
+            "CREATE TABLE app.shadow (id int)",
+        ):
+            with pytest.raises(DBAPIError, match="permission denied"):
+                await operate(sql)
+        assert await operate("DELETE FROM app.accounts WHERE subject = 'user_Invited'") == 1
+    finally:
+        await engine.dispose()
+    # The token is still valid.
     assert (await hosted.browser.get(PAPER)).status_code == 401
     assert SESSION_COOKIE not in hosted.browser.cookies
 

@@ -19,6 +19,14 @@ from services.signing import SigningKeys
 
 _API = "https://api.workos.com/"
 _REQUEST_SECONDS = 3
+# For clocks that differ, in seconds.
+_LEEWAY = 10
+# Somebody removed at WorkOS stays in until their token runs out, so a longer one is refused.
+_TOKEN_SECONDS = 300
+
+
+class TokenTooLong(Exception):
+    """The dashboard allows longer tokens, which says nothing about the person."""
 
 
 class _Claims(BaseModel, strict=True):
@@ -27,6 +35,7 @@ class _Claims(BaseModel, strict=True):
     sub: str = Field(pattern=r"^user_[a-zA-Z0-9]+$")
     sid: str = Field(pattern=r"^session_[a-zA-Z0-9]+$")
     client_id: str
+    iat: int
     exp: int
     # Somebody else acting as this user.
     act: None = None
@@ -36,6 +45,7 @@ class _Claims(BaseModel, strict=True):
 
 class _User(BaseModel, strict=True, from_attributes=True):
     id: str
+    email_verified: bool
 
 
 class _Answer(BaseModel, strict=True, from_attributes=True):
@@ -78,7 +88,7 @@ class WorkOS:
             max_retries=0,
             http_client=self._http,
         ).user_management
-        self._keys = SigningKeys(f"{_API}sso/jwks/{self._client_id}", leeway=10, max_age=3600)
+        self._keys = SigningKeys(f"{_API}sso/jwks/{self._client_id}", leeway=_LEEWAY, max_age=3600)
 
     async def close(self) -> None:
         await self._http.aclose()
@@ -103,7 +113,7 @@ class WorkOS:
             self._users.authenticate_with_code_pkce(code=code, code_verifier=verifier)
         )
         claims = await self._verify(answer.access_token)
-        if claims.sub != answer.user.id:
+        if claims.sub != answer.user.id or not answer.user.email_verified:
             raise _signed_out()
         return _grant(answer, claims)
 
@@ -173,4 +183,6 @@ class WorkOS:
             raise
         if claims.client_id != self._client_id:
             raise _signed_out()
+        if claims.exp - claims.iat > _TOKEN_SECONDS + _LEEWAY:
+            raise TokenTooLong
         return claims
