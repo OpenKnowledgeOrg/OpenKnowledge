@@ -9,8 +9,10 @@ from openknowledge_adapters.batch.embed import (
     EmbedBatchConfig,
     embed_job_id,
     embed_spec,
+    tag_job_id,
+    tag_spec,
 )
-from openknowledge_core.embedding_runs import EmbedJob, expand
+from openknowledge_core.embedding_runs import EmbedJob, TagJob, expand
 
 CONFIG = EmbedBatchConfig(
     project="p",
@@ -100,3 +102,35 @@ async def test_a_filtered_answer_still_checks_the_run_label() -> None:
     listed = ListedJobs([other, mine], filtered=[other, mine])
     assert await listed.active_embed_jobs("granite-r2-v1") == ["jobs/d"]
     assert len(listed.queries) == 1
+
+
+def test_tag_jobs_run_tag_shard_on_the_same_gpu_task() -> None:
+    job = TagJob(
+        run="archetype-v05-s20261120",
+        bucket="curated",
+        shards=(15, 255),
+        image_digest="sha256:" + "a" * 64,
+        phase="pilot",
+        operation_id=UUID(int=8),
+    )
+    spec = tag_spec(CONFIG, job)
+    task = spec["taskGroups"][0]["taskSpec"]
+    container = task["runnables"][0]["container"]
+    assert container["commands"] == [
+        "okp",
+        "embeddings",
+        "tag-shard",
+        "--run",
+        "archetype-v05-s20261120",
+        "--bucket",
+        "curated",
+    ]
+    assert expand(task["environment"]["variables"]["OKP_SHARDS"]) == (15, 255)
+    assert (
+        task["lifecyclePolicies"]
+        == embed_spec(CONFIG, JOB)["taskGroups"][0]["taskSpec"]["lifecyclePolicies"]
+    )
+    assert spec["labels"]["okp-run"] == "archetype-v05-s20261120"
+    assert spec["labels"]["source"] == "embedding-run"
+    name = tag_job_id(job)
+    assert name.startswith("tag-archetype-v05-s20261120") and len(name) <= 63

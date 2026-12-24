@@ -26,13 +26,18 @@ from openknowledge_core.duplicates import (
 )
 from openknowledge_core.embedding_runs import (
     RUNS,
+    TAG_RUNS,
     CleanupInputs,
     EmbedShard,
     EmbedShards,
     ExportInputs,
     PlanRun,
     ReportRun,
+    ReportTags,
+    TagShard,
+    TagShards,
     ValidateRun,
+    ValidateTags,
     expand,
 )
 from openknowledge_core.embeddings import (
@@ -993,6 +998,128 @@ def cleanup_inputs(run_id: str, bucket: str, validation: str) -> None:
     async def run() -> BaseModel:
         async with bootstrap.open_input_cleanup(settings) as service:
             return await service.cleanup(command)
+
+    _run(run)
+
+
+TAG_HELP = (
+    f"The tag run, one of {', '.join(sorted(TAG_RUNS))}; its config and the embedding run whose "
+    "exported text it reads are in the code."
+)
+TAG_RULES = {**RUN_RULES, "run": f"--run must be one of {', '.join(sorted(TAG_RUNS))}"}
+
+
+def _tag_options(function: Callable[..., None]) -> Callable[..., None]:
+    for option in (
+        click.option("--run", "run_id", required=True, help=TAG_HELP),
+        click.option(
+            "--bucket",
+            required=True,
+            envvar="OKP_EMBED_BUCKET",
+            help="The bucket holding embeddings/<run>/; OKP_EMBED_BUCKET on the control VM.",
+        ),
+    ):
+        function = option(function)
+    return function
+
+
+@embeddings.command(
+    "tag", help="Submit one Batch job for the selected shards with exported text and no tags."
+)
+@_tag_options
+@click.option("--shards", required=True, help=SHARDS_HELP)
+@click.option(
+    "--image-digest", help="The pipelines-gpu digest; needed once, for the tag run's first job."
+)
+@click.option("--max-tasks", required=True, help="Refuse a job of more shards than this.")
+@click.option(
+    "--max-vm-hours",
+    required=True,
+    help="Refuse a job whose tasks could use more VM-hours, every attempt to its limit.",
+)
+@click.option(
+    "--parallelism", type=click.IntRange(1, 64), help="Tasks at once; OKP_EMBED_BATCH_PARALLELISM."
+)
+def tag_shards(
+    run_id: str,
+    bucket: str,
+    shards: str,
+    image_digest: str | None,
+    max_tasks: str,
+    max_vm_hours: str,
+    parallelism: int | None,
+) -> None:
+    command = _command(
+        TagShards,
+        TAG_RULES,
+        run=run_id,
+        bucket=bucket,
+        shards=shards,
+        image_digest=image_digest,
+        max_tasks=max_tasks,
+        max_vm_hours=max_vm_hours,
+    )
+    settings = _settings(EmbedBatchSettings)
+
+    async def run() -> BaseModel:
+        async with bootstrap.open_tag_submission(settings, parallelism) as service:
+            return await service.tag(command)
+
+    _run(run)
+
+
+@embeddings.command("tag-shard", help="Tag one shard on this machine's GPU, without Prefect.")
+@_tag_options
+@click.option(
+    "--shard", help="The shard; Batch tasks take theirs from OKP_SHARDS and BATCH_TASK_INDEX."
+)
+def tag_shard(run_id: str, bucket: str, shard: str | None) -> None:
+    worker = _embed_worker()
+    if shard is None and worker is None:
+        raise click.UsageError("give --shard, or run as a Batch task of okp embeddings tag")
+    chosen = shard if shard is not None else worker
+    command = _command(TagShard, TAG_RULES, run=run_id, bucket=bucket, shard=chosen)
+    settings = _settings(CommonSettings)
+    attempt = int(os.environ.get("BATCH_TASK_RETRY_ATTEMPT", "0") or 0)
+
+    async def run() -> BaseModel:
+        async with bootstrap.open_shard_tagging(settings, command.run, attempt) as service:
+            return await service.tag_shard(command)
+
+    _run(run, admission_required=shard is not None)
+
+
+@embeddings.command("tag-report", help="Sum the selected shards' tag receipts into reports/<name>.")
+@_tag_options
+@click.option("--shards", required=True, help=SHARDS_HELP)
+@click.option("--name", required=True, help="The report's name, such as pilot.")
+@click.option("--job", "jobs", multiple=True, help="A Batch job name to include; repeatable.")
+def report_tags(run_id: str, bucket: str, shards: str, name: str, jobs: tuple[str, ...]) -> None:
+    command = _command(
+        ReportTags, TAG_RULES, run=run_id, bucket=bucket, shards=shards, name=name, jobs=jobs
+    )
+    settings = _settings(EmbedBatchSettings)
+
+    async def run() -> BaseModel:
+        async with bootstrap.open_tag_report(settings) as service:
+            return await service.report(command)
+
+    _run(run)
+
+
+@embeddings.command(
+    "tag-validate", help="Check the selected shards' tags; writes reports/validation-<name>.json."
+)
+@_tag_options
+@click.option("--shards", required=True, help=SHARDS_HELP)
+@click.option("--name", required=True, help="The validation's name, such as pilot or all.")
+def validate_tags(run_id: str, bucket: str, shards: str, name: str) -> None:
+    command = _command(ValidateTags, TAG_RULES, run=run_id, bucket=bucket, shards=shards, name=name)
+    settings = _settings(CommonSettings)
+
+    async def run() -> BaseModel:
+        async with bootstrap.open_tag_validation(settings) as service:
+            return await service.validate(command)
 
     _run(run)
 

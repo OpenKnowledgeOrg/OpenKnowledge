@@ -1,4 +1,4 @@
-"""Embedding runs on Cloud Batch: one GPU task per shard, retried only after a preemption."""
+"""Embedding and tag runs on Cloud Batch: one GPU task per shard, retried after preemption only."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, PositiveFloat, PositiveInt
 
 from openknowledge_adapters.batch.config import BatchConfig
 from openknowledge_adapters.batch.jobs import ENDED, CloudBatchJobs
-from openknowledge_core.embedding_runs import FAMILY, EmbedJob, JobSummary, compact
+from openknowledge_core.embedding_runs import FAMILY, EmbedJob, JobSummary, TagJob, compact
 from openknowledge_core.ingestion.errors import BatchRejected
 
 # Batch's exit code for a task whose Spot VM was preempted.
@@ -46,7 +46,21 @@ def embed_job_id(job: EmbedJob) -> str:
     return f"emb-{job.run}"[:30].rstrip("-") + f"-{job.operation_id.hex}"
 
 
+def tag_job_id(job: TagJob) -> str:
+    """At most 63 lowercase characters, stable for retries of the same submission."""
+    return f"tag-{job.run}"[:30].rstrip("-") + f"-{job.operation_id.hex}"
+
+
 def embed_spec(config: EmbedBatchConfig, job: EmbedJob) -> dict[str, Any]:
+    return _gpu_spec(config, job, "embed-shard")
+
+
+def tag_spec(config: EmbedBatchConfig, job: TagJob) -> dict[str, Any]:
+    """The same GPU task as embedding, running ``okp embeddings tag-shard``."""
+    return _gpu_spec(config, job, "tag-shard")
+
+
+def _gpu_spec(config: EmbedBatchConfig, job: EmbedJob | TagJob, step: str) -> dict[str, Any]:
     labels = {
         "source": FAMILY,
         "archive-family": FAMILY,
@@ -61,15 +75,7 @@ def embed_spec(config: EmbedBatchConfig, job: EmbedJob) -> dict[str, Any]:
         # failed with "embeddings: not found"). The commands name okp themselves, and env runs
         # them the same way whether Batch keeps this entrypoint, the image's, or its wrapper.
         "entrypoint": "/usr/bin/env",
-        "commands": [
-            "okp",
-            "embeddings",
-            "embed-shard",
-            "--run",
-            job.run,
-            "--bucket",
-            job.bucket,
-        ],
+        "commands": ["okp", "embeddings", step, "--run", job.run, "--bucket", job.bucket],
     }
     if config.container_options:
         container["options"] = config.container_options
@@ -128,7 +134,7 @@ def embed_spec(config: EmbedBatchConfig, job: EmbedJob) -> dict[str, Any]:
 
 
 class CloudEmbedJobs(CloudBatchJobs):
-    """Embedding jobs through the same Batch client as downloads, with their own spec."""
+    """Embedding and tag jobs through the same Batch client as downloads, with their own spec."""
 
     def __init__(
         self,
@@ -162,6 +168,15 @@ class CloudEmbedJobs(CloudBatchJobs):
         return await self._submit(
             embed_job_id(job), job.operation_id, embed_spec(self.embed_config, job)
         )
+
+    async def submit_tag(self, job: TagJob) -> str:
+        return await self._submit(
+            tag_job_id(job), job.operation_id, tag_spec(self.embed_config, job)
+        )
+
+    async def active_tag_jobs(self, run: str) -> list[str]:
+        """A tag run's jobs that have not ended, found by its okp-run label as embedding's are."""
+        return await self.active_embed_jobs(run)
 
     async def active_embed_jobs(self, run: str) -> list[str]:
         """This run's jobs that have not ended; the run's label is always checked here.

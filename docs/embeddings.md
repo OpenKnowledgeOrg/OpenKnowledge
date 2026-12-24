@@ -195,3 +195,75 @@ Prerequisites outside the code (Infra `docs/operations.md`, "Embeddings"):
   there first,** or its tasks spend their GPU time and then fail with a 403 on upload.
 - **The control VM:** it has `objectUser` on `curated/embeddings/`.
 - **By hand:** the manual grants and the europe-west4 L4 quota.
+
+# Tag runs
+
+`okp embeddings tag | tag-shard | tag-report | tag-validate` give every paper archetype tags
+with our fine-tuned classifier, on the same Cloud Batch GPUs, from the text an embedding run
+already exported. The first is `archetype-v05-s20261120`: the v0.5 Ettin-68M classifier, 9 tags
+(a0.4), the single seed 20261120 with its own calibration, reading `granite-r2-v1`'s inputs.
+Its config lives in the code (`openknowledge_core.embedding_runs.models`); its sha256 is in
+every document the run writes, and a changed config needs a new run.
+
+- **Inputs:** `embeddings/<input run>/plan.json` and `inputs/`, held to the input run's config.
+  The shards, the pilot and `--shards` are the input run's. A shard whose exported text is gone
+  cannot be tagged: run the input run's `cleanup-inputs` only after `tag-validate --shards all
+  --name all` has passed here.
+- **Model:** a bundle (`ok-archetype-model-v1`) under `embeddings/<run>/model/`: `meta.json`
+  (temperatures and thresholds), one state dict, and the base encoder's `config.json` and
+  tokenizer files under `base/`. The config pins each file's sha256 and size and the
+  calibration's sha256; the first `tag` job records each file's generation in `run.json`, and
+  tasks read exactly those generations and check the sha256 before loading. The bundle is
+  uploaded once by hand; the image carries no weights for it.
+- **Text:** the input's cleaned title and abstract as a tokenizer pair, the abstract truncated
+  to 512 tokens (both, for the rare title too long alone), as the classifier was trained. A
+  title-only paper is its title alone, with the title-only temperature and thresholds.
+- **Steps:** as embedding, with the same caps (`--max-tasks`, `--max-vm-hours`, one active job
+  per run), machines, retries after preemption only, image lock and `OKP_EMBED_*` settings.
+  Each task checks its tags before it writes anything: corpus IDs in order and in the shard,
+  consistent provenance, probabilities in [0, 1] that sum to 1 per tag, decisions 0 to 2 with
+  at least one main and `non_research` alone, the run's model and calibration on every row,
+  and the counts of the input receipt. A failed check writes neither file.
+- **Receipt:** the check (main tags per text source by both rules, `non_research` papers,
+  the largest probability-sum error), the bundle generations, the timings with the bundle
+  download and model load, papers per second per text source, GPU use and the retry attempt.
+
+## Output: `ok-arch-v2`
+
+`embeddings/<run>/tags/shard-NNNNNN.parquet`, one row per paper with a title:
+
+| Column | Type |
+|---|---|
+| `corpusid` | uint64, ascending |
+| `text_source`, `input_kind`, `abstract_source` | as in `ok-emb-v1` |
+| `n_tokens` | int32, at most 512 |
+| `truncated` | bool |
+| `probs` | fixed-size list of 27 float32: per tag in the metadata's `tags` order, p(none), p(minor), p(main), calibrated |
+| `tags` | fixed-size list of 9 int8, 0 none, 1 minor, 2 main: the per-tag thresholds |
+| `tags_argmax` | the same by argmax, with the same `non_research` and one-main rules |
+| `model` | the bundle's name, `v05_production_seed20261120` |
+| `calibration_sha256` | the sha256 of the bundle's calibration fields |
+
+The metadata names the schema, run, config sha256, input run, base model and revision, tags
+and classes. The benchmark recommends `tags_argmax` for v0.5; both are kept, so either rule
+can be used without a rerun.
+
+## Running a tag run
+
+Prerequisites outside the code:
+
+- **Write grant:** `openknowledge-embed` needs `objectUser` on `embeddings/<run>/tags/`. Infra's
+  `embed.tf` grants only `embeddings/<run>/vectors/` of embedding runs today, so a tag run needs
+  an entry there first, or its tasks spend their GPU time and fail with a 403 on upload. Reads
+  of the inputs and the bundle are covered by the existing `objectViewer` on `embeddings/`.
+- **Bundle:** uploaded to `embeddings/<run>/model/` with the file names the config pins.
+- **Images:** `tag` runs on the control VM, so its `pipelines` pin must include these commands;
+  tasks run the `pipelines-gpu` digest given once with `--image-digest`.
+
+```sh
+okp embeddings tag --run archetype-v05-s20261120 --shards 15 --image-digest sha256:<pipelines-gpu> --max-tasks 1 --max-vm-hours 1.3
+okp embeddings tag-report --run archetype-v05-s20261120 --shards 15 --name l4-test --job <job name>
+okp embeddings tag-validate --run archetype-v05-s20261120 --shards 15 --name l4-test
+okp embeddings tag --run archetype-v05-s20261120 --shards <range> --parallelism 8 --max-tasks 330 --max-vm-hours 430
+okp embeddings tag-validate --run archetype-v05-s20261120 --shards all --name all
+```

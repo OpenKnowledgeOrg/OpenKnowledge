@@ -1092,3 +1092,27 @@ def test_embedding_run_commands_are_listed() -> None:
     result = CliRunner().invoke(main, ["embeddings", "--help"])
     for name in ("plan", "export", "embed", "embed-shard", "report", "validate", "cleanup-inputs"):
         assert f"  {name} " in result.output
+    for name in ("tag", "tag-shard", "tag-report", "tag-validate"):
+        assert f"  {name} " in result.output
+
+
+def test_tag_commands_take_only_known_tag_runs() -> None:
+    from click.testing import CliRunner
+
+    from openknowledge_pipelines.cli import main
+
+    result = CliRunner().invoke(
+        main,
+        [
+            "embeddings",
+            "tag-shard",
+            "--run",
+            "granite-r2-v1",
+            "--bucket",
+            "curated",
+            "--shard",
+            "1",
+        ],
+    )
+    assert result.exit_code == 2
+    assert "no tag run 'granite-r2-v1'; known tag runs: archetype-v05-s20261120" in result.output

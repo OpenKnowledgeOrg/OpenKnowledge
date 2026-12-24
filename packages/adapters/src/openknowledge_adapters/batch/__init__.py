@@ -16,7 +16,12 @@ from openknowledge_adapters.batch.duplicates import (
     detect_job_id,
     detect_spec,
 )
-from openknowledge_adapters.batch.embed import CloudEmbedJobs, EmbedBatchConfig, embed_spec
+from openknowledge_adapters.batch.embed import (
+    CloudEmbedJobs,
+    EmbedBatchConfig,
+    embed_spec,
+    tag_spec,
+)
 from openknowledge_adapters.batch.jobs import CloudBatchJobs, convert_spec, job_spec
 
 BATCH_API = "https://batch.googleapis.com/v1"
@@ -86,5 +91,6 @@ __all__ = [
     "detect_job_id",
     "detect_spec",
     "embed_spec",
+    "tag_spec",
     "job_spec",
 ]
