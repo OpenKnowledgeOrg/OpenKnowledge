@@ -89,7 +89,7 @@ async def accounts_database() -> AsyncGenerator[Database]:
     try:
         async with admin.begin() as connection:
             # What an administrator does once, before the first migration.
-            for role in ("app_owner", "app_runtime"):
+            for role in ("app_owner", "app_runtime", "app_operator"):
                 await connection.execute(text(f"CREATE ROLE {role} NOLOGIN"))
             await connection.execute(text("CREATE SCHEMA app AUTHORIZATION app_owner"))
             await connection.execute(text(f"CREATE ROLE {RUNTIME} LOGIN IN ROLE app_runtime"))
@@ -100,7 +100,8 @@ async def accounts_database() -> AsyncGenerator[Database]:
             async with admin.begin() as connection:
                 await _apply(connection, MIGRATIONS[::-1], "Down")
                 await connection.execute(text("DROP SCHEMA app"))
-                await connection.execute(text(f"DROP ROLE {RUNTIME}, app_runtime, app_owner"))
+                roles = f"{RUNTIME}, app_runtime, app_operator, app_owner"
+                await connection.execute(text(f"DROP ROLE {roles}"))
     finally:
         await admin.dispose()
 
@@ -112,6 +113,7 @@ class FakeWorkOS:
     api_key: str
     subject: str = "user_Invited"
     email: str = "invited@example.org"
+    email_verified: bool = True
     impersonator: object = None
     # Seconds until a new token runs out. At 0 the next account request renews it.
     lifetime: int = 300
@@ -174,7 +176,7 @@ class FakeWorkOS:
         user = dict(
             id=self.subject,
             email=self.email,
-            email_verified=True,
+            email_verified=self.email_verified,
             first_name="Private",
             last_name=None,
             profile_picture_url=None,
