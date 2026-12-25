@@ -5,6 +5,7 @@ from __future__ import annotations
 import socket
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from functools import partial
 from typing import NamedTuple
 
 import httpx
@@ -17,6 +18,7 @@ from openknowledge_adapters.clickhouse.embedding_inputs import ClickHouseEmbeddi
 from openknowledge_adapters.clickhouse.embedding_locations import EmbeddingLocations
 from openknowledge_adapters.clickhouse.export import ExportLimits
 from openknowledge_adapters.clickhouse.indexed import ClickHouseIndexed
+from openknowledge_adapters.clickhouse.paper_vectors import ClickHousePaperVectors
 from openknowledge_adapters.clickhouse.read_tables import ClickHouseReadTables
 from openknowledge_adapters.clickhouse.search import ClickHouseSearchSource
 from openknowledge_adapters.clickhouse.tables import ClickHouseAppliedReleases, ClickHouseTables
@@ -48,6 +50,8 @@ class ClickHouse(NamedTuple):
     duplicate_inputs: ClickHouseDuplicateInputs
     duplicate_publisher: ClickHouseDuplicatePublisher
     embedding_inputs: ClickHouseEmbeddingInputs
+    paper_vectors: Callable[[str], ClickHousePaperVectors]
+    """The vectors of one embedding run, by its name."""
 
 
 @asynccontextmanager
@@ -94,6 +98,7 @@ async def connect(
             duplicate_inputs=ClickHouseDuplicateInputs(client, export_limits or ExportLimits()),
             duplicate_publisher=ClickHouseDuplicatePublisher(client),
             embedding_inputs=ClickHouseEmbeddingInputs(client, export_limits or ExportLimits()),
+            paper_vectors=partial(ClickHousePaperVectors, client),
         )
 
 
@@ -104,6 +109,7 @@ __all__ = [
     "ClickHouseDuplicateInputs",
     "ClickHouseDuplicatePublisher",
     "ClickHouseEmbeddingInputs",
+    "ClickHousePaperVectors",
     "ClickHouseSearchSource",
     "ClickHouseTables",
     "ExportLimits",

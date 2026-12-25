@@ -142,6 +142,19 @@ def _binding(stored: StoredObject) -> ObjectBinding:
     return ObjectBinding(generation=stored.ref.generation, size=stored.size, crc32c=stored.crc32c)
 
 
+async def download(store: RunStore, path: ObjectPath, binding: ObjectBinding, file: Path) -> None:
+    """The object at its receipt's generation; a retry starts the file over."""
+    stream = await store.open_read(ObjectRef(path=path, generation=binding.generation))
+    size = 0
+    with file.open("wb") as sink:
+        async with aclosing(stream.chunks) as chunks:
+            async for chunk in chunks:
+                size += len(chunk)
+                sink.write(chunk)
+    if size != binding.size:
+        raise ShardInvalid(f"{path} has {size} bytes, its receipt {binding.size}")
+
+
 def _same(stored: StoredObject | None, binding: ObjectBinding) -> bool:
     return stored is not None and _binding(stored) == binding
 
@@ -510,7 +523,8 @@ class ShardEmbedding:
             raw = Path(scratch) / "input.parquet"
             out = Path(scratch) / "vectors.parquet"
             await retried(
-                partial(self._download, paths.input(command.shard), source, raw), self._delays
+                partial(download, self._store, paths.input(command.shard), source.input, raw),
+                self._delays,
             )
             text = await asyncio.to_thread(read_text, raw, config, source.id_start, source.id_stop)
             if text.counts() != source.rows_by_text_source or (
@@ -569,20 +583,6 @@ class ShardEmbedding:
             rows=table.num_rows,
             skipped=False,
         )
-
-    async def _download(self, path: ObjectPath, source: InputReceipt, file: Path) -> None:
-        """The input at its receipt's generation; a retry starts the file over."""
-        stream = await self._store.open_read(
-            ObjectRef(path=path, generation=source.input.generation)
-        )
-        size = 0
-        with file.open("wb") as sink:
-            async with aclosing(stream.chunks) as chunks:
-                async for chunk in chunks:
-                    size += len(chunk)
-                    sink.write(chunk)
-        if size != source.input.size:
-            raise ShardInvalid(f"{path} has {size} bytes, its receipt {source.input.size}")
 
 
 async def _encode(
@@ -891,4 +891,5 @@ __all__ = [
     "ShardEmbedding",
     "ShardState",
     "bounded",
+    "download",
 ]

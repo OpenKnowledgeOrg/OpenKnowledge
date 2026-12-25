@@ -26,6 +26,7 @@ from openknowledge_adapters import batch
 from openknowledge_adapters.batch.jobs import job_spec
 from openknowledge_contracts.manifests import ObjectPath, ShardReceipt
 from openknowledge_contracts.sources import SOURCES
+from openknowledge_core.embedding_runs import LoadVectors, LoadVectorsResult
 from openknowledge_core.ingestion import (
     DownloadDataset,
     DownloadDatasetService,
@@ -41,6 +42,7 @@ from openknowledge_pipelines.flows.s2_download import s2_download_flow
 from openknowledge_pipelines.settings import (
     LoadSettings,
     PipelineSettings,
+    VectorLoadSettings,
     WatchdogSettings,
 )
 from tests.fakes.ports import (
@@ -1082,6 +1084,40 @@ def test_an_embed_task_finds_its_shard_by_its_batch_index(
     assert cli._embed_worker() is None  # pyright: ignore[reportPrivateUsage]
     monkeypatch.delenv("OKP_SHARDS")
     assert cli._embed_worker() is None  # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_vector_load_needs_only_the_clickhouse_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    asked: list[tuple[str, float]] = []
+
+    class Load:
+        async def load(self, command: LoadVectors) -> LoadVectorsResult:
+            return LoadVectorsResult(
+                dry_run=command.dry_run,
+                selected=2,
+                already_loaded=0,
+                to_load=2,
+                to_load_rows=6,
+                missing="",
+                disk_share_before=0.5,
+                disk_share_at_most=0.6,
+                refusals=(),
+            )
+
+    @asynccontextmanager
+    async def opened(settings: VectorLoadSettings, run: str) -> AsyncGenerator[Load]:
+        asked.append((run, settings.clickhouse_timeout_seconds))
+        yield Load()
+
+    monkeypatch.setattr(bootstrap, "open_vector_load", opened)
+    monkeypatch.delenv("OKP_CLICKHOUSE_RAW_BUCKET", raising=False)
+    env = {"OKP_CLICKHOUSE_URL": "http://clickhouse:8123", "CLICKHOUSE_PASSWORD": "p"}
+    command = ["embeddings", "load-vectors", "--run", "granite-r2-v1", "--bucket", "curated"]
+    result = CliRunner().invoke(cli.main, [*command, "--shards", "0-1", "--dry-run"], env=env)
+    assert (result.exit_code, asked) == (0, [("granite-r2-v1", 3600.0)]), result.output
+    assert '"to_load_rows":6' in result.output
+    # Otherwise a load that waits for disk space looks like one that hangs.
+    progress = logging.getLogger("openknowledge_core.embedding_runs.vector_load")
+    assert progress.isEnabledFor(logging.INFO)
 
 
 def test_embedding_run_commands_are_listed() -> None:

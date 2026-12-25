@@ -11,6 +11,7 @@ import numpy.typing as npt
 
 from openknowledge_contracts.manifests import ObjectPath
 from openknowledge_core.embedding_runs.models import (
+    DiskSpace,
     EmbeddingBatch,
     EmbedJob,
     GpuStats,
@@ -122,3 +123,32 @@ class VectorSearch(Protocol):
 
 class VectorStore(VectorLookup, VectorSearch, Protocol):
     """Both workloads, from one backend or two."""
+
+
+class ClickHouseVectorRows(Protocol):
+    async def fetch_int8_rows(self, corpusids: Sequence[int]) -> Sequence[tuple[int, bytes, float]]:
+        """Each stored paper's ID, its signed int8 values as bytes and their scale, in any order.
+
+        The values times the scale are the model's raw output, not a unit vector.
+        """
+        ...
+
+
+class PaperVectorTable(Protocol):
+    """One run's rows in the table that serves lookups by corpus ID."""
+
+    async def dim(self) -> int:
+        """The values of a vector, which the table fixes."""
+        ...
+
+    async def disk(self) -> DiskSpace:
+        """The disk the table is on. What running merges will still write counts as used."""
+        ...
+
+    async def papers(self, width: int, shards: range) -> dict[int, dict[int, int]]:
+        """Per ``width``-ID shard that has rows: its papers by shard object generation."""
+        ...
+
+    async def insert(self, file: Path, generation: int) -> int:
+        """Insert a ``write_lookup_rows`` file as one block, so either all of it or nothing."""
+        ...

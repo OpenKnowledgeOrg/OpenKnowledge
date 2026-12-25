@@ -34,6 +34,7 @@ from openknowledge_core.embedding_runs import (
     RunReport,
     RunValidation,
     ShardEmbedding,
+    VectorLoad,
 )
 from openknowledge_core.embeddings import (
     ConvertJobs,
@@ -74,6 +75,7 @@ from openknowledge_pipelines.settings import (
     PipelineSettings,
     SearchSettings,
     SyncSettings,
+    VectorLoadSettings,
     WatchdogSettings,
 )
 
@@ -770,6 +772,17 @@ async def open_run_report(settings: EmbedBatchSettings) -> AsyncGenerator[RunRep
 async def open_run_validation(settings: CommonSettings) -> AsyncGenerator[RunValidation, None]:
     async with gcs.connect(_gcs(settings)) as store:
         yield RunValidation(store, lambda: datetime.now(UTC))
+
+
+@asynccontextmanager
+async def open_vector_load(
+    settings: VectorLoadSettings, run: str
+) -> AsyncGenerator[VectorLoad, None]:
+    async with (
+        gcs.connect(_gcs(settings)) as store,
+        clickhouse.connect(_clickhouse(settings, settings.clickhouse_timeout_seconds)) as ch,
+    ):
+        yield VectorLoad(store, ch.paper_vectors(run))
 
 
 @asynccontextmanager

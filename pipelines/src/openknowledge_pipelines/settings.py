@@ -136,6 +136,12 @@ class EmbedBatchSettings(CommonSettings):
     """Extra ``docker run`` options for the task's container, should the GPU need one."""
 
 
+class VectorLoadSettings(ClickHouseSettings):
+    """``okp embeddings load-vectors``: the run's bucket to ClickHouse, through this process."""
+
+    clickhouse_timeout_seconds: PositiveFloat = 3600.0
+
+
 class LoadSettings(ClickHouseSettings):
     clickhouse_raw_bucket: BucketName
     """The bucket the server's ``raw`` named collection reads."""

@@ -373,6 +373,14 @@ class EmbedJob(BaseModel):
     operation_id: UUID = Field(default_factory=uuid4)
 
 
+class DiskSpace(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    total: PositiveInt
+    used: NonNegativeInt
+    """In bytes, with what running merges will still write."""
+
+
 class JobSummary(BaseModel):
     model_config = ConfigDict(frozen=True)
 

@@ -31,11 +31,13 @@ from openknowledge_core.embedding_runs import (
     EmbedShard,
     EmbedShards,
     ExportInputs,
+    LoadVectors,
     PlanRun,
     ReportRun,
     ValidateRun,
     expand,
 )
+from openknowledge_core.embedding_runs.commands import MAX_DISK_SHARE
 from openknowledge_core.embeddings import (
     VECTOR_DIM,
     ConvertEmbeddings,
@@ -72,6 +74,7 @@ from openknowledge_pipelines.settings import (
     OpenAlexSettings,
     PipelineSettings,
     SearchSettings,
+    VectorLoadSettings,
     WatchdogSettings,
 )
 
@@ -979,6 +982,49 @@ def validate_run(run_id: str, bucket: str, shards: str, name: str) -> None:
             return await service.validate(command)
 
     _run(run)
+
+
+@embeddings.command(
+    "load-vectors",
+    help=(
+        "Load the selected shards' int8 vectors into ClickHouse for lookups by corpus ID. "
+        "Rerun it to resume."
+    ),
+)
+@_run_options
+@click.option("--shards", required=True, help=SHARDS_HELP)
+@click.option(
+    "--allow-incomplete",
+    is_flag=True,
+    help="Load although selected shards have no vectors; lookups report their papers as missing.",
+)
+@click.option(
+    "--max-disk-share",
+    type=click.FloatRange(0, MAX_DISK_SHARE, min_open=True),
+    default=MAX_DISK_SHARE,
+    show_default=True,
+    help="Refuse to fill ClickHouse's disk beyond this share.",
+)
+@click.option(
+    "--dry-run", is_flag=True, help="Report what would be loaded or refused; write nothing."
+)
+def load_vectors(run_id: str, bucket: str, dry_run: bool, **options: object) -> None:
+    command = _command(
+        LoadVectors, RUN_RULES, run=run_id, bucket=bucket, dry_run=dry_run, **options
+    )
+    settings = _settings(VectorLoadSettings)
+    # A full load takes hours and can wait half an hour for disk space; show that on stderr.
+    logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    logging.getLogger("openknowledge_core.embedding_runs").setLevel(logging.INFO)
+
+    async def run() -> BaseModel:
+        async with bootstrap.open_vector_load(settings, command.run) as service:
+            return await service.load(command)
+
+    if dry_run:
+        _run(run, admission_required=False)
+    else:
+        _run_load(run)
 
 
 @embeddings.command(
