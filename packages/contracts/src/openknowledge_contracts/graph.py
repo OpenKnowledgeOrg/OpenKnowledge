@@ -3,6 +3,9 @@
 ``OpenKnowledgeWeb/src/api/graphTypes.ts`` mirrors these models. No model is named here, so an
 embedding, archetype, intent, scoring or naming model can arrive without a new version: a missing
 signal is null, and ``GraphProvenance`` states which ones were used.
+
+Version 1 always starts from seed papers. To explore a topic, search for it first and use the best
+results as seeds.
 """
 
 from hashlib import sha256
@@ -45,15 +48,22 @@ ArchetypeTag = Literal[
     "non_research",
 ]
 
+# The parts of an exploration that can fail without failing the request.
+OptionalStage = Literal["semantic_expansion", "vectors", "intents", "archetypes"]
+
 MAX_SEEDS = 50
 MAX_HOPS = 3
 MAX_NODES = 4096
 MAX_EDGES = 20_000
 MAX_LAYERS = 4
 MAX_SEMANTIC_CANDIDATES = 500
+# Characters of a cluster's label and summary.
+MAX_LABEL = 200
+MAX_SUMMARY = 1000
 
 UnitFloat = Annotated[float, Field(ge=0, le=1)]
 Year = Annotated[int, Field(ge=0, le=9999)]
+ModelName = Annotated[str, Field(pattern=r"\S")]
 
 
 def _repeats(values: tuple[object, ...]) -> bool:
@@ -71,6 +81,11 @@ class _Frozen(BaseModel):
         # A response always states its version.
         json_schema_serialization_defaults_required=True,
     )
+
+
+class _Response(_Frozen):
+    # Fields can be added within v1, so a reader skips those it does not know yet.
+    model_config = ConfigDict(extra="ignore")
 
 
 class GraphExploreRequest(_Frozen):
@@ -123,28 +138,31 @@ class GraphExploreRequest(_Frozen):
         return sha256(canonical.model_dump_json().encode()).hexdigest()
 
 
-class GraphProvenance(_Frozen):
+class GraphProvenance(_Response):
     """What produced a response. A null model means that its signal was not used."""
 
     # Release per source, such as s2 or openalex. Null if the source did not state it.
     releases: dict[str, ReleaseId | None]
-    # Behind similar papers, clusters or scores. Different models are joined by ", ".
-    embedding_model: str | None
-    intent_model: str | None
-    archetype_model: str | None
-    naming_model: str | None
+    # Behind similar papers, clusters or scores, which never mix two models.
+    embedding_model: ModelName | None
+    intent_model: ModelName | None
+    archetype_model: ModelName | None
+    naming_model: ModelName | None
     # As requested. clustering_engine is what ran, which can be a fallback.
     clustering_method: ClusteringMethod
-    clustering_engine: str = Field(min_length=1)
-    # max_nodes left out papers, or max_edges left out citations between the papers shown.
+    clustering_engine: ModelName
+    # max_nodes left out papers, or max_edges left out citations between the papers shown. A graph
+    # that citations fill is not searched for similar papers, which does not count as a cut.
     nodes_truncated: bool = False
     edges_truncated: bool = False
     # Nodes whose discovery_source is semantic_ann.
     semantic_candidates_added: NonNegativeInt = 0
+    # Stages that failed or took too long, so that the response does without them.
+    degraded: tuple[OptionalStage, ...] = ()
     elapsed_ms: NonNegativeFloat
 
 
-class ScoreSignalDetail(_Frozen):
+class ScoreSignalDetail(_Response):
     signal: SignalName
     available: bool
     raw: float | None
@@ -163,10 +181,12 @@ class ScoreSignalDetail(_Frozen):
             raise ValueError("a signal is available if and only if it has a normalized value")
         if not self.available and (self.weight_effective > 0 or self.contribution > 0):
             raise ValueError("an unavailable signal counts towards the total")
+        if self.requested_weight == 0 and (self.weight_effective > 0 or self.contribution > 0):
+            raise ValueError("a switched-off signal counts towards the total")
         return self
 
 
-class NodeOKScore(_Frozen):
+class NodeOKScore(_Response):
     total: UnitFloat
     # The total on the 0 to 5 scale of the web app, rounded for display.
     display_score: Annotated[float, Field(ge=0, le=5)]
@@ -191,7 +211,7 @@ class NodeOKScore(_Frozen):
         return self
 
 
-class NodeArchetype(_Frozen):
+class NodeArchetype(_Response):
     main_tags: tuple[ArchetypeTag, ...]
     unsure: bool
     model_version: str | None
@@ -203,7 +223,7 @@ class NodeArchetype(_Frozen):
         return self
 
 
-class GraphNode(_Frozen):
+class GraphNode(_Response):
     id: CorpusId
     discovery_source: DiscoverySource = "citation"
     # 0 for seeds only. A paper found by similarity counts as one step away.
@@ -226,7 +246,7 @@ class GraphNode(_Frozen):
         return self
 
 
-class GraphEdge(_Frozen):
+class GraphEdge(_Response):
     citing: CorpusId
     cited: CorpusId
     is_influential: bool
@@ -244,7 +264,7 @@ class GraphEdge(_Frozen):
         return self
 
 
-class ClusterBridge(_Frozen):
+class ClusterBridge(_Response):
     """Citations in either direction between two clusters with the same parent."""
 
     target_cluster_id: NonNegativeInt
@@ -252,7 +272,7 @@ class ClusterBridge(_Frozen):
     weight: NonNegativeFloat
 
 
-class ClusterSummary(_Frozen):
+class ClusterSummary(_Response):
     # Unique within its layer only.
     cluster_id: NonNegativeInt
     parent_id: NonNegativeInt | None
@@ -261,8 +281,8 @@ class ClusterSummary(_Frozen):
     representative_ids: tuple[CorpusId, ...]
     keyphrases: tuple[str, ...]
     # Empty if labels were not requested or no member has usable text.
-    label: str
-    summary: str | None
+    label: Annotated[str, Field(max_length=MAX_LABEL)]
+    summary: Annotated[str, Field(max_length=MAX_SUMMARY)] | None
     label_source: LabelSource
     # Papers per tag, leaving out those the model was unsure about. Null without archetypes.
     role_counts: dict[ArchetypeTag, PositiveInt] | None
@@ -283,13 +303,13 @@ class ClusterSummary(_Frozen):
         return self
 
 
-class ClusterLayer(_Frozen):
+class ClusterLayer(_Response):
     # The position in the hierarchy. 0 is the coarsest layer.
     depth: int = Field(ge=0, lt=MAX_LAYERS)
     clusters: tuple[ClusterSummary, ...]
 
 
-class GraphExploreResponse(_Frozen):
+class GraphExploreResponse(_Response):
     """A citation graph whose papers are partitioned by every layer of a nested hierarchy."""
 
     schema_version: Literal[1] = 1

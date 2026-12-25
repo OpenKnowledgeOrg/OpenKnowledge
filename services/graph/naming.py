@@ -10,13 +10,13 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 from heapq import heapify, heappop
-from math import log
-from typing import Protocol
+from math import inf, log
+from typing import Annotated, Protocol
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
 
 from openknowledge_contracts.api import CorpusId
-from openknowledge_contracts.graph import LabelSource
+from openknowledge_contracts.graph import MAX_LABEL, MAX_SUMMARY, LabelSource
 
 logger = logging.getLogger("openknowledge.graph")
 
@@ -77,6 +77,8 @@ def _content(match: str) -> tuple[str, str, bool] | None:
     key = _fold(word)
     if (
         word.lower() in _STOPWORDS
+        # Such as "it's".
+        or key in _STOPWORDS
         or key in _BOILERPLATE
         or not 2 <= len(word) <= _MAX_WORD
         or not any(map(str.isalpha, word))
@@ -228,10 +230,14 @@ def _extract(
 
 def instant_label(keyphrases: Sequence[str], *, limit: int = 3) -> str:
     """Return a readable label such as "Graph Neural Networks · Citation Intent"."""
-    return " · ".join(
-        " ".join(word[:1].upper() + word[1:] if word.islower() else word for word in phrase.split())
-        for phrase in keyphrases[:limit]
-    )
+    label = ""
+    for phrase in keyphrases[:limit]:
+        words = (word[:1].upper() + word[1:] if word.islower() else word for word in phrase.split())
+        longer = f"{label} · {' '.join(words)}" if label else " ".join(words)
+        if len(longer) > MAX_LABEL:
+            break
+        label = longer
+    return label
 
 
 class _Frozen(BaseModel):
@@ -240,9 +246,16 @@ class _Frozen(BaseModel):
 
 class ClusterLabel(_Frozen):
     # Empty if the cluster has no keyphrase.
-    label: str
-    summary: str | None = None
+    label: Annotated[str, StringConstraints(strip_whitespace=True, max_length=MAX_LABEL)]
+    summary: (
+        Annotated[str, StringConstraints(strip_whitespace=True, max_length=MAX_SUMMARY)] | None
+    ) = None
     label_source: LabelSource
+
+    @field_validator("summary")
+    @classmethod
+    def drop_blank(cls, summary: str | None) -> str | None:
+        return summary or None
 
 
 class ClusterNamingInput(_Frozen):
@@ -279,7 +292,10 @@ class ClusterSummarizer(Protocol):
 
 
 class InMemoryLabelCache:
-    """Forgets the least recently used label once it is full."""
+    """Forgets the least recently used label once it is full.
+
+    It has no lock, so use each instance from a single event loop only.
+    """
 
     def __init__(self, max_entries: int = 10_000) -> None:
         if max_entries < 1:
@@ -335,8 +351,8 @@ class CachedClusterNamer:
         concurrency: int = 8,
         max_texts: int = 20,
     ) -> None:
-        if not budget > 0 or concurrency < 1 or max_texts < 1:
-            raise ValueError("budget, concurrency and max_texts must be positive")
+        if not 0 < budget < inf or concurrency < 1 or max_texts < 1:
+            raise ValueError("budget, concurrency and max_texts must be positive and finite")
         self._instant = NullClusterSummarizer()
         # Without a language model there is nothing to wait for.
         self._summarizer = None if isinstance(summarizer, NullClusterSummarizer) else summarizer
@@ -408,23 +424,21 @@ class CachedClusterNamer:
         slots = asyncio.Semaphore(self._concurrency)
 
         async def one(key: str, cluster: ClusterNamingInput) -> None:
-            if cached := await self._cached(key):
-                labels[key] = cached
-                return
+            # The cache can be a remote store, so the slots limit its calls too.
             async with slots:
+                if cached := await self._cached(key):
+                    labels[key] = cached
+                    return
                 try:
-                    label = await summarizer.summarize(cluster)
+                    label = _usable(await summarizer.summarize(cluster))
                 except Exception as error:
                     _warn("summarizer", error)
                     return
-            label = label.model_copy(update={"label": label.label.strip()})
-            if label.label_source != "llm" or not label.label:
-                return
-            labels[key] = label
-            try:
-                await self._cache.put(key, label)
-            except Exception as error:
-                _warn("label cache", error)
+                labels[key] = label
+                try:
+                    await self._cache.put(key, label)
+                except Exception as error:
+                    _warn("label cache", error)
 
         try:
             async with asyncio.timeout(self._budget), asyncio.TaskGroup() as group:
@@ -435,10 +449,19 @@ class CachedClusterNamer:
 
     async def _cached(self, key: str) -> ClusterLabel | None:
         try:
-            return await self._cache.get(key)
+            cached = await self._cache.get(key)
+            return None if cached is None else _usable(cached)
         except Exception as error:
             _warn("label cache", error)
             return None
+
+
+def _usable(label: ClusterLabel) -> ClusterLabel:
+    """Check what a model or a store returned, whatever its type says."""
+    checked = ClusterLabel.model_validate(dict(label))
+    if checked.label_source != "llm" or not checked.label:
+        raise ValueError("no generated label")
+    return checked
 
 
 def _warn(part: str, error: Exception) -> None:

@@ -294,3 +294,16 @@ claimed it. Without lookup, acknowledged tasks can wait until expiry.
 `services/graph/tasks.py` holds the unwired Cloud Tasks REST client. Supply an
 OAuth access token. A lookup reports a task missing only after its queue reads back,
 which needs `cloudtasks.tasks.get` and `cloudtasks.queues.get` on `ok-graph`.
+
+### Graph exploration
+
+`services/graph/explore.py` turns the v1 request in `openknowledge_contracts/graph.py` into a
+clustered, scored graph. No route calls it yet. Exploration always starts from seed papers; for a
+topic, run the normal paper search first and use its top results as seeds.
+
+Still open before adding the route:
+
+- A response of the maximum size is about 8 MB of JSON, but `fetch` in `services/http.py` stops at
+  2 MB.
+- Each optional stage may take 2 seconds by default, and generated labels another 5. Fit both,
+  together with loading, into the deadline of the route.

@@ -5,15 +5,16 @@ model arrives as another implementation of the same protocol. The defaults compu
 loop, like the final validation, so a worker should run the pipeline off its request loop.
 """
 
+import asyncio
 import logging
 from collections import Counter, defaultdict
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from math import fsum, log1p
+from math import fsum, inf, log1p
 from time import perf_counter
 from typing import Any, Protocol, cast, get_args
 
-from pydantic import FiniteFloat, TypeAdapter, ValidationError
+from pydantic import ConfigDict, FiniteFloat, NonNegativeInt, TypeAdapter, ValidationError
 
 from openknowledge_contracts.api import CorpusId
 from openknowledge_contracts.graph import (
@@ -30,6 +31,7 @@ from openknowledge_contracts.graph import (
     NodeArchetype,
     NodeOKScore,
     OKScorePreset,
+    OptionalStage,
     ScoreSignalDetail,
     SignalName,
 )
@@ -38,9 +40,12 @@ from services.graph.naming import CachedClusterNamer, ClusterDocuments, ClusterL
 logger = logging.getLogger("openknowledge.graph")
 
 REPRESENTATIVES = 5
-# Characters of a paper's text that naming reads. Whole abstracts would take seconds at full size.
+# Seconds that each optional stage may take, unless the pipeline is given others.
+STAGE_TIMEOUT = 2.0
+# Characters that naming reads of a paper's title, and as many of its text. Whole abstracts would
+# take seconds at full size.
 NAMING_TEXT = 400
-# Stated for embeddings of a source that names no model, since null means that none were used.
+# Stated for a source that names no model, since null means that its signal was not used.
 UNKNOWN_MODEL = "unknown"
 UNNAMED = NamedCluster((), ClusterLabel(label="", label_source="ctfidf"))
 
@@ -52,12 +57,12 @@ _HIT: TypeAdapter[tuple[str, float]] = TypeAdapter(tuple[CorpusId, FiniteFloat])
 
 @dataclass(frozen=True, slots=True)
 class LoadedPaper:
-    id: str
+    id: CorpusId
     hop: int
     title: str | None = None
     year: int | None = None
     venue: str | None = None
-    citation_count: int | None = None
+    citation_count: NonNegativeInt | None = None
     # A TLDR or abstract. It only helps to name clusters and is not returned.
     text: str | None = None
     # Cosine similarity to the seeds. The pipeline sets it on papers from semantic expansion only.
@@ -71,6 +76,13 @@ class LoadedCitation:
     is_influential: bool = False
 
 
+# Checks what a store returned. Dataclasses do not check their fields themselves.
+_ATTACHED: TypeAdapter[tuple[tuple[LoadedPaper, ...], tuple[LoadedCitation, ...]]] = TypeAdapter(
+    tuple[tuple[LoadedPaper, ...], tuple[LoadedCitation, ...]],
+    config=ConfigDict(strict=True, revalidate_instances="always", hide_input_in_errors=True),
+)
+
+
 @dataclass(frozen=True, slots=True)
 class Subgraph:
     papers: tuple[LoadedPaper, ...]
@@ -80,8 +92,8 @@ class Subgraph:
     # Only the loader knows whether max_nodes or max_edges made it leave something out.
     nodes_truncated: bool = False
     edges_truncated: bool = False
-    # Unit vectors for the engine and scorer, from the pipeline's vector lookup. Papers without a
-    # vector are absent.
+    # Unit vectors for the engine and scorer, from the pipeline's vector lookup, which is their only
+    # source of embeddings. Papers without a vector are absent.
     vectors: Mapping[CorpusId, Sequence[float]] = field(
         default_factory=dict[CorpusId, Sequence[float]]
     )
@@ -120,8 +132,6 @@ class Clustering:
     paths: Mapping[str, tuple[int, ...]]
     # Citations left out weigh 1.
     weights: Mapping[Pair, float] = field(default_factory=dict[Pair, float])
-    # The model of embeddings that the engine got elsewhere than from Subgraph.vectors.
-    embedding_model: str | None = None
 
 
 class SubgraphLoader(Protocol):
@@ -154,14 +164,14 @@ class SemanticCandidateExpander(Protocol):
         self,
         seeds: Sequence[CorpusId],
         *,
+        exclude: Collection[CorpusId],
         limit: int,
         year_min: int | None = None,
         year_max: int | None = None,
     ) -> tuple[tuple[CorpusId, float], ...]:
         """Search the whole index for papers similar to the seeds, with their cosine similarity.
 
-        The pipeline skips seeds and papers that citations found. Return more than ``limit``
-        papers to make up for them.
+        Leave out ``exclude``, which holds the seeds and the papers that citations found.
         """
         ...
 
@@ -233,6 +243,7 @@ class NullSemanticCandidateExpander:
         self,
         seeds: Sequence[CorpusId],
         *,
+        exclude: Collection[CorpusId],
         limit: int,
         year_min: int | None = None,
         year_max: int | None = None,
@@ -412,7 +423,17 @@ class _Cluster:
     members: list[str]
 
 
+class _StageError(Exception):
+    """Ends an optional stage. The text is our own, so it can be logged."""
+
+
 class GraphExplorePipeline:
+    """Runs the stages in turn.
+
+    An optional stage that fails or exceeds its entry in ``timeouts`` is left out, and the
+    provenance lists it as degraded. An error of the loader, engine or scorer fails the request.
+    """
+
     def __init__(
         self,
         loader: SubgraphLoader,
@@ -424,25 +445,45 @@ class GraphExplorePipeline:
         archetypes: ArchetypeLoader | None = None,
         scorer: NodeScorer | None = None,
         namer: CachedClusterNamer | None = None,
+        timeouts: Mapping[OptionalStage, float] | None = None,
     ) -> None:
         self._loader = loader
         self._expander = expander or NullSemanticCandidateExpander()
-        self._vectors = vectors
         self._intents = intents or NoIntents()
         self._engine = engine or LabelPropagationEngine()
         self._archetypes = archetypes or NoArchetypes()
         self._scorer = scorer or BaselineScorer()
         self._namer = namer or CachedClusterNamer()
+        # Read both here, so that one without a declaration fails at once.
+        reads_vectors = [self._engine.uses_vectors, self._scorer.uses_vectors]
+        self._lookup = vectors if any(reads_vectors) else None
+        stages = cast(tuple[OptionalStage, ...], get_args(OptionalStage))
+        self._timeouts = {**dict.fromkeys(stages, STAGE_TIMEOUT), **(timeouts or {})}
+        if not all(0 < seconds < inf for seconds in self._timeouts.values()):
+            raise ValueError("timeouts must be positive and finite")
 
     async def run(self, request: GraphExploreRequest) -> GraphExploreResponse:
         start = perf_counter()
         subgraph = _checked(request, await self._loader.load(request))
-        subgraph = await self._expand(request, subgraph)
-        subgraph = await self._load_vectors(subgraph)
-        intents = await self._load_intents(subgraph)
+        degraded: list[OptionalStage] = []
+
+        async def optional[T](stage: OptionalStage, work: Awaitable[T], without: T) -> T:
+            try:
+                async with asyncio.timeout(self._timeouts[stage]):
+                    return await work
+            except Exception as error:
+                # Any other exception text can contain paper texts or upstream bodies.
+                reason = str(error) if isinstance(error, _StageError) else type(error).__name__
+                logger.warning("graph exploration: %s failed with %s", stage, reason)
+                degraded.append(stage)
+                return without
+
+        subgraph = await optional("semantic_expansion", self._expand(request, subgraph), subgraph)
+        subgraph = await optional("vectors", self._load_vectors(subgraph), subgraph)
+        intents = await optional("intents", self._load_intents(subgraph), Intents())
         clustering = await self._engine.cluster(request, subgraph, intents)
         # Loaded after clustering, which must not see them.
-        archetypes = await self._load_archetypes(subgraph)
+        archetypes = await optional("archetypes", self._load_archetypes(subgraph), Archetypes())
         scores = await self._scorer.score(request, subgraph, archetypes)
 
         ranked = sorted(
@@ -466,15 +507,16 @@ class GraphExplorePipeline:
         return GraphExploreResponse(
             provenance=GraphProvenance(
                 releases=dict(subgraph.releases),
-                embedding_model=_models(subgraph.embedding_model, clustering.embedding_model),
+                embedding_model=subgraph.embedding_model,
                 intent_model=intents.model,
                 archetype_model=archetypes.model,
-                naming_model=self._namer.model_id if generated else None,
+                naming_model=_model(self._namer.model_id, used=True) if generated else None,
                 clustering_method=request.clustering_method,
                 clustering_engine=clustering.engine,
                 nodes_truncated=subgraph.nodes_truncated,
                 edges_truncated=subgraph.edges_truncated,
                 semantic_candidates_added=sum(p.similarity is not None for p in ranked),
+                degraded=tuple(degraded),
                 elapsed_ms=(perf_counter() - start) * 1000,
             ),
             nodes=tuple(
@@ -499,54 +541,51 @@ class GraphExplorePipeline:
     async def _expand(self, request: GraphExploreRequest, subgraph: Subgraph) -> Subgraph:
         """Fill the room that citations left with the papers most similar to the seeds."""
         limit = request.semantic_expansion_limit
-        if limit == 0:
+        full = len(subgraph.papers) >= request.max_nodes
+        if limit == 0 or full or isinstance(self._expander, NullSemanticCandidateExpander):
             return subgraph
+        model = _model(self._expander.model_id, used=True)
+        if self._lookup is not None:
+            other = _model(self._lookup.model_id, used=True)
+            if model != other:
+                # Their cosines do not compare, for example while an index is rebuilt.
+                raise _StageError(f"embedding model {model}, but the vector lookup has {other}")
         known = {paper.id for paper in subgraph.papers}.union(request.seeds)
-        try:
-            hits = await self._expander.expand(
-                request.seeds,
-                limit=limit,
-                year_min=request.expansion_year_min,
-                year_max=request.expansion_year_max,
-            )
-            novel = _novel(hits, known, limit)
-            if not novel:
-                return subgraph
-            found = await self._loader.attach(request, subgraph, list(novel))
-            merged = _merged(request, subgraph, found, novel)
-        except Exception as error:
-            _warn("semantic expansion", error)
+        hits = await self._expander.expand(
+            request.seeds,
+            exclude=known,
+            limit=limit,
+            year_min=request.expansion_year_min,
+            year_max=request.expansion_year_max,
+        )
+        novel = _novel(hits, known, limit)
+        if not novel:
             return subgraph
-        if len(merged.papers) == len(subgraph.papers):
-            return merged
-        return replace(merged, embedding_model=self._expander.model_id or UNKNOWN_MODEL)
+        found = await self._loader.attach(request, subgraph, list(novel))
+        merged = _merged(request, subgraph, found, novel)
+        added = len(merged.papers) > len(subgraph.papers)
+        return replace(merged, embedding_model=model) if added else merged
 
     async def _load_vectors(self, subgraph: Subgraph) -> Subgraph:
-        if self._vectors is None or not (self._engine.uses_vectors or self._scorer.uses_vectors):
+        if self._lookup is None or not subgraph.papers:
             return subgraph
-        try:
-            vectors = await self._vectors.get_vectors([paper.id for paper in subgraph.papers])
-        except Exception as error:
-            _warn("vectors", error)
-            return subgraph
+        vectors = await self._lookup.get_vectors([paper.id for paper in subgraph.papers])
         if not vectors:
             return subgraph
-        model = _models(subgraph.embedding_model, self._vectors.model_id or UNKNOWN_MODEL)
+        model = _model(self._lookup.model_id, used=True)
         return replace(subgraph, vectors=vectors, embedding_model=model)
 
     async def _load_intents(self, subgraph: Subgraph) -> Intents:
-        try:
-            return await self._intents.load(subgraph.citations)
-        except Exception as error:
-            _warn("intents", error)
+        if not subgraph.citations:
             return Intents()
+        found = await self._intents.load(subgraph.citations)
+        return replace(found, model=_model(found.model, used=bool(found.by_citation)))
 
     async def _load_archetypes(self, subgraph: Subgraph) -> Archetypes:
-        try:
-            return await self._archetypes.load(subgraph.papers)
-        except Exception as error:
-            _warn("archetypes", error)
+        if not subgraph.papers:
             return Archetypes()
+        found = await self._archetypes.load(subgraph.papers)
+        return replace(found, model=_model(found.model, used=bool(found.by_paper)))
 
     async def _name(
         self,
@@ -556,9 +595,7 @@ class GraphExplorePipeline:
     ) -> list[list[NamedCluster]]:
         if not request.include_labels:
             return [[UNNAMED] * len(layer) for layer in layers]
-        texts = {
-            p.id: tuple(text for text in (p.title, _excerpt(p.text or "")) if text) for p in papers
-        }
+        texts = {p.id: tuple(_excerpt(text) for text in (p.title, p.text) if text) for p in papers}
         documents = [
             {
                 cluster_id: ClusterDocuments(
@@ -571,11 +608,6 @@ class GraphExplorePipeline:
         ]
         named = await self._namer.name(documents, allow_llm=request.allow_llm_labels)
         return [[names[cluster_id] for cluster_id in range(len(names))] for names in named]
-
-
-def _warn(part: str, error: Exception) -> None:
-    # Exception text can contain paper texts or upstream bodies.
-    logger.warning("graph exploration: %s failed with %s", part, type(error).__name__)
 
 
 def _source(paper: LoadedPaper) -> DiscoverySource:
@@ -621,9 +653,12 @@ def _merged(
     request: GraphExploreRequest, subgraph: Subgraph, found: Subgraph, novel: Mapping[str, float]
 ) -> Subgraph:
     """Add the attached papers and citations as far as the request's limits allow."""
-    attached = {paper.id: paper for paper in found.papers}
-    if len(attached) != len(found.papers) or not attached.keys() <= novel.keys():
-        raise ValueError("the loader attached a paper twice or one that is no candidate")
+    papers, citations = _ATTACHED.validate_python((found.papers, found.citations))
+    attached = {paper.id: paper for paper in papers}
+    if len(attached) != len(papers) or not attached.keys() <= novel.keys():
+        raise _StageError("a paper that the loader attached twice or that is no candidate")
+    if found.nodes_truncated:
+        subgraph = replace(subgraph, nodes_truncated=True)
     added = [
         replace(attached[paper], hop=1, similarity=similarity)
         for paper, similarity in novel.items()
@@ -636,7 +671,7 @@ def _merged(
     if not added:
         return subgraph
     papers = (*subgraph.papers, *added)
-    citations = _drawable(papers, (*subgraph.citations, *found.citations))
+    citations = _drawable(papers, (*subgraph.citations, *citations))
     return replace(
         subgraph,
         papers=papers,
@@ -647,10 +682,9 @@ def _merged(
     )
 
 
-def _models(*names: str | None) -> str | None:
-    """Join the different models among the names."""
-    found = [part for name in names if name for part in name.split(", ")]
-    return ", ".join(dict.fromkeys(found)) or None
+def _model(name: str | None, *, used: bool) -> str | None:
+    """Return what the provenance states for a model, given whether its results were used."""
+    return (name or "").strip() or (UNKNOWN_MODEL if used else None)
 
 
 def _excerpt(text: str) -> str:
