@@ -18,6 +18,7 @@ from openknowledge_core.embedding_runs.models import (
     PROVENANCE,
     SCHEMA,
     TEXT_SOURCES,
+    Precision,
     RunConfig,
     TextSource,
 )
@@ -166,6 +167,22 @@ def quantize_int8(
     return quantized, scale
 
 
+def dequantize_int8(
+    quantized: npt.NDArray[np.int8], scale: npt.NDArray[np.float32]
+) -> npt.NDArray[np.float32]:
+    """Undo ``quantize_int8``, up to its rounding of at most ``scale / 2`` per value."""
+    return quantized.astype(np.float32) * scale[:, None]
+
+
+def l2_normalize(vectors: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
+    """Every row at unit length; an all-zero row stays zero."""
+    # Divided by its largest value first, so squaring neither overflows nor underflows float32.
+    peak = np.abs(vectors).max(axis=1, keepdims=True, initial=0.0)
+    scaled = vectors / np.where(peak > 0, peak, 1.0)
+    norm = np.linalg.norm(scaled, axis=1, keepdims=True)
+    return (scaled / np.where(norm > 0, norm, 1.0)).astype(np.float32)
+
+
 def vector_schema(dim: int) -> pa.Schema:
     return pa.schema(
         [
@@ -239,3 +256,113 @@ def write_vectors(table: pa.Table, file: Path) -> None:
 def vector_batches(file: Path, rows: int = 20_000) -> Iterator[pa.RecordBatch]:
     parquet = pq.ParquetFile(file)
     yield from parquet.iter_batches(batch_size=rows)  # pyright: ignore[reportUnknownMemberType]
+
+
+_VECTOR_COLUMNS: dict[Precision, tuple[str, ...]] = {
+    "int8": ("text_source", "vector_int8", "scale"),
+    "fp16": ("text_source", "vector_fp16"),
+}
+MAX_CORPUSID = 2**64 - 1
+_DECODED_ROWS = 1_000
+"""Rows decoded at a time, so memory stays near the size of the shards being read."""
+
+
+def read_shard_vectors(
+    source: Path | bytes,
+    corpusids: Sequence[int],
+    *,
+    precision: Precision = "int8",
+    normalize: bool = True,
+    expected_run: str | None = None,
+) -> tuple[dict[int, npt.NDArray[np.float32]], dict[int, TextSource]]:
+    """The vectors and text sources of these papers in one ``ok-emb-v1`` shard, if it has them.
+
+    Runs with ``normalise=False`` store the model's raw output, about 30 long for Granite R2, so
+    vectors are normalized here unless ``normalize`` is off. Only row groups that hold a wanted
+    paper have their vectors decoded.
+    """
+    name = source.name if isinstance(source, Path) else "the shard"
+    wanted = np.array(
+        sorted({corpusid for corpusid in corpusids if 0 <= corpusid <= MAX_CORPUSID}),
+        dtype=np.uint64,
+    )
+    opened = source if isinstance(source, Path) else pa.BufferReader(source)
+    vectors: dict[int, npt.NDArray[np.float32]] = {}
+    sources: dict[int, TextSource] = {}
+    try:
+        with pq.ParquetFile(opened) as file:
+            run = (file.schema_arrow.metadata or {}).get(b"run")
+            if expected_run is not None and run is not None and run != expected_run.encode():
+                raise ShardInvalid(f"{name} is of run {run.decode()!r}, not {expected_run!r}")
+            _require_types(file.schema_arrow, _VECTOR_COLUMNS[precision])
+            for piece, ids, rows in _rows_of(file, wanted, _VECTOR_COLUMNS[precision]):
+                found = _vectors_at(piece, rows, precision)
+                if not np.isfinite(found).all():
+                    raise ShardInvalid(f"{name} holds NaN or infinite values")
+                if normalize:
+                    found = l2_normalize(found)
+                kinds = cast(list[str | None], piece.column("text_source").take(rows).to_pylist())
+                for corpusid, vector, kind in zip(ids.tolist(), found, kinds, strict=True):
+                    if kind not in TEXT_SOURCES:
+                        raise ShardInvalid(f"{name} has the unknown text source {kind!r}")
+                    vectors[corpusid] = vector
+                    sources[corpusid] = kind
+    except (OSError, ValueError, KeyError, pa.ArrowException) as exc:
+        raise ShardInvalid(f"{name} is not a readable {SCHEMA} Parquet file: {exc}") from None
+    return vectors, sources
+
+
+def _require_types(held: pa.Schema, columns: tuple[str, ...]) -> None:
+    for name in ("corpusid", *columns):
+        kind = held.field(name).type
+        dim = kind.list_size if pa.types.is_fixed_size_list(kind) else 1  # pyright: ignore[reportUnknownMemberType]
+        if kind != vector_schema(dim).field(name).type:
+            raise ValueError(f"the column {name} is {kind}")
+
+
+def _rows_of(
+    file: pq.ParquetFile, wanted: npt.NDArray[np.uint64], columns: tuple[str, ...]
+) -> Iterator[tuple[pa.RecordBatch, npt.NDArray[np.uint64], npt.NDArray[np.intp]]]:
+    """Each decoded piece with wanted papers, their IDs and their rows in it."""
+    for group in range(file.num_row_groups):
+        ids = _numbers(file.read_row_group(group, columns=["corpusid"]), "corpusid")  # pyright: ignore[reportUnknownMemberType]
+        hits = np.isin(ids, wanted)
+        if not hits.any():
+            continue
+        start = 0
+        for piece in file.iter_batches(  # pyright: ignore[reportUnknownMemberType]
+            batch_size=_DECODED_ROWS, row_groups=[group], columns=list(columns)
+        ):
+            rows = np.flatnonzero(hits[start : start + piece.num_rows])
+            if rows.size:
+                yield piece, ids[start + rows], rows
+            start += piece.num_rows
+
+
+def _vectors_at(
+    piece: pa.RecordBatch, rows: npt.NDArray[np.intp], precision: Precision
+) -> npt.NDArray[np.float32]:
+    """These rows' vectors as the model gave them; the other rows are never turned to float32."""
+    if precision == "fp16":
+        return _fixed_rows(piece, "vector_fp16", rows).astype(np.float32)
+    scale = _numbers(piece, "scale")[rows]
+    # quantize_int8 writes no such scale: an all-zero vector gets 1.
+    if (scale <= 0).any():
+        raise ValueError("a scale is not a positive number")
+    return dequantize_int8(_fixed_rows(piece, "vector_int8", rows), scale)
+
+
+def _numbers(data: pa.Table | pa.RecordBatch, name: str) -> npt.NDArray[Any]:
+    column = cast("pa.Array[Any]", data.column(name))
+    if column.null_count:
+        raise ValueError(f"the column {name} holds null values")
+    return np.asarray(column.to_numpy())
+
+
+def _fixed_rows(piece: pa.RecordBatch, name: str, rows: npt.NDArray[np.intp]) -> npt.NDArray[Any]:
+    column = cast("pa.Array[Any]", piece.column(name))
+    flat = cast("pa.Array[Any]", column.flatten())  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+    # flatten() drops a null list, which would shift every later vector to another paper.
+    if column.null_count or flat.null_count:
+        raise ValueError(f"the column {name} holds null values")
+    return flat.to_numpy(zero_copy_only=False).reshape(piece.num_rows, -1)[rows]

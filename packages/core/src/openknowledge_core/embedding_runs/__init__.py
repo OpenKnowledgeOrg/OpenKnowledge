@@ -1,5 +1,6 @@
 """Embedding runs: Granite and later models over the whole corpus, shard by shard."""
 
+from openknowledge_core.embedding_runs.cache import LocalDirShardCache, LocalFileShardByteSource
 from openknowledge_core.embedding_runs.commands import (
     CleanupInputs,
     EmbedShard,
@@ -18,10 +19,24 @@ from openknowledge_core.embedding_runs.models import (
     GpuStats,
     JobSummary,
     RunConfig,
+    RunPaths,
     compact,
     expand,
 )
-from openknowledge_core.embedding_runs.ports import EmbedJobs, InputSource, RunStore, TextEncoder
+from openknowledge_core.embedding_runs.ports import (
+    EmbedJobs,
+    InputSource,
+    RunStore,
+    ShardByteSource,
+    ShardCache,
+    TextEncoder,
+)
+from openknowledge_core.embedding_runs.provider import (
+    EmbeddingBatch,
+    GraniteParquetProvider,
+    InMemoryEmbeddingProvider,
+    NullEmbeddingProvider,
+)
 from openknowledge_core.embedding_runs.service import (
     EmbedSubmission,
     InputCleanup,
@@ -43,22 +58,31 @@ __all__ = [
     "EmbedShard",
     "EmbedShards",
     "EmbedSubmission",
+    "EmbeddingBatch",
     "EncoderUnavailable",
     "ExportInputs",
     "GpuStats",
+    "GraniteParquetProvider",
+    "InMemoryEmbeddingProvider",
     "InputCleanup",
     "InputExport",
     "InputSource",
     "JobLimits",
     "JobSummary",
+    "LocalDirShardCache",
+    "LocalFileShardByteSource",
+    "NullEmbeddingProvider",
     "PlanRun",
     "ReportRun",
     "RunConfig",
+    "RunPaths",
     "RunPlanner",
     "RunRefused",
     "RunReport",
     "RunStore",
     "RunValidation",
+    "ShardByteSource",
+    "ShardCache",
     "ShardEmbedding",
     "ShardInvalid",
     "TextEncoder",

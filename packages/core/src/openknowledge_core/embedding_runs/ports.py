@@ -66,3 +66,15 @@ class TextEncoder(Protocol):
     async def gpu_stats(self) -> GpuStats | None:
         """Utilisation, memory and power sampled since the last call; None without a GPU."""
         ...
+
+
+class ShardByteSource(Protocol):
+    async def read_shard(self, path: ObjectPath) -> bytes | None:
+        """The whole shard at ``path``, or None if there is none, as for an empty ID range."""
+        ...
+
+
+class ShardCache(Protocol):
+    async def get(self, key: str) -> bytes | None: ...
+
+    async def put(self, key: str, data: bytes) -> None: ...

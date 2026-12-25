@@ -148,6 +148,32 @@ Its sha256 is in every document the run writes, and a changed config needs a new
   as `empty_titles`.
 - **Filtering:** filter on `text_source` to leave out OpenAlex-derived vectors.
 
+## Reading vectors by corpus ID
+
+`GraniteParquetProvider` returns the vectors of a list of papers, always at unit length. The shards
+hold the model's raw output (about 30 long, since the run has `normalise=False`), so code that
+reads them directly must normalize them itself. Without embeddings, `NullEmbeddingProvider` takes
+its place; another model's vectors fit `InMemoryEmbeddingProvider`.
+
+```python
+async with gcs.connect(config) as store:
+    provider = GraniteParquetProvider(
+        RunPaths(bucket="openknowledge-508216-curated", run="granite-r2-v1"),
+        GCSShardByteSource(store),
+        cache=LocalDirShardCache(directory, max_bytes=50_000_000_000),
+    )
+    batch = await provider.fetch(corpusids)
+```
+
+- **Whole shards:** the first read of a shard downloads all of it, both precisions included, and
+  up to `max_concurrency` (16) shards are in memory at once. A full shard is about 170 MB and
+  takes about 1.2 times its size while it is read, so 16 take about 3.3 GB; lower the limit on a
+  small VM. Papers spread over many shards are slow the first time.
+- **Missing:** a paper without a vector or a shard is in `batch.missing`. A failed GCS call fails
+  the fetch; a rerun takes the shards already read from the cache.
+- **Stale cache:** cached shards never expire. Delete the directory if a shard is embedded again.
+- **Offline:** `LocalFileShardByteSource(directory)` reads downloaded shards without credentials.
+
 ## Running it
 
 The commands run on the control VM in `pipelines`
