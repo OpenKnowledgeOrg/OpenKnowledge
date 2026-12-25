@@ -166,7 +166,10 @@ class CitedPaper(Paper):
     citation: Citation
 
 
-class PaperDetail(CitedPaper):
+class PaperDetail(Paper):
+    # Always sent by the search service. None only from one that is older than the app, so that
+    # either service can be deployed first.
+    citation: Citation | None = None
     snapshot: str = Field(pattern=r"^[a-z0-9][a-z0-9_.-]{0,254}$")
     abstract: str | None = Field(max_length=MAX_ABSTRACT)
     tldr: str | None = Field(max_length=MAX_TLDR)

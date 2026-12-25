@@ -543,3 +543,13 @@ async def test_public_text_needs_its_own_switch(
         if not shown:
             expected |= {name: value for name, value in no_text.items() if name in expected}
         assert answer == expected
+
+    # A search service older than the app sends no citation, and the paper page still opens.
+    async def older(request: httpx.Request, **_: object) -> bytes:
+        return json.dumps({"data": detail.model_dump(mode="json", exclude={"citation"})}).encode()
+
+    monkeypatch.setattr("services.app.papers.fetch", older)
+    async with browser() as c:
+        c.headers.update(sender("192.0.2.2"))
+        opened = await c.get(PAPERS + "/42")
+    assert opened.status_code == 200 and opened.json()["citation"] is None
