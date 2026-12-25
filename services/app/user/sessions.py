@@ -268,6 +268,9 @@ class Sessions:
                 )
                 self.cookies.keep(request, grant)
                 return RedirectResponse(_HOME, 303)
+            # Other sites may link here, but only our own page can ask to stay signed in.
+            if request.headers.get("sec-fetch-site") != "same-origin":
+                query = query.model_copy(update={"remember": False})
             url, attempt = await self._hosted.workos.begin(query)
             response = RedirectResponse(url, 303)
             self.cookies.begin(response, attempt)
