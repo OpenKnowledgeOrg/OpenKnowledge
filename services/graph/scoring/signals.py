@@ -133,12 +133,14 @@ class RelevanceSignalProvider:
             parts.append(cosine)
         value = _blend((self.bm25_weight, match), (self.semantic_weight, similarity))
         if value is None:
-            return _unavailable(f"Relevance unknown: {parts[0] if parts else 'no text match'}")
+            return _unavailable(f"Relevance unknown: {parts[0] if parts else 'nothing to compare'}")
+        # BM25 has no absolute scale, so on its own it only says how a paper compares.
+        kind = "relevance" if similarity is not None else "text match among these papers"
         return SignalReading(
             available=True,
             raw=None,
             normalized=value,
-            explanation=f"{_level(value)} relevance: {', '.join(parts)}",
+            explanation=f"{_level(value)} {kind}: {', '.join(parts)}",
         )
 
 
@@ -358,7 +360,7 @@ class GraphAuthoritySignalProvider:
 
     HITS favours the densest community and PageRank does not, so the default uses both. PageRank
     gives every paper a base score, so it is scaled from its lowest to its highest value, and an
-    uncited paper has 0. If all papers have the same PageRank, each is cited equally and has 1.
+    uncited paper has 0. If all papers have the same PageRank, each has 1.
     The blend (the raw value) is scaled once more, so the top paper has 1. Without any citation
     in the subgraph the signal is unavailable.
     """
@@ -389,8 +391,9 @@ class GraphAuthoritySignalProvider:
         ranks = _pagerank(len(order), links, self.damping, self.tolerance, self.max_iterations)
         _, authorities = _hits(len(order), links, self.tolerance, self.max_iterations)
         low = min(ranks)
-        # Differences within the tolerance are leftovers of the iteration.
-        equal = max(ranks) - low <= self.tolerance
+        # Differences within the tolerance are leftovers of the iteration, unless some papers
+        # are uncited: those always rank below the cited ones.
+        equal = all(cited_by) and max(ranks) - low <= self.tolerance
         above_base = [1.0] * len(order) if equal else _relative(ranks, low)
         blended = [
             _blend((self.pagerank_weight, rank), (self.authority_weight, authority)) or 0.0

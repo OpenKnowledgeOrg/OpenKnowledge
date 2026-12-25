@@ -13,7 +13,12 @@ from services.graph.scoring.models import (
     SignalName,
 )
 from services.graph.scoring.scorer import OKScorer
-from services.graph.scoring.signals import NullSignalProvider, SignalProvider, SignalReading
+from services.graph.scoring.signals import (
+    NullSignalProvider,
+    RelevanceSignalProvider,
+    SignalProvider,
+    SignalReading,
+)
 
 __all__ = [
     "PRESETS",
@@ -25,6 +30,7 @@ __all__ = [
     "OKScorer",
     "PaperSignalInput",
     "PresetName",
+    "RelevanceSignalProvider",
     "ScoreWeights",
     "SignalBreakdown",
     "SignalName",

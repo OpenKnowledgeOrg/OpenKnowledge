@@ -182,6 +182,11 @@ def test_relevance_uses_what_is_there() -> None:
 
     # Without a reference nobody knows what a cosine means, so only text matches count.
     readings = relevance(papers, None)
+    assert readings["2"].explanation == (
+        "High text match among these papers: BM25 20.0 (best here 20.0), "
+        "cosine 0.75 (not scored without a reference)"
+    )
+    assert readings["6"].explanation == "Relevance unknown: nothing to compare"
     values = [reading.normalized for reading in readings.values()]
     assert values == pytest.approx([0.5, 1, 0, None, None, None])
     assert readings["4"].explanation == (
@@ -214,6 +219,7 @@ def noisy_graph(related: int, unrelated: int) -> tuple[list[PaperSignalInput], s
     """Mostly unrelated papers, whose cosines spread around the floor of the reference.
 
     Every tenth unrelated paper has only a cosine, and every fifth related one only a text match.
+    Without related papers no text matches either, because BM25 only compares papers.
     """
     rng = random.Random(2)
     good = [
@@ -370,8 +376,16 @@ def test_graph_authority_sees_only_the_subgraph() -> None:
     assert again == readings
 
 
-def test_uncited_papers_have_no_graph_authority() -> None:
-    provider = GraphAuthoritySignalProvider(authority_weight=0)
+@pytest.mark.parametrize("damping", [0.0, 1.0, math.nan])
+def test_an_unusable_damping_is_rejected(damping: float) -> None:
+    with pytest.raises(ValueError, match="damping"):
+        GraphAuthoritySignalProvider(damping=damping)
+
+
+# With the second tolerance, the PageRanks of 1000 papers all look equal.
+@pytest.mark.parametrize("tolerance", [1e-10, 0.1])
+def test_uncited_papers_have_no_graph_authority(tolerance: float) -> None:
+    provider = GraphAuthoritySignalProvider(authority_weight=0, tolerance=tolerance)
     papers = [paper(str(i)) for i in range(1000)]
     readings = provider.compute(papers, [("0", "1")], reference_year=YEAR)
     assert readings.pop("1").normalized == 1
