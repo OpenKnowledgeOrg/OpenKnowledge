@@ -61,6 +61,7 @@ from openknowledge_pipelines import bootstrap
 from openknowledge_pipelines.settings import (
     BatchJobSettings,
     BatchSettings,
+    CitationIntentSettings,
     ClickHouseSettings,
     CommonSettings,
     DetectBatchSettings,
@@ -1624,3 +1625,83 @@ def read_base(
         asyncio.run(run())
     except IngestionError as exc:
         raise click.ClickException(str(exc)) from None
+
+
+@main.group("citation-intent", help="Score citation mentions with a packaged intent classifier.")
+def citation_intent() -> None:
+    pass
+
+
+@citation_intent.command(
+    "score",
+    help="Score a Parquet or JSONL file of citation mentions with a verified model package.",
+)
+@click.option(
+    "--package",
+    "package_dir",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    required=True,
+)
+@click.option(
+    "--input",
+    "input_path",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    required=True,
+)
+@click.option(
+    "--output",
+    "output_path",
+    type=click.Path(dir_okay=False, path_type=Path),
+    required=True,
+)
+@click.option(
+    "--device",
+    type=click.Choice(["auto", "cpu", "mps", "cuda"]),
+    default="auto",
+    show_default=True,
+)
+@click.option("--batch-size", type=click.IntRange(1, 1024), default=32, show_default=True)
+def score_citation_intent(
+    package_dir: Path,
+    input_path: Path,
+    output_path: Path,
+    device: Literal["auto", "cpu", "mps", "cuda"],
+    batch_size: int,
+) -> None:
+    from openknowledge_core.citation_intent import (
+        ScoreCitationIntentFile,
+        ScoreCitationIntentResult,
+        file_kind,
+        read_mentions_file,
+        write_scores_file,
+    )
+
+    try:
+        command = ScoreCitationIntentFile(
+            package_dir=package_dir,
+            input_path=input_path,
+            output_path=output_path,
+            device=device,
+            batch_size=batch_size,
+        )
+        settings = CitationIntentSettings(
+            citation_intent_device=command.device,
+            citation_intent_batch_size=command.batch_size,
+        )
+        file_kind(command.output_path)
+        mentions = read_mentions_file(command.input_path)
+    except (ValueError, OSError) as exc:
+        raise click.ClickException(str(exc)) from None
+
+    async def run() -> ScoreCitationIntentResult:
+        async with bootstrap.open_citation_intent_scorer(settings, command.package_dir) as service:
+            scores, summary = await service.score_mentions(mentions)
+            roles = await service.package_roles()
+            write_scores_file(command.output_path, scores, roles)
+            return ScoreCitationIntentResult.from_summary(command.output_path, summary)
+
+    try:
+        result = asyncio.run(run())
+    except (IngestionError, ValueError, OSError) as exc:
+        raise click.ClickException(str(exc)) from None
+    click.echo(result.model_dump_json())
