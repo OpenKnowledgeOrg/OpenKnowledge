@@ -639,6 +639,11 @@ async def test_the_app_has_only_its_rights_in_the_database(hosted: Hosted) -> No
             "INSERT INTO app.ended_sessions (issuer, sid) VALUES ('i', 's')",
             "DELETE FROM app.ended_sessions",
             "TRUNCATE app.accounts",
+            "UPDATE app.saved_papers SET citation = '{}', saved_at = now()",
+            "UPDATE app.library_folders SET account_id = gen_random_uuid()",
+            "UPDATE app.folder_papers SET paper_id = '1'",
+            "UPDATE app.saved_searches SET request = '{}'",
+            "TRUNCATE app.saved_papers",
             "CREATE TABLE app.shadow (id int)",
             "SET ROLE app_owner",
         ):

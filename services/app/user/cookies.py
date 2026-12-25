@@ -70,6 +70,16 @@ class Cookies:
         seconds = None if grant.keep_until is None else max(0, grant.keep_until - int(time()))
         request.state.session_cookie = value, seconds
 
+    def kept(self, request: Request) -> Grant | None:
+        """The session that this answer sends, if this request renewed it."""
+        kept: tuple[str, int | None] | None = getattr(request.state, "session_cookie", None)
+        if kept is None:
+            return None
+        try:
+            return Grant.model_validate(unseal_data(kept[0], self._key))
+        except (InvalidToken, ValueError):
+            return None
+
     def drop(self, request: Request) -> None:
         request.state.session_cookie = None
 

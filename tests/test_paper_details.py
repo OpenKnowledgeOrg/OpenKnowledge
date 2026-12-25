@@ -94,6 +94,10 @@ async def test_paper_details() -> None:
         paper = (await client.get(path)).raise_for_status().json()
         assert paper["abstract_truncated"] and len(paper["abstract"]) == MAX_ABSTRACT
 
+        # A citation beyond its bounds is no paper page.
+        source["volume"] = "x" * 65
+        assert (await client.get(path)).status_code == 503
+        source["volume"] = "3"
         source["corpusid"] = "42"
         assert (await client.get(path)).status_code == 503
         hits.clear()
@@ -101,7 +105,7 @@ async def test_paper_details() -> None:
         assert missing.status_code == 404 and missing.json()["code"] == "paper_not_found"
         client.cookies.clear()
         assert (await client.get(path)).status_code == 401
-        assert reads == 5
+        assert reads == 6
 
 
 async def test_batch_lookup() -> None:
