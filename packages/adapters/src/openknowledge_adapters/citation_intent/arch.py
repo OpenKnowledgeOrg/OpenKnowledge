@@ -124,7 +124,9 @@ def build_items(
         id_list = [int(tok) for tok in cast(Sequence[int], ids)]
         offset_list = [(int(s), int(e)) for s, e in cast(Sequence[tuple[int, int]], offsets)]
         real_ends = [e for s, e in offset_list if e > s]
-        if len(id_list) == max_len and (not real_ends or char_spans[-1][1] > max(real_ends)):
+        # Spans may nest, so the one that starts last need not end last.
+        last_end = max(end for _, end in char_spans)
+        if len(id_list) == max_len and (not real_ends or last_end > max(real_ends)):
             raise MarkerTruncatedError(
                 f"max_len={max_len} cuts off a marker; text prefix={text[:80]!r}"
             )
