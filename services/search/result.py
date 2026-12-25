@@ -98,7 +98,7 @@ class Hit(BaseModel):
             licence=None,
         )
 
-    def cited(self) -> CitedPaper:
+    def citation(self) -> Citation:
         s = self.source
         if s.cited_authors is None or s.publicationtypes is None:
             raise Problem(503, "upstream_unavailable")
@@ -106,7 +106,7 @@ class Hit(BaseModel):
             published = date.fromisoformat(s.publicationdate or "")
         except ValueError:
             published = None
-        citation = Citation(
+        return Citation(
             authors=s.cited_authors,
             journal=s.journal,
             volume=s.volume,
@@ -114,7 +114,9 @@ class Hit(BaseModel):
             publication_date=published,
             publication_types=s.publicationtypes,
         )
-        return CitedPaper(**self.paper().model_dump(), citation=citation)
+
+    def cited(self) -> CitedPaper:
+        return CitedPaper(**self.paper().model_dump(), citation=self.citation())
 
 
 class Total(BaseModel):
