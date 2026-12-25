@@ -828,8 +828,11 @@ async def test_waiting_for_workos_stops_neither_signed_in_people_nor_search(
             ]
         else:
             flood = [browser.get(SESSION, headers=expired(f"user_{n}", n)) for n in range(40)]
-        waiting = [asyncio.create_task(request) for request in flood]
-        _, held = await asyncio.wait(waiting, timeout=0.5)
+        held = {asyncio.create_task(request) for request in flood}
+        # Until all others are refused, however slow the machine is.
+        async with asyncio.timeout(places.wait_seconds):
+            while len(held) > places.slots + places.waiting:
+                _, held = await asyncio.wait(held, return_when=asyncio.FIRST_COMPLETED)
         assert len(held) == places.slots + places.waiting
         async with asyncio.timeout(1):
             # Several tabs, whose token is still valid.
