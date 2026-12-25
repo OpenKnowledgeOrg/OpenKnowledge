@@ -112,13 +112,13 @@ class GraphExploreRequest(_Frozen):
         return self
 
     def fingerprint(self) -> str:
-        """Pin the whole request with its defaults. Seed order counts, weight order does not."""
+        """Pin the whole request with its defaults.
+
+        Seed order counts. The order of weights does not, nor does a weight of zero.
+        """
         weights = self.custom_weights
         if weights is not None:
-            # Adding 0.0 turns -0.0 into 0.0.
-            weights = {
-                name: weights[name] + 0.0 for name in get_args(SignalName) if name in weights
-            }
+            weights = {name: weights[name] for name in get_args(SignalName) if weights.get(name)}
         canonical = self.model_copy(update={"custom_weights": weights})
         return sha256(canonical.model_dump_json().encode()).hexdigest()
 
@@ -128,6 +128,7 @@ class GraphProvenance(_Frozen):
 
     # Release per source, such as s2 or openalex. Null if the source did not state it.
     releases: dict[str, ReleaseId | None]
+    # Behind similar papers, clusters or scores. Different models are joined by ", ".
     embedding_model: str | None
     intent_model: str | None
     archetype_model: str | None
@@ -148,12 +149,27 @@ class ScoreSignalDetail(_Frozen):
     available: bool
     raw: float | None
     normalized: UnitFloat | None
+    # As in the preset or custom_weights. Only the ratios between signals matter.
+    requested_weight: NonNegativeFloat
     # The share of the total after unavailable signals gave up theirs.
-    weight_effective: NonNegativeFloat
+    weight_effective: UnitFloat
+    # normalized times weight_effective. The contributions add up to the total.
+    contribution: UnitFloat
+    explanation: str
+
+    @model_validator(mode="after")
+    def check(self) -> Self:
+        if self.available != (self.normalized is not None):
+            raise ValueError("a signal is available if and only if it has a normalized value")
+        if not self.available and (self.weight_effective > 0 or self.contribution > 0):
+            raise ValueError("an unavailable signal counts towards the total")
+        return self
 
 
 class NodeOKScore(_Frozen):
-    total: NonNegativeFloat
+    total: UnitFloat
+    # The total on the 0 to 5 scale of the web app, rounded for display.
+    display_score: Annotated[float, Field(ge=0, le=5)]
     preset: OKScorePreset
     active_signals: tuple[SignalName, ...]
     missing_signals: tuple[SignalName, ...]
@@ -161,10 +177,13 @@ class NodeOKScore(_Frozen):
 
     @model_validator(mode="after")
     def check(self) -> Self:
-        if _repeats(self.active_signals + self.missing_signals):
+        signals = self.active_signals + self.missing_signals
+        if _repeats(signals):
             raise ValueError("signal listed twice")
         if _repeats(tuple(detail.signal for detail in self.breakdown)):
             raise ValueError("signal broken down twice")
+        if len(self.breakdown) != len(signals):
+            raise ValueError("breakdown does not cover the active and missing signals")
         for detail in self.breakdown:
             listed = self.active_signals if detail.available else self.missing_signals
             if detail.signal not in listed:
@@ -202,6 +221,8 @@ class GraphNode(_Frozen):
     def check(self) -> Self:
         if (self.discovery_source == "seed") != (self.hop == 0):
             raise ValueError("discovery_source and hop disagree about a seed")
+        if self.discovery_source == "semantic_ann" and self.hop != 1:
+            raise ValueError("a paper found by similarity is not one step away")
         return self
 
 
@@ -209,7 +230,7 @@ class GraphEdge(_Frozen):
     citing: CorpusId
     cited: CorpusId
     is_influential: bool
-    intent_label: str | None
+    intent_label: Annotated[str, Field(min_length=1)] | None
     intent_confidence: UnitFloat | None
     # The strength that clustering gave this citation, 1 if it did not weigh citations.
     weight: NonNegativeFloat
@@ -285,6 +306,8 @@ class GraphExploreResponse(_Frozen):
         semantic = sum(node.discovery_source == "semantic_ann" for node in self.nodes)
         if semantic != self.provenance.semantic_candidates_added:
             raise ValueError("semantic_candidates_added differs from the semantic nodes")
+        if bool(self.nodes) != bool(self.hierarchy):
+            raise ValueError("nodes and hierarchy must both be empty or both be filled")
         if any(len(path) != len(self.hierarchy) for path in paths.values()):
             raise ValueError("cluster_path and hierarchy differ in length")
         if _repeats(tuple((edge.citing, edge.cited) for edge in self.edges)):

@@ -14,6 +14,7 @@ from openknowledge_contracts.graph import (
     GraphExploreResponse,
     NodeArchetype,
     NodeOKScore,
+    ScoreSignalDetail,
 )
 from services.graph.explore import (
     Archetypes,
@@ -143,6 +144,9 @@ def test_fingerprint_pins_meaning_and_not_spelling() -> None:
     one = request(score_preset="custom", custom_weights={"relevance": 1, "graph_authority": 0})
     two = request(score_preset="custom", custom_weights={"graph_authority": -0.0, "relevance": 1.0})
     assert one.fingerprint() == two.fingerprint()
+    # A weight of zero is the same as none.
+    three = request(score_preset="custom", custom_weights={"relevance": 1})
+    assert one.fingerprint() == three.fingerprint()
     others = [request(k=1), request(seeds=["6", "1"]), request(allow_llm_labels=True), one]
     assert len({item.fingerprint() for item in [REQUEST, *others]}) == 5
 
@@ -153,6 +157,10 @@ async def explored() -> dict[str, Any]:
 
 
 type Change = Callable[[dict[str, Any]], object]
+
+
+def signal(data: dict[str, Any], name: str) -> dict[str, Any]:
+    return next(d for d in data["nodes"][0]["ok_score"]["breakdown"] if d["signal"] == name)
 
 
 def cluster(data: dict[str, Any], depth: int, position: int = 0) -> dict[str, Any]:
@@ -219,8 +227,54 @@ CHANGES: dict[str, tuple[Change, str]] = {
         "listed twice",
     ),
     "breakdown disagrees": (
-        lambda d: d["nodes"][0]["ok_score"]["breakdown"][0].update(available=False),
+        lambda d: signal(d, "relevance").update(
+            available=False, normalized=None, weight_effective=0, contribution=0
+        ),
         "breakdown disagrees",
+    ),
+    "no breakdown": (
+        lambda d: d["nodes"][0]["ok_score"].update(breakdown=[]),
+        "breakdown does not cover",
+    ),
+    "available without a value": (
+        lambda d: signal(d, "relevance").update(normalized=None),
+        "if and only if",
+    ),
+    "value of a missing signal": (
+        lambda d: signal(d, "archetype_boost").update(normalized=0.5),
+        "if and only if",
+    ),
+    "weight of a missing signal": (
+        lambda d: signal(d, "archetype_boost").update(weight_effective=0.5),
+        "counts towards",
+    ),
+    "contribution of a missing signal": (
+        lambda d: signal(d, "archetype_boost").update(contribution=0.5),
+        "counts towards",
+    ),
+    "total above 1": (lambda d: d["nodes"][0]["ok_score"].update(total=1.01), "total"),
+    "display score above 5": (
+        lambda d: d["nodes"][0]["ok_score"].update(display_score=5.01),
+        "display_score",
+    ),
+    "distant similar paper": (
+        lambda d: next(n for n in d["nodes"] if n["hop"] == 1).update(
+            discovery_source="semantic_ann", hop=2
+        ),
+        "one step away",
+    ),
+    "empty intent": (lambda d: d["edges"][0].update(intent_label=""), "intent_label"),
+    "nodes without a hierarchy": (
+        lambda d: (d["hierarchy"].clear(), [n["cluster_path"].clear() for n in d["nodes"]]),
+        "both be empty",
+    ),
+    "hierarchy without nodes": (
+        lambda d: (
+            d["nodes"].clear(),
+            d["edges"].clear(),
+            d.update(hierarchy=[{"depth": 0, "clusters": []}]),
+        ),
+        "both be empty",
     ),
 }
 
@@ -271,7 +325,30 @@ async def test_pipeline_without_any_model() -> None:
     assert response.nodes[0].id == fine.clusters[1].representative_ids[0] == "6"
     lone = next(node for node in response.nodes if node.id == "11").ok_score
     assert lone.active_signals == ("relevance",) and lone.total == 0.5
-    assert {detail.signal: detail.weight_effective for detail in lone.breakdown}["relevance"] == 1
+    assert lone.display_score == 2.5
+    detail = lone.breakdown[0]
+    assert (detail.signal, detail.requested_weight) == ("relevance", 0.5)
+    assert (detail.weight_effective, detail.contribution) == (1, 0.5)
+    assert all(detail.explanation for detail in lone.breakdown)
+
+
+@pytest.mark.parametrize(
+    "weights",
+    [
+        {"relevance": 0.1, "graph_authority": 0.2},
+        {"relevance": 1e-300, "graph_authority": 1e300},
+        # The baseline does not have this signal.
+        {"archetype_boost": 1},
+    ],
+)
+async def test_scores_stay_on_their_scale(weights: dict[str, float]) -> None:
+    changed = request(score_preset="custom", custom_weights=weights)
+    response = await GraphExplorePipeline(Loader()).run(changed)
+    for score in (node.ok_score for node in response.nodes):
+        assert sum(d.weight_effective for d in score.breakdown) == pytest.approx(1)
+        assert sum(d.contribution for d in score.breakdown) == pytest.approx(score.total)
+        assert score.display_score == pytest.approx(5 * score.total, abs=0.005)
+    assert response.nodes[0].ok_score.total > 0
 
 
 async def test_result_does_not_depend_on_the_loader_order() -> None:
@@ -297,6 +374,8 @@ async def test_pipeline_with_every_model() -> None:
             return Archetypes("archetype-v1", {"1": sure, "2": sure, "3": unsure})
 
     class Engine:
+        uses_vectors = False
+
         async def cluster(
             self, request: GraphExploreRequest, subgraph: Subgraph, intents: Intents
         ) -> Clustering:
@@ -310,6 +389,8 @@ async def test_pipeline_with_every_model() -> None:
             )
 
     class Scorer:
+        uses_vectors = False
+
         async def score(
             self, request: GraphExploreRequest, subgraph: Subgraph, archetypes: Archetypes
         ) -> Mapping[str, NodeOKScore]:
@@ -317,10 +398,22 @@ async def test_pipeline_with_every_model() -> None:
             return {
                 p.id: NodeOKScore(
                     total=int(p.id) / 100,
+                    display_score=int(p.id) / 20,
                     preset=request.score_preset,
                     active_signals=("relevance",),
                     missing_signals=(),
-                    breakdown=(),
+                    breakdown=(
+                        ScoreSignalDetail(
+                            signal="relevance",
+                            available=True,
+                            raw=None,
+                            normalized=int(p.id) / 100,
+                            requested_weight=1,
+                            weight_effective=1,
+                            contribution=int(p.id) / 100,
+                            explanation="The number of the paper.",
+                        ),
+                    ),
                 )
                 for p in subgraph.papers
             }
@@ -370,6 +463,8 @@ async def test_pipeline_with_every_model() -> None:
 
 
 class Expander:
+    model_id: str | None = "expander-v1"
+
     def __init__(self, *hits: tuple[str, float]) -> None:
         self.hits = hits
         self.calls: list[tuple[object, ...]] = []
@@ -394,6 +489,7 @@ async def test_semantic_expansion_adds_marked_papers() -> None:
     pipeline = GraphExplorePipeline(Loader(), expander=expander)
     before = await pipeline.run(REQUEST)
     assert not expander.calls and before.provenance.semantic_candidates_added == 0
+    assert before.provenance.embedding_model is None
 
     response = await pipeline.run(
         request(semantic_expansion_limit=10, expansion_year_min=2019, expansion_year_max=2024)
@@ -405,9 +501,70 @@ async def test_semantic_expansion_adds_marked_papers() -> None:
     assert source["2"] == "citation" and len(source) == 13
     assert {node.hop for node in response.nodes if node.id in ("20", "30")} == {1}
     assert response.provenance.semantic_candidates_added == 2
+    assert response.provenance.embedding_model == "expander-v1"
     assert not response.provenance.nodes_truncated and not response.provenance.edges_truncated
     assert len(response.edges) == len(before.edges) + 4
     assert GraphExploreResponse.model_validate_json(response.model_dump_json()) == response
+
+
+def similar(response: GraphExploreResponse) -> set[str]:
+    return {node.id for node in response.nodes if node.discovery_source == "semantic_ann"}
+
+
+async def test_known_and_repeated_papers_do_not_use_up_the_expansion_limit() -> None:
+    expander = Expander(
+        ("1", 1.0), ("2", 0.95), ("20", 0.9), ("20", 0.85), ("30", 0.8), ("40", 0.7)
+    )
+    response = await GraphExplorePipeline(Loader(), expander=expander).run(
+        request(semantic_expansion_limit=2)
+    )
+    assert similar(response) == {"20", "30"}
+    assert not response.provenance.nodes_truncated
+
+    # Nothing new means that no embedding shaped the graph.
+    response = await GraphExplorePipeline(Loader(), expander=Expander(("2", 0.9))).run(
+        request(semantic_expansion_limit=2)
+    )
+    assert not similar(response) and response.provenance.embedding_model is None
+
+
+async def test_invalid_candidates_are_skipped(caplog: pytest.LogCaptureFixture) -> None:
+    broken: tuple[Any, ...] = (
+        ("private-id", 0.99),
+        ("020", 0.99),
+        (20, 0.99),
+        ("50", float("nan")),
+        ("60", float("inf")),
+        ("70", None),
+        ("80",),
+        None,
+    )
+    response = await GraphExplorePipeline(Loader(), expander=Expander(*broken, ("20", 0.5))).run(
+        request(semantic_expansion_limit=1)
+    )
+    assert similar(response) == {"20"}
+    assert "skipped 8 invalid" in caplog.text and "private-id" not in caplog.text
+
+
+async def test_a_failed_attachment_leaves_the_citation_graph(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class Failing(Loader):
+        async def attach(self, *args: object, **kwargs: object) -> Subgraph:
+            raise ConnectionError("private text")
+
+    class Confused(Loader):
+        async def attach(self, *args: object, **kwargs: object) -> Subgraph:
+            return Subgraph((LoadedPaper(id="999", hop=1),))
+
+    for loader in (Failing(), Confused()):
+        pipeline = GraphExplorePipeline(loader, expander=Expander(("20", 0.9)))
+        # The graph is full, but nothing is known to have been left out.
+        response = await pipeline.run(request(semantic_expansion_limit=5, max_nodes=11))
+        assert len(response.nodes) == 11 and not similar(response)
+        assert not response.provenance.nodes_truncated
+        assert response.provenance.embedding_model is None
+    assert "failed with ConnectionError" in caplog.text and "private" not in caplog.text
 
 
 async def test_expansion_keeps_to_the_limits_and_reports_what_they_cut() -> None:
@@ -426,6 +583,9 @@ async def test_expansion_keeps_to_the_limits_and_reports_what_they_cut() -> None
     assert await added(semantic_expansion_limit=9, max_nodes=12) == ({"20"}, 23, True, False)
     assert await added(semantic_expansion_limit=9, max_nodes=11) == (set(), 21, True, False)
     assert await added(semantic_expansion_limit=1, max_edges=22) == ({"20"}, 22, False, True)
+    # A candidate that the store lacks was not cut by the node limit.
+    expander.hits = (("20", 0.9), ("404", 0.8))
+    assert await added(semantic_expansion_limit=9, max_nodes=12) == ({"20"}, 23, False, False)
 
 
 async def test_truncation_by_the_loader_is_reported() -> None:
@@ -438,11 +598,15 @@ async def test_vectors_of_all_papers_reach_the_engine_and_scorer() -> None:
     seen: list[Mapping[str, Sequence[float]]] = []
 
     class Vectors:
+        model_id: str | None = "granite-r2-v1"
+
         async def get_vectors(self, corpusids: Sequence[str]) -> Mapping[str, Sequence[float]]:
             assert len(corpusids) == 12
             return {"1": (1.0, 0.0), "20": (0.6, 0.8)}
 
     class Engine(LabelPropagationEngine):
+        uses_vectors = True
+
         async def cluster(
             self, request: GraphExploreRequest, subgraph: Subgraph, intents: Intents
         ) -> Clustering:
@@ -464,8 +628,35 @@ async def test_vectors_of_all_papers_reach_the_engine_and_scorer() -> None:
         engine=Engine(),
         scorer=Scorer(),
     )
-    await pipeline.run(request(semantic_expansion_limit=1))
+    response = await pipeline.run(request(semantic_expansion_limit=1))
     assert seen == [{"1": (1.0, 0.0), "20": (0.6, 0.8)}] * 2
+    assert response.provenance.embedding_model == "expander-v1, granite-r2-v1"
+
+
+async def test_provenance_names_the_embedding_model_only_if_vectors_were_used() -> None:
+    class Vectors:
+        def __init__(self, model_id: str | None, *found: str) -> None:
+            self.model_id = model_id
+            self.found = found
+            self.calls = 0
+
+        async def get_vectors(self, corpusids: Sequence[str]) -> Mapping[str, Sequence[float]]:
+            self.calls += 1
+            return dict.fromkeys(self.found, (1.0, 0.0))
+
+    class Scorer(BaselineScorer):
+        uses_vectors = True
+
+    async def model(vectors: Vectors, scorer: BaselineScorer) -> str | None:
+        pipeline = GraphExplorePipeline(Loader(), vectors=vectors, scorer=scorer)
+        return (await pipeline.run(REQUEST)).provenance.embedding_model
+
+    assert await model(Vectors("granite-r2-v1", "1"), Scorer()) == "granite-r2-v1"
+    assert await model(Vectors(None, "1"), Scorer()) == "unknown"
+    assert await model(Vectors("granite-r2-v1"), Scorer()) is None
+    # Neither the default engine nor the baseline reads vectors.
+    unread = Vectors("granite-r2-v1", "1")
+    assert await model(unread, BaselineScorer()) is None and unread.calls == 0
 
 
 async def test_failing_optional_models_degrade_to_none() -> None:
@@ -482,17 +673,24 @@ async def test_failing_optional_models_degrade_to_none() -> None:
             raise ConnectionError
 
     class FailingVectors:
+        model_id: str | None = "granite-r2-v1"
+
         async def get_vectors(self, corpusids: Sequence[str]) -> Mapping[str, Sequence[float]]:
             raise ConnectionError
 
+    class Scorer(BaselineScorer):
+        uses_vectors = True
+
     response = await GraphExplorePipeline(
         Loader(),
+        scorer=Scorer(),
         expander=FailingExpander(),
         vectors=FailingVectors(),
         intents=FailingIntents(),
         archetypes=FailingArchetypes(),
     ).run(request(semantic_expansion_limit=5))
     assert len(response.nodes) == 11 and response.provenance.semantic_candidates_added == 0
+    assert response.provenance.embedding_model is None
     assert response.provenance.intent_model is None
     assert response.provenance.archetype_model is None
     assert all(node.archetype is None for node in response.nodes)
@@ -515,6 +713,49 @@ async def test_seeds_alone_no_papers_and_no_labels() -> None:
 async def test_a_loader_beyond_the_limits_is_an_error(limits: dict[str, int]) -> None:
     with pytest.raises(ValueError, match="limit"):
         await GraphExplorePipeline(Loader()).run(request(**limits))
+
+
+async def test_a_hop_outside_the_request_is_an_error() -> None:
+    for hop in (-1, 3):
+        papers = (*SUBGRAPH.papers[:-1], replace(SUBGRAPH.papers[-1], hop=hop))
+        with pytest.raises(ValueError, match="hop limit"):
+            await GraphExplorePipeline(Loader(replace(SUBGRAPH, papers=papers))).run(REQUEST)
+
+
+@pytest.mark.parametrize("depth", [0, 3])
+async def test_an_engine_must_return_the_requested_layers(depth: int) -> None:
+    class Engine(LabelPropagationEngine):
+        async def cluster(
+            self, request: GraphExploreRequest, subgraph: Subgraph, intents: Intents
+        ) -> Clustering:
+            return Clustering("broken", {p.id: (0,) * depth for p in subgraph.papers})
+
+    with pytest.raises(ValueError, match="number of layers"):
+        await GraphExplorePipeline(Loader(), engine=Engine()).run(REQUEST)
+
+
+async def test_names_come_from_whole_words() -> None:
+    seen: list[str] = []
+
+    class Summarizer:
+        model_id = "llm-v1"
+
+        async def summarize(self, cluster_input: ClusterNamingInput) -> ClusterLabel:
+            seen.extend(cluster_input.texts)
+            return ClusterLabel(label="Generated", label_source="llm")
+
+    async def read(text: str) -> str:
+        seen.clear()
+        papers = tuple(LoadedPaper(id=seed, hop=0, text=text) for seed in REQUEST.seeds)
+        citations = (LoadedCitation("6", "1"),)
+        await GraphExplorePipeline(
+            Loader(Subgraph(papers, citations)), namer=CachedClusterNamer(Summarizer())
+        ).run(request(allow_llm_labels=True, layers=1))
+        return seen[0]
+
+    assert await read("x" * 395 + " photosynthesis") == "x" * 395
+    assert await read("x" * 395 + " leaf photosynthesis") == "x" * 395 + " leaf"
+    assert await read("x" * 500) == "x" * 400
 
 
 def test_json_schema_describes_the_wire_format() -> None:

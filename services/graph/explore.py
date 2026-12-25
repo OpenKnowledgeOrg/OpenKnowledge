@@ -7,11 +7,13 @@ loop, like the final validation, so a worker should run the pipeline off its req
 
 import logging
 from collections import Counter, defaultdict
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from math import log1p
+from math import fsum, log1p
 from time import perf_counter
 from typing import Any, Protocol, cast, get_args
+
+from pydantic import FiniteFloat, TypeAdapter, ValidationError
 
 from openknowledge_contracts.api import CorpusId
 from openknowledge_contracts.graph import (
@@ -38,10 +40,14 @@ logger = logging.getLogger("openknowledge.graph")
 REPRESENTATIVES = 5
 # Characters of a paper's text that naming reads. Whole abstracts would take seconds at full size.
 NAMING_TEXT = 400
+# Stated for embeddings of a source that names no model, since null means that none were used.
+UNKNOWN_MODEL = "unknown"
 UNNAMED = NamedCluster((), ClusterLabel(label="", label_source="ctfidf"))
 
 # (citing, cited)
 type Pair = tuple[str, str]
+
+_HIT: TypeAdapter[tuple[str, float]] = TypeAdapter(tuple[CorpusId, FiniteFloat])
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +85,8 @@ class Subgraph:
     vectors: Mapping[CorpusId, Sequence[float]] = field(
         default_factory=dict[CorpusId, Sequence[float]]
     )
+    # The model behind the vectors and similarities, set by the pipeline along with them.
+    embedding_model: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +120,7 @@ class Clustering:
     paths: Mapping[str, tuple[int, ...]]
     # Citations left out weigh 1.
     weights: Mapping[Pair, float] = field(default_factory=dict[Pair, float])
+    # The model of embeddings that the engine got elsewhere than from Subgraph.vectors.
     embedding_model: str | None = None
 
 
@@ -130,11 +139,17 @@ class SubgraphLoader(Protocol):
 
         That is their metadata and the citations among them and with the subgraph, most important
         first, since the pipeline cuts them at max_edges. Leave out papers the store lacks.
+        The pipeline drops the least similar papers beyond max_nodes.
         """
         ...
 
 
 class SemanticCandidateExpander(Protocol):
+    @property
+    def model_id(self) -> str | None:
+        """The embedding model that similarities come from."""
+        ...
+
     async def expand(
         self,
         seeds: Sequence[CorpusId],
@@ -143,11 +158,18 @@ class SemanticCandidateExpander(Protocol):
         year_min: int | None = None,
         year_max: int | None = None,
     ) -> tuple[tuple[CorpusId, float], ...]:
-        """Search the whole index for papers similar to the seeds, with their cosine similarity."""
+        """Search the whole index for papers similar to the seeds, with their cosine similarity.
+
+        The pipeline skips seeds and papers that citations found. Return more than ``limit``
+        papers to make up for them.
+        """
         ...
 
 
 class SubgraphVectorLookup(Protocol):
+    @property
+    def model_id(self) -> str | None: ...
+
     async def get_vectors(
         self, corpusids: Sequence[CorpusId]
     ) -> Mapping[CorpusId, Sequence[float]]:
@@ -164,6 +186,11 @@ class ArchetypeLoader(Protocol):
 
 
 class ClusterEngine(Protocol):
+    @property
+    def uses_vectors(self) -> bool:
+        """Whether it reads Subgraph.vectors, which are otherwise not loaded for it."""
+        ...
+
     async def cluster(
         self, request: GraphExploreRequest, subgraph: Subgraph, intents: Intents
     ) -> Clustering:
@@ -175,6 +202,11 @@ class ClusterEngine(Protocol):
 
 
 class NodeScorer(Protocol):
+    @property
+    def uses_vectors(self) -> bool:
+        """Whether it reads Subgraph.vectors, which are otherwise not loaded for it."""
+        ...
+
     async def score(
         self, request: GraphExploreRequest, subgraph: Subgraph, archetypes: Archetypes
     ) -> Mapping[str, NodeOKScore]:
@@ -195,6 +227,8 @@ class SeedLoader:
 
 
 class NullSemanticCandidateExpander:
+    model_id: str | None = None
+
     async def expand(
         self,
         seeds: Sequence[CorpusId],
@@ -225,6 +259,7 @@ class LabelPropagationEngine:
     """
 
     rounds = 20
+    uses_vectors = False
 
     async def cluster(
         self, request: GraphExploreRequest, subgraph: Subgraph, intents: Intents
@@ -299,6 +334,7 @@ class BaselineScorer:
     Velocity and archetypes stay missing, and the weights of the other signals make up for them.
     """
 
+    uses_vectors = False
     # Untuned. The OK-Score replaces this scorer.
     weights: Mapping[OKScorePreset, Mapping[SignalName, float]] = {
         "balanced": {"relevance": 0.5, "graph_authority": 0.5},
@@ -326,29 +362,44 @@ class BaselineScorer:
         signals: dict[SignalName, tuple[float, float]] = {
             "relevance": (float(paper.hop), 1 / (1 + paper.hop))
         }
+        explanations: dict[SignalName, str] = {
+            "relevance": f"{paper.hop} {'step' if paper.hop == 1 else 'steps'} from the seeds"
+            if paper.similarity is None
+            else "found by similarity to the seeds",
+            "graph_authority": "citation count unknown",
+        }
         if (count := paper.citation_count) is not None:
             authority = log1p(count) / log1p(most_cited) if most_cited else 0.0
             signals["graph_authority"] = (float(count), authority)
-        available = sum(weights.get(name, 0.0) for name in signals)
+            explanations["graph_authority"] = (
+                f"{count} citations, at most {most_cited} in the graph"
+            )
+        # If only missing signals have a weight, the others share it equally, as in the OK-Score.
+        shares = {name: weights.get(name, 0.0) for name in signals}
+        if not any(shares.values()):
+            shares = dict.fromkeys(signals, 1.0)
+        available = sum(shares.values())
         breakdown: list[ScoreSignalDetail] = []
-        total = 0.0
         for name in cast(tuple[SignalName, ...], get_args(SignalName)):
             raw, normalized = signals.get(name, (None, None))
-            share = 0.0
-            if normalized is not None and available > 0:
-                share = weights.get(name, 0.0) / available
-                total += share * normalized
+            share = shares.get(name, 0.0) / available
             breakdown.append(
                 ScoreSignalDetail(
                     signal=name,
                     available=name in signals,
                     raw=raw,
                     normalized=normalized,
+                    requested_weight=weights.get(name, 0.0),
                     weight_effective=share,
+                    contribution=share * (normalized or 0.0),
+                    explanation=explanations.get(name, "not measured by the baseline"),
                 )
             )
+        # Rounding can push a perfect score slightly above 1.
+        total = min(1.0, fsum(detail.contribution for detail in breakdown))
         return NodeOKScore(
             total=total,
+            display_score=round(5 * total, 2),
             preset=preset,
             active_signals=tuple(detail.signal for detail in breakdown if detail.available),
             missing_signals=tuple(detail.signal for detail in breakdown if not detail.available),
@@ -388,7 +439,7 @@ class GraphExplorePipeline:
         start = perf_counter()
         subgraph = _checked(request, await self._loader.load(request))
         subgraph = await self._expand(request, subgraph)
-        subgraph = replace(subgraph, vectors=await self._load_vectors(subgraph))
+        subgraph = await self._load_vectors(subgraph)
         intents = await self._load_intents(subgraph)
         clustering = await self._engine.cluster(request, subgraph, intents)
         # Loaded after clustering, which must not see them.
@@ -416,7 +467,7 @@ class GraphExplorePipeline:
         return GraphExploreResponse(
             provenance=GraphProvenance(
                 releases=dict(subgraph.releases),
-                embedding_model=clustering.embedding_model,
+                embedding_model=_models(subgraph.embedding_model, clustering.embedding_model),
                 intent_model=intents.model,
                 archetype_model=archetypes.model,
                 naming_model=self._namer.model_id if generated else None,
@@ -451,6 +502,7 @@ class GraphExplorePipeline:
         limit = request.semantic_expansion_limit
         if limit == 0:
             return subgraph
+        known = {paper.id for paper in subgraph.papers}.union(request.seeds)
         try:
             hits = await self._expander.expand(
                 request.seeds,
@@ -458,44 +510,30 @@ class GraphExplorePipeline:
                 year_min=request.expansion_year_min,
                 year_max=request.expansion_year_max,
             )
+            novel = _novel(hits, known, limit)
+            if not novel:
+                return subgraph
+            found = await self._loader.attach(request, subgraph, list(novel))
+            merged = _merged(request, subgraph, found, novel)
         except Exception as error:
             _warn("semantic expansion", error)
             return subgraph
-        known = {paper.id for paper in subgraph.papers}.union(request.seeds)
-        similarity: dict[str, float] = {}
-        for paper, score in sorted(hits, key=lambda hit: (-hit[1], int(hit[0])))[:limit]:
-            if paper not in known:
-                similarity.setdefault(paper, score)
-        fitting = list(similarity)[: request.max_nodes - len(subgraph.papers)]
-        if len(fitting) < len(similarity):
-            subgraph = replace(subgraph, nodes_truncated=True)
-        if not fitting:
-            return subgraph
-        found = await self._loader.attach(request, subgraph, fitting)
-        if not {paper.id for paper in found.papers} <= set(fitting):
-            raise ValueError("the loader attached a paper that is no candidate")
-        papers = (
-            *subgraph.papers,
-            *(replace(p, hop=1, similarity=similarity[p.id]) for p in found.papers),
-        )
-        citations = _drawable(papers, (*subgraph.citations, *found.citations))
-        return replace(
-            subgraph,
-            papers=papers,
-            citations=citations[: request.max_edges],
-            edges_truncated=subgraph.edges_truncated
-            or found.edges_truncated
-            or len(citations) > request.max_edges,
-        )
+        if len(merged.papers) == len(subgraph.papers):
+            return merged
+        return replace(merged, embedding_model=self._expander.model_id or UNKNOWN_MODEL)
 
-    async def _load_vectors(self, subgraph: Subgraph) -> Mapping[CorpusId, Sequence[float]]:
-        if self._vectors is None:
-            return {}
+    async def _load_vectors(self, subgraph: Subgraph) -> Subgraph:
+        if self._vectors is None or not (self._engine.uses_vectors or self._scorer.uses_vectors):
+            return subgraph
         try:
-            return await self._vectors.get_vectors([paper.id for paper in subgraph.papers])
+            vectors = await self._vectors.get_vectors([paper.id for paper in subgraph.papers])
         except Exception as error:
             _warn("vectors", error)
-            return {}
+            return subgraph
+        if not vectors:
+            return subgraph
+        model = _models(subgraph.embedding_model, self._vectors.model_id or UNKNOWN_MODEL)
+        return replace(subgraph, vectors=vectors, embedding_model=model)
 
     async def _load_intents(self, subgraph: Subgraph) -> Intents:
         try:
@@ -520,8 +558,7 @@ class GraphExplorePipeline:
         if not request.include_labels:
             return [[UNNAMED] * len(layer) for layer in layers]
         texts = {
-            p.id: tuple(text for text in (p.title, (p.text or "")[:NAMING_TEXT]) if text)
-            for p in papers
+            p.id: tuple(text for text in (p.title, _excerpt(p.text or "")) if text) for p in papers
         }
         documents = [
             {
@@ -550,7 +587,9 @@ def _source(paper: LoadedPaper) -> DiscoverySource:
 
 def _checked(request: GraphExploreRequest, subgraph: Subgraph) -> Subgraph:
     """Refuse a subgraph beyond the request's limits, and drop citations that cannot be drawn."""
-    if len(subgraph.papers) > request.max_nodes or any(p.hop > request.k for p in subgraph.papers):
+    if len(subgraph.papers) > request.max_nodes or any(
+        not 0 <= paper.hop <= request.k for paper in subgraph.papers
+    ):
         raise ValueError("the loader exceeded the request's node or hop limit")
     if any((paper.hop == 0) != (paper.id in request.seeds) for paper in subgraph.papers):
         raise ValueError("the loader gave hop 0 to a paper that is no seed, or not to a seed")
@@ -558,7 +597,69 @@ def _checked(request: GraphExploreRequest, subgraph: Subgraph) -> Subgraph:
     if len(citations) > request.max_edges:
         raise ValueError("the loader exceeded the request's edge limit")
     papers = tuple(replace(paper, similarity=None) for paper in subgraph.papers)
-    return replace(subgraph, papers=papers, citations=citations)
+    return replace(subgraph, papers=papers, citations=citations, vectors={}, embedding_model=None)
+
+
+def _novel(hits: Iterable[object], known: Collection[str], limit: int) -> dict[str, float]:
+    """Return the most similar papers that the graph lacks, best first, skipping invalid hits."""
+    best: dict[str, float] = {}
+    invalid = 0
+    for hit in hits:
+        try:
+            paper, similarity = _HIT.validate_python(hit)
+        except ValidationError:
+            invalid += 1
+            continue
+        if paper not in known:
+            best[paper] = max(similarity, best.get(paper, similarity))
+    if invalid:
+        logger.warning("graph exploration: skipped %d invalid semantic candidates", invalid)
+    ranked = sorted(best.items(), key=lambda item: (-item[1], int(item[0])))
+    return dict(ranked[:limit])
+
+
+def _merged(
+    request: GraphExploreRequest, subgraph: Subgraph, found: Subgraph, novel: Mapping[str, float]
+) -> Subgraph:
+    """Add the attached papers and citations as far as the request's limits allow."""
+    attached = {paper.id: paper for paper in found.papers}
+    if len(attached) != len(found.papers) or not attached.keys() <= novel.keys():
+        raise ValueError("the loader attached a paper twice or one that is no candidate")
+    added = [
+        replace(attached[paper], hop=1, similarity=similarity)
+        for paper, similarity in novel.items()
+        if paper in attached
+    ]
+    room = request.max_nodes - len(subgraph.papers)
+    if len(added) > room:
+        subgraph = replace(subgraph, nodes_truncated=True)
+        added = added[:room]
+    if not added:
+        return subgraph
+    papers = (*subgraph.papers, *added)
+    citations = _drawable(papers, (*subgraph.citations, *found.citations))
+    return replace(
+        subgraph,
+        papers=papers,
+        citations=citations[: request.max_edges],
+        edges_truncated=subgraph.edges_truncated
+        or found.edges_truncated
+        or len(citations) > request.max_edges,
+    )
+
+
+def _models(*names: str | None) -> str | None:
+    """Join the different models among the names."""
+    found = [part for name in names if name for part in name.split(", ")]
+    return ", ".join(dict.fromkeys(found)) or None
+
+
+def _excerpt(text: str) -> str:
+    """Cut a text at the last whole word that fits, or anywhere if it has no spaces."""
+    if len(text) <= NAMING_TEXT or text[NAMING_TEXT].isspace():
+        return text[:NAMING_TEXT]
+    cut = text[:NAMING_TEXT]
+    return cut.rsplit(maxsplit=1)[0] if any(map(str.isspace, cut)) else cut
 
 
 def _drawable(
@@ -589,7 +690,7 @@ def _layers(
     if not ranked:
         return [], {}
     depths = {len(labels[paper]) for paper in ranked}
-    if len(depths) != 1 or (depth := depths.pop()) > request.layers:
+    if len(depths) != 1 or not 1 <= (depth := depths.pop()) <= request.layers:
         raise ValueError("the cluster engine returned an unexpected number of layers")
     layers: list[list[_Cluster]] = []
     paths: dict[str, tuple[int, ...]] = dict.fromkeys(ranked, ())
@@ -614,6 +715,8 @@ def _edges(
     for citation in subgraph.citations:
         pair = (citation.citing, citation.cited)
         intent = intents.by_citation.get(pair)
+        if intent is not None and not intent.label:
+            intent = None
         edges.append(
             GraphEdge(
                 citing=citation.citing,

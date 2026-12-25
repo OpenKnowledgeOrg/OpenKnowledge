@@ -71,7 +71,7 @@ def _content(match: str) -> tuple[str, str, bool] | None:
     """Return a word's key, its surface and whether it ends a phrase, or None to drop it."""
     word, _, suffix = match.rpartition("-")
     # Read "BERT-based" as BERT, and let no phrase go on after it.
-    cut = bool(word) and suffix.lower() in _BOILERPLATE
+    cut = bool(word) and suffix.lower() == "based"
     if not cut:
         word = match
     key = _fold(word)
@@ -335,6 +335,8 @@ class CachedClusterNamer:
         concurrency: int = 8,
         max_texts: int = 20,
     ) -> None:
+        if not budget > 0 or concurrency < 1 or max_texts < 1:
+            raise ValueError("budget, concurrency and max_texts must be positive")
         self._instant = NullClusterSummarizer()
         # Without a language model there is nothing to wait for.
         self._summarizer = None if isinstance(summarizer, NullClusterSummarizer) else summarizer
@@ -415,7 +417,8 @@ class CachedClusterNamer:
                 except Exception as error:
                     _warn("summarizer", error)
                     return
-            if label.label_source != "llm" or not label.label.strip():
+            label = label.model_copy(update={"label": label.label.strip()})
+            if label.label_source != "llm" or not label.label:
                 return
             labels[key] = label
             try:

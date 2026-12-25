@@ -4,6 +4,7 @@ import asyncio
 import time
 from collections.abc import Awaitable, Callable
 from math import log
+from typing import Any
 
 import pytest
 
@@ -93,6 +94,13 @@ def test_a_hundred_clusters_are_named_quickly() -> None:
     found = extract_ctfidf_keyphrases(documents)
     assert time.process_time() - start < 2  # About 0.1 s of CPU time, with room for a slow machine.
     assert all(f"topic{c}" in " ".join(found[c]) for c in documents)
+
+
+def test_only_the_suffix_based_is_cut_from_a_compound() -> None:
+    found = extract_ctfidf_keyphrases(
+        {0: ["co-author", "self-study", "BERT-based", "multi-method"]}
+    )
+    assert set(found[0]) == {"co-author", "self-study", "BERT", "multi-method"}
 
 
 class Summarizer:
@@ -201,6 +209,27 @@ async def test_a_failed_or_late_label_falls_back_alone(caplog: pytest.LogCapture
     (named,) = await CachedClusterNamer(retry, cache).name([LAYER], allow_llm=True)
     assert len(retry.seen) == 2
     assert {name.label.label_source for name in named.values()} == {"llm"}
+
+
+@pytest.mark.parametrize(
+    "limits", [{"budget": 0}, {"budget": float("nan")}, {"concurrency": 0}, {"max_texts": 0}]
+)
+def test_limits_that_allow_no_label_are_refused(limits: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="must be positive"):
+        CachedClusterNamer(**limits)
+
+
+async def test_a_generated_label_is_stored_without_outer_spaces() -> None:
+    async def padded(cluster: ClusterNamingInput) -> ClusterLabel:
+        return ClusterLabel(label="  Citation intent\n", label_source="llm")
+
+    cache = InMemoryLabelCache()
+    for summarizer in (Summarizer(padded), Summarizer(generated)):
+        # The second summarizer is not asked, so its label comes from the cache.
+        namer = CachedClusterNamer(summarizer, cache)
+        (named,) = await namer.name([{1: LAYER[1]}], allow_llm=True)
+        assert named[1].label.label == "Citation intent"
+    assert not summarizer.seen
 
 
 async def test_a_blank_label_or_broken_cache_does_not_matter() -> None:
