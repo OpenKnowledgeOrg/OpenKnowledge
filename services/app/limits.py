@@ -62,8 +62,8 @@ SEARCH = Work(
     slots_per_client=2,
     # Outlasts most searches, so a short burst waits for its turn.
     wait_seconds=5,
-    # Three fewer than the others, which exports take.
-    waiting=13,
+    # Four fewer than the others: three for exports and one for a resolve request that waits.
+    waiting=12,
 )
 # Receiving a search. A slow sender holds one of these slots and never one for searching, and
 # broken bodies count too. One client gets few, but a few clients can take all of them.
