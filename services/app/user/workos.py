@@ -11,6 +11,7 @@ from workos import AsyncWorkOSClient, BadRequestError, NotFoundError
 # The package does not export it, although it documents these errors.
 from workos._errors import AuthenticationFlowError  # pyright: ignore[reportPrivateUsage]
 
+from openknowledge_contracts.api import LoginRequest
 from services.app.limits import RENEWAL, SIGN_OUT, Limiter
 from services.app.settings import Settings
 from services.app.user.identity import ATTEMPT_SECONDS, Attempt, Grant
@@ -61,13 +62,14 @@ def _signed_out() -> Problem:
     return Problem(401, "signed_out")
 
 
-def _grant(answer: _Answer, claims: _Claims) -> Grant:
+def _grant(answer: _Answer, claims: _Claims, *, remember: bool) -> Grant:
     return Grant(
         subject=claims.sub,
         sid=claims.sid,
         expires=claims.exp,
         access_token=answer.access_token,
         refresh_token=answer.refresh_token,
+        remember=remember,
     )
 
 
@@ -93,29 +95,30 @@ class WorkOS:
     async def close(self) -> None:
         await self._http.aclose()
 
-    async def begin(self, screen: str, invitation_token: str | None) -> tuple[str, Attempt]:
+    async def begin(self, query: LoginRequest) -> tuple[str, Attempt]:
         """Return the address of the sign-in page and what has to come back from there."""
         started = await self._users.get_authorization_url_with_pkce(
             redirect_uri=self._origin + "api/v1/auth/callback",
             provider="authkit",
-            screen_hint=screen,
-            invitation_token=invitation_token,
+            screen_hint=query.screen,
+            invitation_token=query.invitation_token,
         )
         attempt = Attempt(
             state=started["state"],
             verifier=started["code_verifier"],
             expires=int(time()) + ATTEMPT_SECONDS,
+            remember=query.remember,
         )
         return started["url"], attempt
 
-    async def exchange(self, code: str, verifier: str) -> Grant:
+    async def exchange(self, code: str, attempt: Attempt) -> Grant:
         answer = await self._authenticate(
-            self._users.authenticate_with_code_pkce(code=code, code_verifier=verifier)
+            self._users.authenticate_with_code_pkce(code=code, code_verifier=attempt.verifier)
         )
         claims = await self._verify(answer.access_token)
         if claims.sub != answer.user.id or not answer.user.email_verified:
             raise _signed_out()
-        return _grant(answer, claims)
+        return _grant(answer, claims, remember=attempt.remember)
 
     async def check(self, grant: Grant) -> None:
         await self._verify(grant.access_token)
@@ -138,7 +141,7 @@ class WorkOS:
             raise Problem(503, "upstream_unavailable") from None
         if (claims.sub, claims.sid) != (grant.subject, grant.sid):
             raise _signed_out()
-        return _grant(answer, claims)
+        return _grant(answer, claims, remember=grant.remember)
 
     async def end(self, grant: Grant) -> bool:
         """Return False if WorkOS does not know the session, for example after deleting the user.

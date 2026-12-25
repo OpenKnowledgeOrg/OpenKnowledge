@@ -177,7 +177,7 @@ class Sessions:
             return _RETRY
         try:
             async with self._checking(request, SIGN_INS, client):
-                grant = await hosted.workos.exchange(code, attempt.verifier)
+                grant = await hosted.workos.exchange(code, attempt)
                 account = await hosted.accounts.sign_in(grant)
                 if account is None:
                     # WorkOS missed the sign-out and goes on with that session. Its own page ends
@@ -268,7 +268,7 @@ class Sessions:
                 )
                 self.cookies.keep(request, grant)
                 return RedirectResponse(_HOME, 303)
-            url, attempt = await self._hosted.workos.begin(query.screen, query.invitation_token)
+            url, attempt = await self._hosted.workos.begin(query)
             response = RedirectResponse(url, 303)
             self.cookies.begin(response, attempt)
             return response

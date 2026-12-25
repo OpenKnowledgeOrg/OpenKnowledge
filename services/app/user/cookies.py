@@ -66,7 +66,7 @@ class Cookies:
         value = seal_data(grant.model_dump(), self._key)
         if len(self.session) + len(value) > _MAX_BYTES:
             raise CookieTooLarge
-        request.state.session_cookie = value
+        request.state.session_cookie = value, _SESSION_SECONDS if grant.remember else None
 
     def drop(self, request: Request) -> None:
         request.state.session_cookie = None
@@ -78,14 +78,15 @@ class Cookies:
     async def middleware(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         response = await call_next(request)
         if hasattr(request.state, "session_cookie"):
-            value: str | None = request.state.session_cookie
-            if value is None:
+            kept: tuple[str, int | None] | None = request.state.session_cookie
+            if kept is None:
                 self.clear(response, self.session)
             else:
-                self._set(response, self.session, value, _SESSION_SECONDS)
+                self._set(response, self.session, *kept)
         return response
 
-    def _set(self, response: Response, name: str, value: str, seconds: int) -> None:
+    def _set(self, response: Response, name: str, value: str, seconds: int | None) -> None:
+        """Without seconds, the cookie ends with the browser."""
         response.set_cookie(
             name, value, max_age=seconds, secure=self._secure, httponly=True, samesite="lax"
         )
