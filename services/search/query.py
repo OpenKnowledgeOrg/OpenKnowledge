@@ -149,7 +149,8 @@ if (params.citation) {
     if (d.publicationtypes instanceof List) {
         for (def t : d.publicationtypes) {
             if (types.size() >= 16) break;
-            if (t instanceof String && t.length() <= 64) types.add(t);
+            String kept = given(t);
+            if (kept != null && kept.length() <= 64) types.add(kept);
         }
     }
     def journal = d.journal instanceof Map ? d.journal : [:];

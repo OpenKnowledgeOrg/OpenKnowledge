@@ -4,6 +4,7 @@ from cryptography.fernet import Fernet
 from pydantic import AfterValidator, Field, SecretStr, model_validator
 
 from openknowledge_contracts.api import LoginMode
+from openknowledge_contracts.library import MAX_FOLDERS, MAX_SAVED_PAPERS, MAX_SAVED_SEARCHES
 from services.http import Origin, Token
 from services.service_auth import CallerSettings
 
@@ -37,6 +38,10 @@ class Settings(CallerSettings):
     )
     ok_database_user: str | None = Field(default=None, min_length=1)
     ok_database_name: str = Field(default="openknowledge", min_length=1)
+    # Most items of each kind in one account's library.
+    ok_library_papers: int = Field(default=5_000, ge=1, le=MAX_SAVED_PAPERS)
+    ok_library_folders: int = Field(default=100, ge=1, le=MAX_FOLDERS)
+    ok_library_searches: int = Field(default=100, ge=1, le=MAX_SAVED_SEARCHES)
     # Needs the table of migration 00005, so it stays off until that has run.
     ok_feedback: bool = False
 

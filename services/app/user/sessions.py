@@ -67,13 +67,13 @@ class Sessions:
         self._config = config
         self._limiter = limiter
         self._hosted: _Hosted | None = None
-        # Shared with feedback. Accounts closes it.
-        self.database: AsyncEngine | None = None
+        # Shared with the library and feedback. None in dev, which has no database.
+        self.engine: AsyncEngine | None = None
         if config.ok_app_mode == "workos":
             workos = WorkOS(config, limiter)
             sql = CloudSQL(config)
-            self.database = pool(connect or sql.connect)
-            accounts = Accounts(self.database, workos.issuer)
+            self.engine = pool(connect or sql.connect)
+            accounts = Accounts(self.engine, workos.issuer)
             self._hosted = _Hosted(workos, accounts, sql)
         key = config.ok_cookie_key or SecretStr(Fernet.generate_key().decode())
         self.cookies = Cookies(key, secure=config.ok_app_mode != "dev")
@@ -154,6 +154,23 @@ class Sessions:
             if problem.status == 401:
                 self.cookies.drop(request)
             raise
+
+    def grant(self, request: Request, *, change: bool) -> Grant:
+        """The session of a request, read without a call. A change must come from our own page."""
+        return self._grant_to_change(request) if change else self._grant(request)
+
+    def latest(self, request: Request, grant: Grant) -> Grant:
+        """The session after a renewal earlier in this request. A refresh token works once."""
+        return self.cookies.kept(request) or grant
+
+    @asynccontextmanager
+    async def account(self, request: Request, grant: Grant) -> AsyncGenerator[Account]:
+        """The checked account. The block shares the check's place and time.
+
+        A Problem from the block passes, but a 429 or 503 becomes accounts_unavailable.
+        """
+        async with self._account(request, grant) as account:
+            yield account
 
     async def require_account(self, request: Request) -> None:
         async with self._account(request, self._grant(request)):

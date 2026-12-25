@@ -57,7 +57,8 @@ OK_APP_MODE=dev uv run --locked --only-group services --only-group app uvicorn s
 
 Dev requires direct loopback HTTP with a matching numeric host and port. Do not proxy or
 tunnel it. Leave app origin, WorkOS, cookie and database settings unset. **Dev login** always uses
-the same built-in account without a database, and a restart signs you out. Search is optional and
+the same built-in account without a database, and a restart signs you out. Without a database, the
+library under `/api/v1/library` answers `503 library_unavailable`. Search is optional and
 must use a loopback IP in this mode. Keep proxy header handling disabled for dev.
 
 For `OK_APP_MODE=workos`, set `OK_APP_ORIGIN` to the external HTTPS origin and
@@ -89,7 +90,8 @@ token runs out.
 | `503 accounts_unavailable` | WorkOS or Postgres cannot answer, WorkOS sent an unusable token, or there are too many [account requests](#limits). The cookie stays |
 
 `GET /api/v1/session` always answers and calls it `unavailable` in the last case. The log names the
-kind of error, and for a sign-in the account ID, but never an address, token or WorkOS ID.
+kind of error, and for a sign-in or a full library the account ID, but never an address, token or
+WorkOS ID.
 If WorkOS renews a session but its new access token is unusable, the cookie keeps the new refresh
 token and the next request renews again.
 
@@ -123,7 +125,8 @@ connects on the first use and starts without a database. An account check ends a
 If the connection breaks at that moment, giving it up can take 4.5 seconds more.
 
 The first sign-in creates the account. It holds the ID of the WorkOS user and a few dates. Names and
-addresses stay in WorkOS. A sign-in whose address WorkOS has not verified is refused.
+addresses stay in WorkOS. The account's library, with its saved papers, notes, folders and saved
+searches, is deleted with it. A sign-in whose address WorkOS has not verified is refused.
 
 The schema is in `migrations/postgres`, for [goose](https://github.com/pressly/goose). Before the
 first migration, run this once as `postgres` in the database:
@@ -177,8 +180,10 @@ invitation. The team manages people in the WorkOS dashboard, in the environment 
   DELETE FROM app.accounts WHERE subject = 'user_...'; -- the user ID in WorkOS
   ```
 
-The row holds the WorkOS ID and a few dates, but no name or address. Somebody who was removed and is
-invited again gets a new, empty account.
+The row holds the WorkOS ID and a few dates, but no name or address. It also holds the person's
+library: saved papers, notes, folders and saved searches, also for somebody in the user study whose
+row stays until the study ends. Deleting the row deletes the library with it. Somebody who was
+removed and is invited again gets a new, empty account.
 
 ### Feedback
 
@@ -239,15 +244,25 @@ queue, which only limits at the public edge can prevent.
 Receiving a search body has its own slots, so slow senders never take search slots. Cloudflare
 documents only the `Full` mode of [Request Body Buffering](https://developers.cloudflare.com/rules/configuration-rules/settings/#request-body-buffering)
 as holding a request back until its body is complete, and that is not the default. Searches and
-paper pages together run or wait with at most 25 requests per client, 48 for two clients and 64
-in total. With at most 30 account requests and 4 for feedback that makes 98, which fit into a
-Cloud Run concurrency of 100.
+paper pages together run or wait with at most 25 requests per client, 45 for two clients and 57
+in total. With at most 30 account requests, 6 library bodies, 3 exports and 4 for feedback that
+makes 100, the Cloud Run concurrency. Not counted are the first part of a sign-out, which writes to
+Postgres, a request in the moment between two of its places, such as a library change whose body
+has arrived and that now asks for the place of its check, and a download cut off while its client
+stops reading. Requests beyond the places are answered at once.
 
 Account requests have places of their own, separate for each thing they wait for, so a WorkOS that
 hangs or a flood of callbacks does not take the places of people whose access token is still valid.
 A new instance is the exception: it needs the signing keys from WorkOS before its first check. A
-request uses one kind of place only, and together they never take more than 30 places of the instance,
-apart from logouts that are writing to Postgres.
+request uses one kind of place at a time, and together they never take more than 30 places of the
+instance, apart from logouts that are writing to Postgres. A library request reads and writes
+Postgres in the place of its check. Saving a paper looks it up first in the place of a paper page,
+and a body is received in places of its own, so a slow sender holds no check: 4 for changes, 2 of
+them running, and 2 running for filters and the question which results are saved, which never wait.
+The instance shares them, and one person takes at most one running and one waiting. One account
+saves one paper at a time, counted per account and not per address. Every change is committed
+before its answer, and the web client sends each person's changes one after the other, repeating
+them after a `429` or a lost answer.
 
 | Kind | Run | Wait | Counted per |
 | --- | --- | --- | --- |
@@ -256,10 +271,25 @@ apart from logouts that are writing to Postgres.
 | Sign-in callbacks | 4 | 4 | client address |
 
 One session can cause 20 renewals at once and then 10 a minute, and apart from these 5 calls that end
-it at WorkOS. Beyond these limits a check answers `503 accounts_unavailable` instead of `429`, a
+it at WorkOS. Beyond these limits a check answers `503 accounts_unavailable` instead of `429`, except in a
+library request, which gets `429` so that the web client sends it again later. A
 logout skips WorkOS but still ends the session here, and a callback ends in
 `/?sign_in=unavailable`. Many addresses together can still keep others from signing in, which only
 limits at the public edge can prevent.
+
+Each library holds at most `OK_LIBRARY_PAPERS` papers (5000, up to 10000), `OK_LIBRARY_FOLDERS`
+folders and `OK_LIBRARY_SEARCHES` saved searches (100 each, up to 200). Beyond that a change answers
+`409 limit_reached`, and the log shows a warning with the kind that is full and the account ID. A
+filter of saved papers can hold words of a note, so it is sent in a request body: Cloud Run's request
+log keeps the whole URL.
+
+An export is built in memory, 20 saved papers at a time with a short query each, and sent whole with
+its length, so that a download cut off shows as failed. Three exports may be in memory at once, one
+per person, and a fourth answers `429` at once. They are built one after the other. A file over
+24 MiB answers `422 export_too_large` and a warning with the account ID: Cloud Run sends at most
+32 MiB in an answer of known length. One folder at a time or no notes make it smaller. Building may
+take 20 seconds, then `503 export_timeout`, and sending 40, after which the download is cut off and
+its place is free: Cloud Run ends the request after 60.
 
 The limits also apply to signed-in and dev use. Every `429` carries `Retry-After` in
 seconds. A request keeps its slot until the search service has answered or timed out. That service
