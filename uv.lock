@@ -55,7 +55,7 @@ dev = [
     { name = "import-linter", specifier = ">=2.17,<3" },
     { name = "openknowledge-contracts", editable = "packages/contracts" },
     { name = "openknowledge-pipelines", editable = "pipelines" },
-    { name = "pyarrow-stubs", specifier = ">=26.0.1.20261216,<27" },
+    { name = "pyarrow-stubs", specifier = ">=26.0.1.20261221,<27" },
     { name = "pybtex", specifier = ">=0.25,<0.26" },
     { name = "pydantic-settings", specifier = ">=2,<3" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.15.1,<3" },
@@ -2513,7 +2513,7 @@ encoder-cpu = [
     { name = "nvidia-ml-py" },
     { name = "safetensors" },
     { name = "tokenizers" },
-    { name = "torch", version = "2.14.1", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "(python_full_version < '3.13' or platform_python_implementation != 'PyPy') and sys_platform == 'darwin' and extra == 'extra-22-openknowledge-adapters-encoder-cpu' or extra == 'extra-22-openknowledge-adapters-encoder-cpu' and extra == 'extra-22-openknowledge-adapters-encoder-gpu'" },
+    { name = "torch", version = "2.14.1", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "(python_full_version < '3.13' and sys_platform == 'darwin' and extra == 'extra-22-openknowledge-adapters-encoder-cpu') or (platform_python_implementation != 'PyPy' and sys_platform == 'darwin' and extra == 'extra-22-openknowledge-adapters-encoder-cpu') or (extra == 'extra-22-openknowledge-adapters-encoder-cpu' and extra == 'extra-22-openknowledge-adapters-encoder-gpu')" },
     { name = "torch", version = "2.14.1+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "(python_full_version >= '3.13' and platform_python_implementation == 'PyPy' and extra == 'extra-22-openknowledge-adapters-encoder-cpu') or (sys_platform != 'darwin' and extra == 'extra-22-openknowledge-adapters-encoder-cpu') or (extra == 'extra-22-openknowledge-adapters-encoder-cpu' and extra == 'extra-22-openknowledge-adapters-encoder-gpu')" },
     { name = "transformers" },
 ]
@@ -3091,14 +3091,14 @@ wheels = [
 
 [[package]]
 name = "pyarrow-stubs"
-version = "26.0.1.20261216"
+version = "26.0.1.20261221"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pyarrow" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/df/01/28685accd893329c37bf15d4b9051c8811ce2440625567893aca78d30c28/pyarrow_stubs-26.0.1.20261216.tar.gz", hash = "sha256:68ca5f68514014f8f6812e293682d57635371335054c7105bc3dcc39a30130cd", size = 379497, upload-time = "2026-12-16T05:57:05.421Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/6f/e7/fbbfa6e00c964cb467e6bb6772b1a320658bfadbae6673b0b53e5507627e/pyarrow_stubs-26.0.1.20261221.tar.gz", hash = "sha256:ac843ab21b0d38d3e7c463710cae5bc43a40222d9789c5a649845ada02495f52", size = 379829, upload-time = "2026-12-21T02:36:26.356Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/fb/14/07bad3aca13521c710c02443dbf10b7d7fbbde6680a0e6d68b8e2d2888cb/pyarrow_stubs-26.0.1.20261216-py3-none-any.whl", hash = "sha256:dcdb437a3f012472c62fb902da229ee08a30b3ef008fd018a48e2408fd5016f4", size = 247062, upload-time = "2026-12-16T05:57:04.055Z" },
+    { url = "https://files.pythonhosted.org/packages/ea/5d/4429ef69e05c332822ecbb92bf9b3a7303c266dcc23d33f7659ae3888df7/pyarrow_stubs-26.0.1.20261221-py3-none-any.whl", hash = "sha256:f915ce9e2ee9ed6f8fb5d8af51c613688a8ab1c25b01db9f73044a4edf21440c", size = 247073, upload-time = "2026-12-21T02:36:24.608Z" },
 ]
 
 [[package]]
@@ -4140,13 +4140,13 @@ resolution-markers = [
     "python_full_version < '3.13' and sys_platform == 'darwin'",
 ]
 dependencies = [
-    { name = "filelock", marker = "(python_full_version < '3.13' or platform_python_implementation != 'PyPy') and sys_platform == 'darwin'" },
-    { name = "fsspec", marker = "(python_full_version < '3.13' or platform_python_implementation != 'PyPy') and sys_platform == 'darwin'" },
-    { name = "jinja2", marker = "(python_full_version < '3.13' or platform_python_implementation != 'PyPy') and sys_platform == 'darwin'" },
-    { name = "networkx", marker = "(python_full_version < '3.13' or platform_python_implementation != 'PyPy') and sys_platform == 'darwin'" },
-    { name = "setuptools", marker = "(python_full_version < '3.13' or platform_python_implementation != 'PyPy') and sys_platform == 'darwin'" },
-    { name = "sympy", marker = "(python_full_version < '3.13' or platform_python_implementation != 'PyPy') and sys_platform == 'darwin'" },
-    { name = "typing-extensions", marker = "(python_full_version < '3.13' or platform_python_implementation != 'PyPy') and sys_platform == 'darwin'" },
+    { name = "filelock", marker = "(python_full_version < '3.13' and sys_platform == 'darwin') or (platform_python_implementation != 'PyPy' and sys_platform == 'darwin')" },
+    { name = "fsspec", marker = "(python_full_version < '3.13' and sys_platform == 'darwin') or (platform_python_implementation != 'PyPy' and sys_platform == 'darwin')" },
+    { name = "jinja2", marker = "(python_full_version < '3.13' and sys_platform == 'darwin') or (platform_python_implementation != 'PyPy' and sys_platform == 'darwin')" },
+    { name = "networkx", marker = "(python_full_version < '3.13' and sys_platform == 'darwin') or (platform_python_implementation != 'PyPy' and sys_platform == 'darwin')" },
+    { name = "setuptools", marker = "(python_full_version < '3.13' and sys_platform == 'darwin') or (platform_python_implementation != 'PyPy' and sys_platform == 'darwin')" },
+    { name = "sympy", marker = "(python_full_version < '3.13' and sys_platform == 'darwin') or (platform_python_implementation != 'PyPy' and sys_platform == 'darwin')" },
+    { name = "typing-extensions", marker = "(python_full_version < '3.13' and sys_platform == 'darwin') or (platform_python_implementation != 'PyPy' and sys_platform == 'darwin')" },
 ]
 wheels = [
     { url = "https://download-r2.pytorch.org/whl/cpu/torch-2.14.1-cp312-cp312-macosx_14_0_arm64.whl", hash = "sha256:9cf3082d25560efb1eef921871595227c0cf305abb7761ca45b6b988ef6cdd45", upload-time = "2026-09-30T19:50:32Z" },
@@ -4221,7 +4221,7 @@ resolution-markers = [
 ]
 dependencies = [
     { name = "cuda-bindings", marker = "python_full_version < '3.15' and sys_platform == 'linux'" },
-    { name = "cuda-toolkit", extra = ["cublas", "cudart", "cufft", "cufile", "cupti", "curand", "cusolver", "cusparse", "nvrtc", "nvtx"], marker = "(sys_platform == 'linux' or extra == 'extra-22-openknowledge-adapters-encoder-cpu') and extra == 'extra-22-openknowledge-adapters-encoder-gpu'" },
+    { name = "cuda-toolkit", extra = ["cublas", "cudart", "cufft", "cufile", "cupti", "curand", "cusolver", "cusparse", "nvrtc", "nvtx"], marker = "(sys_platform == 'linux' and extra == 'extra-22-openknowledge-adapters-encoder-gpu') or (extra == 'extra-22-openknowledge-adapters-encoder-cpu' and extra == 'extra-22-openknowledge-adapters-encoder-gpu')" },
     { name = "filelock" },
     { name = "fsspec" },
     { name = "jinja2" },

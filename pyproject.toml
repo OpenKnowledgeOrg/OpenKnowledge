@@ -49,7 +49,7 @@ dev = [
     { include-group = "app" },
     "openknowledge-pipelines",
     "import-linter>=2.17,<3",
-    "pyarrow-stubs>=26.0.1.20261216,<27",
+    "pyarrow-stubs>=26.0.1.20261221,<27",
     "pyright[nodejs]>=1.1.414,<1.2",
     # Reads library exports back, as BibTeX would.
     "pybtex>=0.25,<0.26",
