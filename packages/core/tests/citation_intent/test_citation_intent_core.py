@@ -426,3 +426,4 @@ async def test_parquet_and_jsonl_io_roundtrip(tmp_path: Path) -> None:
     assert jsonl_rows[1]["status"] == "context_unavailable"
     for row in (*pq_rows, *jsonl_rows):
         assert (row["manifest_sha256"], row["weights_sha256"]) == ("2" * 64, "1" * 64)
+        assert row["approved"] is False
