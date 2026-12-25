@@ -20,6 +20,7 @@ from openknowledge_core.citation_intent import (
     ROLES_7,
     CitationIntentScoringService,
     DecodeRule,
+    PackageInvalid,
     PackageManifest,
     SentenceTargets,
     VerifiedPackage,
@@ -297,6 +298,34 @@ def test_cli_handles_missing_context_fields_and_output_oserror(
     assert isinstance(res_err.exception, SystemExit)
     assert res_err.exit_code == 1
     assert "Traceback" not in res_err.output
+
+
+@pytest.mark.parametrize("flag", [[], ["--allow-unapproved"]])
+def test_only_the_flag_lets_an_unapproved_package_through(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: list[str]
+) -> None:
+    pytest.importorskip("torch")
+    from openknowledge_adapters import citation_intent
+
+    seen: list[bool] = []
+
+    @asynccontextmanager
+    async def connect(
+        config: citation_intent.CitationIntentAdapterConfig,
+    ) -> AsyncGenerator[object, None]:
+        seen.append(config.allow_unapproved)
+        raise PackageInvalid("stop here")
+        yield
+
+    monkeypatch.setattr(citation_intent, "connect", connect)
+    # The environment alone must not switch the check off.
+    monkeypatch.setenv("OKP_CITATION_INTENT_ALLOW_UNAPPROVED", "true")
+    source = tmp_path / "in.jsonl"
+    source.write_text(json.dumps({"citing_id": 1, "cited_id": 2}) + "\n", encoding="utf-8")
+    paths = ["--package", tmp_path, "--input", source, "--output", tmp_path / "out.jsonl"]
+    result = CliRunner().invoke(cli.main, ["citation-intent", "score", *map(str, paths), *flag])
+    assert "stop here" in result.output
+    assert seen == [bool(flag)]
 
 
 async def test_bootstrap_reraises_non_encoder_import_error(

@@ -40,7 +40,7 @@ def group_mentions(
             statuses.append("context_unavailable")
             continue
         assert text is not None
-        if not (0 <= start < end <= len(text)):
+        if not (0 <= start < end <= len(text)) or text[start:end].isspace():
             statuses.append("invalid_span")
             continue
         statuses.append("ok")

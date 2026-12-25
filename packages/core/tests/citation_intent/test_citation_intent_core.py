@@ -212,9 +212,10 @@ def test_group_mentions_deduplicates_shared_markers_and_flags_bad_spans() -> Non
         CitationMentionInput(citing_id=1, cited_id=12, text=text, char_start=30, char_end=33),
         CitationMentionInput(citing_id=1, cited_id=13, text=None, char_start=0, char_end=3),
         CitationMentionInput(citing_id=1, cited_id=14, text=text, char_start=5, char_end=99),
+        CitationMentionInput(citing_id=1, cited_id=15, text=text, char_start=12, char_end=13),
     ]
     statuses, sentences, target_rows = group_mentions(mentions)
-    assert statuses == ["ok", "ok", "ok", "context_unavailable", "invalid_span"]
+    assert statuses == ["ok", "ok", "ok", "context_unavailable"] + ["invalid_span"] * 2
     assert len(sentences) == 1
     assert sentences[0].spans == ((7, 12), (30, 33))
     assert target_rows == [[0, 1], [2]]

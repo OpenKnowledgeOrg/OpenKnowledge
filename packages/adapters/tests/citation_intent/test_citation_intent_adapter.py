@@ -8,7 +8,10 @@ from typing import Any, cast
 import numpy as np
 import pytest
 import torch
-from safetensors.torch import save_file  # pyright: ignore[reportUnknownVariableType]
+from safetensors.torch import (
+    load_file,  # pyright: ignore[reportUnknownVariableType]
+    save_file,  # pyright: ignore[reportUnknownVariableType]
+)
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
@@ -20,6 +23,7 @@ from openknowledge_adapters.citation_intent import (
     PackagedCitationIntentScorer,
     connect,
 )
+from openknowledge_adapters.citation_intent import scorer as scorer_module
 from openknowledge_adapters.citation_intent.arch import build_architecture
 from openknowledge_adapters.citation_intent.config import DeviceChoice
 from openknowledge_core.citation_intent import (
@@ -287,6 +291,20 @@ async def test_only_the_approved_manifest_loads_without_opting_out(
     (pkg / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
     with pytest.raises(PackageInvalid, match="not the approved"):
         PackagedCitationIntentScorer(strict)
+
+
+def test_weights_replaced_while_loading_are_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pkg = _build_synthetic_package(tmp_path / "pkg")
+
+    def replace_then_load(path: str) -> dict[str, torch.Tensor]:
+        save_file({k: v + 1 for k, v in load_file(path).items()}, path)
+        return load_file(path)
+
+    monkeypatch.setattr(scorer_module, "load_file", replace_then_load)
+    with pytest.raises(PackageInvalid, match="does not match its checksum"):
+        PackagedCitationIntentScorer(_config(package_dir=pkg))
 
 
 async def test_exact_fit_with_special_tokens_is_not_truncated(tmp_path: Path) -> None:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -152,11 +151,16 @@ def _id_array(values: Sequence[str | int | None]) -> pa.Array[Any]:
     return pa.array([None if v is None else str(v) for v in values], type=pa.string())
 
 
+def _partial(path: Path) -> Path:
+    return path.with_name(path.name + ".partial")
+
+
 def check_output_writable(path: Path) -> None:
     """Raise ``OSError`` now rather than after a long run if ``path`` cannot be written."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryFile(dir=path.parent):
-        pass
+    partial = _partial(path)
+    partial.open("wb").close()
+    partial.unlink()
 
 
 def write_scores_file(
@@ -165,7 +169,7 @@ def write_scores_file(
     """Atomically write scored mentions to Parquet or JSONL."""
     kind = file_kind(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_name(path.name + ".partial")
+    partial = _partial(path)
 
     if kind == "jsonl":
         with partial.open("w", encoding="utf-8") as dest:
