@@ -15,8 +15,17 @@ from openknowledge_contracts.api import (
     SearchRequest,
     SearchResponse,
 )
+from openknowledge_contracts.resolve import MAX_RESOLVE_BODY, ResolveRequest, ResolveResponse
 from services.app.ingress import Client, identify, require_origin
-from services.app.limits import DETAIL, SEARCH, SEARCH_BODY, UPSTREAM_SECONDS, Limiter
+from services.app.limits import (
+    DETAIL,
+    RESOLVE,
+    RESOLVING,
+    SEARCH,
+    SEARCH_BODY,
+    UPSTREAM_SECONDS,
+    Limiter,
+)
 from services.app.settings import Settings
 from services.app.user.sessions import Sessions
 from services.http import Problem, connected, fetch, read_json
@@ -58,6 +67,10 @@ def _without_text[T: Paper](paper: T) -> T:
     return type(paper).model_validate({**paper.model_dump(include=_METADATA), **_NO_TEXT})
 
 
+# The one client of RESOLVING, so that its place counts for all clients together.
+_EVERYONE = object()
+
+
 def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
     # A dependency, so that it runs before the parameters are validated.
     async def admitted(request: Request) -> Client:
@@ -74,7 +87,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
         return _without_text(paper) if hidden else paper
 
     async def read[T: BaseModel](
-        request: Request, path: str, model: type[T], query: SearchRequest | None = None
+        request: Request, path: str, model: type[T], query: BaseModel | None = None
     ) -> T:
         if not config.ok_search_url:
             raise Problem(503, "upstream_unavailable")
@@ -124,5 +137,27 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
         if result.data.id != paper_id:
             raise Problem(503, "upstream_unavailable")
         return visible(result.data)
+
+    @router.post("/papers/resolve")
+    async def resolve(
+        request: Request, client: Annotated[Client, Depends(admitted)]
+    ) -> ResolveResponse:
+        if request.url.query:
+            raise Problem(400, "invalid_parameter")
+        limiter.spend(client, RESOLVE)
+        async with limiter.admit(client, SEARCH_BODY):
+            found = await read_json(request, ResolveRequest, limit=MAX_RESOLVE_BODY)
+        # Takes the place of a search, which shares the slots of the search service.
+        async with (
+            connected(request),
+            limiter.hold(_EVERYONE, RESOLVING),
+            limiter.hold(client, SEARCH),
+        ):
+            result = await read(request, "papers/resolve", ResolveResponse, found)
+        if len(result.data) != len(found.references):
+            raise Problem(503, "upstream_unavailable")
+        for resolution in result.data:
+            resolution.papers = [visible(paper) for paper in resolution.papers]
+        return result
 
     return router

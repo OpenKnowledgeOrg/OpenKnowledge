@@ -3,9 +3,10 @@
 Build from the repository root with `docker build -f services/alpha.Dockerfile --target search .`
 or use `--target app` for the web API.
 Only grant read access to the papers alias. Use `POST /v1/papers` with a JSON search request,
-`GET /v1/papers/{id}` for details and `POST /v1/papers/batch` with `{"ids": [...]}` for up to 10
-papers with what a reference needs. A reference keeps the first `OK_CITED_AUTHORS` authors, 50 by
-default and at most 100. Requests require service authentication. Keep
+`GET /v1/papers/{id}` for details, `POST /v1/papers/batch` with `{"ids": [...]}` for up to 10
+papers with what a reference needs, and `POST /v1/papers/resolve` to match references. A reference
+keeps the first `OK_CITED_AUTHORS` authors, 50 by default and at most 100. Requests require service
+authentication. Keep
 credentials separate from user sessions and never enable URL or request-body logging.
 
 ## Private search
@@ -244,6 +245,20 @@ stops first, after `READ_SECONDS`, and closing its connection cancels the work i
 the browser leaves earlier, the request gives up its slot or its place in the queue, and the app,
 the search service and OpenSearch stop in turn. The limits count within one process, so they need
 the single instance and worker described above.
+
+`POST /api/v1/papers/resolve` matches up to 25 references (DOI, arXiv ID, title, first author,
+year) with one small search each, two at a time, each looking at ten hits with no rescoring and
+stopping after 3 seconds. It follows the rules of search: who may call it, which text is shown, its
+body slots and its search places. Only one resolve request of all clients at a time takes or waits for
+a search place; another gets `429` with `Retry-After` at once, so lists leave the other places to
+searches and OpenSearch runs at most one search more than the search service has slots. A reference
+whose search fails or runs out of time is answered as `not_checked`, never as not found, and the
+request fails only if none could be checked. Its own rate, `RESOLVE`, takes a list of 300 references,
+sent as 12 requests one after another, within its burst; a longer list waits for `Retry-After`. A
+title alone never matches: the year and first author must agree, no other paper may have that title
+and year, and no DOI or arXiv ID of the reference may differ from the paper's. Anything less is
+uncertain, with up to three papers it may be. The search, unlike this comparison, does not ignore
+accents.
 
 A search has `READ_SECONDS` in total. If it finds nothing or notices a likely misspelling, it looks
 once more in the time left, on the same slot. If that second search fails or has too little time, the

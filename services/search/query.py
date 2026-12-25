@@ -336,3 +336,8 @@ def _projection(*, detail: bool, citation: bool, authors: int) -> dict[str, Json
         "_source": False,
         "script_fields": {"paper": {"script": {"source": _PROJECT, "params": params}}},
     }
+
+
+def paper_fields() -> JsonValue:
+    """The script fields of a search page's paper, for other lookups."""
+    return _projection(detail=False, citation=False, authors=MAX_CITED_AUTHORS)["script_fields"]

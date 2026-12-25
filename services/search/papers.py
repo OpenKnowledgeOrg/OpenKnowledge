@@ -27,8 +27,15 @@ from openknowledge_contracts.api import (
     SearchRequest,
     SearchResponse,
 )
+from openknowledge_contracts.resolve import (
+    MAX_RESOLVE_BODY,
+    Reference,
+    ResolveRequest,
+    ResolveResponse,
+)
 from openknowledge_contracts.search.papers import PAPERS
 from services.http import Origin, Problem, RateLimited, connected, fetch, read_json
+from services.search import resolve
 from services.search.query import build_lookup, build_query, is_title
 from services.search.result import Reply, excerpt
 from services.service_auth import CallerSettings, require_caller
@@ -39,6 +46,8 @@ _STORE_SHARE = 0.8
 _SHORTEST_SECONDS = 2
 # Kept back from a second search, to still answer with what the first one found.
 _FALLBACK_SECONDS = 0.5
+# One search of a reference list, so that a slow one leaves time for the others.
+_RESOLVE_SECONDS = 3
 # If a browser leaves, the app gives its slot to the next search at once, but the one here is free
 # only when the disconnect arrives.
 _HANDOVER_SECONDS = 1
@@ -229,5 +238,37 @@ def routes(config: Settings) -> APIRouter:
             return PaperBatch(data=reply.found(lookup.ids))
         except ValidationError:
             raise Problem(503, "upstream_unavailable") from None
+
+    @router.post("/papers/resolve")
+    async def resolve_papers(request: Request) -> ResolveResponse:
+        found = await read_json(request, ResolveRequest, limit=MAX_RESOLVE_BODY)
+        auth = store_auth()
+        loop = asyncio.get_running_loop()
+        # Leaves time to answer with what was checked, and the rest as not checked.
+        end = request.state.deadline - _FALLBACK_SECONDS
+        searching = asyncio.Semaphore(resolve.CONCURRENT_SEARCHES)
+
+        async def one(reference: Reference) -> bytes | None:
+            async with searching:
+                left = end - loop.time()
+                # Too little time for a search that is worth it.
+                if left < _SHORTEST_SECONDS / 2:
+                    return None
+                upstream = httpx.Request(
+                    "POST",
+                    f"{config.opensearch_url}{PAPERS.name}/_search",
+                    params={"allow_partial_search_results": "true"},
+                    json=resolve.search(reference, min(left, _RESOLVE_SECONDS) * _STORE_SHARE),
+                )
+                try:
+                    return await fetch(
+                        upstream, seconds=min(left, _RESOLVE_SECONDS), auth=auth, tls=tls
+                    )
+                except Problem:
+                    return None
+
+        async with connected(request), slot():
+            payloads = await asyncio.gather(*(one(r) for r in found.references))
+        return resolve.resolutions(found.references, payloads)
 
     return router

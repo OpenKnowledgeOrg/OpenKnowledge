@@ -72,6 +72,12 @@ SEARCH_BODY = Work(
     slots_per_client=4,
     wait_seconds=BODY_SECONDS,
 )
+# Matching a reference list, up to 25 references a request, which the browser sends one after
+# another. A list of 300 takes 12 requests within the burst, and a longer one waits for the budget.
+RESOLVE = Rate(per_minute=20, burst=12)
+# One resolve request at a time, of all clients, takes or waits for a search place, so that lists
+# leave the other places to searches. Others are refused at once and wait nowhere.
+RESOLVING = Places(slots=1, slots_per_client=1, wait_seconds=2, waiting=0, waiting_per_client=0)
 # Budgets of one session, so that a stolen cookie spends nothing of its owner's other sessions.
 # Without public search, every search and lookup needs a check.
 ACCOUNT = Rate(per_minute=SEARCH.per_minute + DETAIL.per_minute, burst=SEARCH.burst + DETAIL.burst)
