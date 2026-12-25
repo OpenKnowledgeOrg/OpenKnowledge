@@ -11,10 +11,18 @@ import httpx
 import pytest
 from click.testing import CliRunner
 
-from openknowledge_contracts.api import MAX_ABSTRACT, MAX_PAGE, SearchRequest
+from openknowledge_contracts.api import (
+    MAX_ABSTRACT,
+    MAX_CITED_AUTHORS,
+    MAX_LOOKUP,
+    MAX_PAGE,
+    Citation,
+    PaperBatch,
+    SearchRequest,
+)
 from openknowledge_pipelines import cli
 from openknowledge_pipelines.index_deployment import search_index
-from services.search.query import build_query
+from services.search.query import build_lookup, build_query
 from services.search.result import Reply
 from tests import test_load_e2e as load_e2e
 from tests.test_alpha_search import check_indexed_search
@@ -173,8 +181,11 @@ def test_store_bounds_paper_text_before_transport(ports: dict[str, str]) -> None
         "venue": "\x02" * 600,
         "abstract": "\x03" * 2000,
         "tldr": "\x04" * 500,
-        "authors": [{"name": "A" * 300}] * 7,
+        "authors": [{"name": "A" * 300}] * 70,
         "externalids": {"DOI": "x" * 2000},
+        "journal": {"name": "\x05" * 600, "volume": " ", "pages": "x" * 65},
+        "publicationdate": "2026-01-02",
+        "publicationtypes": ["Review", "x" * 65, *["Study"] * 20],
     }
     variants = {
         42: {"abstract": abstract},
@@ -211,5 +222,19 @@ def test_store_bounds_paper_text_before_transport(ports: dict[str, str]) -> None
         assert paper.abstract == abstract[:599] + "…"
         assert paper.title == "sample " + "\x01" * 2040 + "…"
         assert paper.venue == "\x02" * 511 + "…"
-        assert paper.author_count == 7 and paper.authors == ["A" * 255 + "…"] * 5
+        assert paper.author_count == 70 and paper.authors == ["A" * 255 + "…"] * 5
         assert paper.ids.doi is None
+    ids = [str(cid) for cid in range(42, 42 + MAX_LOOKUP)]
+    payload = httpx.post(f"{url}/_search", json=build_lookup(ids)).raise_for_status().content
+    assert len(payload) < 2 * 1024 * 1024
+    found = Reply.model_validate_json(payload, strict=True).found(ids)
+    assert len(PaperBatch(data=found).model_dump_json().encode()) < 2 * 1024 * 1024
+    assert [paper.id for paper in found] == ids
+    assert found[0].citation == Citation(
+        authors=["A" * 255 + "…"] * MAX_CITED_AUTHORS,
+        journal="\x05" * 511 + "…",
+        volume=None,
+        pages=None,
+        publication_date=date(2026, 1, 2),
+        publication_types=["Review", *["Study"] * 15],
+    )

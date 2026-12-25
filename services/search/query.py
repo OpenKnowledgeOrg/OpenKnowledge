@@ -8,6 +8,7 @@ from pydantic import JsonValue
 
 from openknowledge_contracts.api import (
     MAX_ABSTRACT,
+    MAX_CITED_AUTHORS,
     MAX_TLDR,
     WINDOW,
     Flow,
@@ -109,6 +110,10 @@ String label(String s, int n) {
 String identifier(String s, int n) {
     return s != null && s.length() <= n ? s : null;
 }
+// The source often holds empty strings for unknown values.
+String given(def s) {
+    return s instanceof String && !s.trim().isEmpty() ? s.trim() : null;
+}
 def d = params._source;
 def ids = d.externalids;
 def origin = d.abstract_source;
@@ -123,7 +128,7 @@ if (d.authors != null) {
         authors.add(label(d.authors[i]?.name, 256));
     }
 }
-return [
+def paper = [
     'corpusid': d.corpusid, 'contract_version': d.contract_version,
     'title': label(d.title, 2048), 'venue': label(d.venue, 512),
     'authors': authors, 'author_count': d.authors == null ? null : d.authors.size(),
@@ -135,6 +140,27 @@ return [
     'externalids': ['DOI': identifier(ids?.DOI, 1024), 'ArXiv': identifier(ids?.ArXiv, 128),
                     'PubMed': identifier(ids?.PubMed, 32)]
 ];
+if (params.citation) {
+    def cited = [];
+    for (int i = 0; d.authors != null && i < params.authors_limit && i < d.authors.size(); ++i) {
+        cited.add(label(d.authors[i]?.name, 256));
+    }
+    def types = [];
+    if (d.publicationtypes instanceof List) {
+        for (def t : d.publicationtypes) {
+            if (t instanceof String && t.length() <= 64 && types.size() < 16) types.add(t);
+        }
+    }
+    def journal = d.journal instanceof Map ? d.journal : [:];
+    def published = given(d.publicationdate);
+    paper.cited_authors = cited;
+    paper.journal = label(given(journal.name), 512);
+    paper.volume = identifier(given(journal.volume), 64);
+    paper.pages = identifier(given(journal.pages), 64);
+    paper.publicationdate = published != null && published.length() == 10 ? published : null;
+    paper.publicationtypes = types;
+}
+return paper;
 """
 
 
@@ -279,16 +305,28 @@ def build_query(
         "size": request.limit,
         **order,
         "track_total_hits": 1000,
+        **_projection(detail=detail, citation=detail),
+    }
+
+
+def build_lookup(ids: list[str]) -> dict[str, JsonValue]:
+    """Find papers by corpus ID, each with what a reference needs."""
+    return {
+        "query": {"bool": {"filter": [{"terms": {"corpusid": list[JsonValue](ids)}}]}},
+        "size": len(ids),
+        "track_total_hits": True,
+        **_projection(detail=False, citation=True),
+    }
+
+
+def _projection(*, detail: bool, citation: bool) -> dict[str, JsonValue]:
+    params: dict[str, JsonValue] = {
+        "abstract_limit": (MAX_ABSTRACT if detail else 600) + 1,
+        "tldr_limit": (MAX_TLDR if detail else 400) + 1,
+        "citation": citation,
+        "authors_limit": MAX_CITED_AUTHORS,
+    }
+    return {
         "_source": False,
-        "script_fields": {
-            "paper": {
-                "script": {
-                    "source": _PROJECT,
-                    "params": {
-                        "abstract_limit": (MAX_ABSTRACT if detail else 600) + 1,
-                        "tldr_limit": (MAX_TLDR if detail else 400) + 1,
-                    },
-                }
-            },
-        },
+        "script_fields": {"paper": {"script": {"source": _PROJECT, "params": params}}},
     }

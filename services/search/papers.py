@@ -10,7 +10,7 @@ from typing import Any, Self
 import httpx
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.routing import APIRoute
-from pydantic import SecretStr, ValidationError, model_validator
+from pydantic import JsonValue, SecretStr, ValidationError, model_validator
 
 from openknowledge_contracts.api import (
     CONCURRENT_READS,
@@ -19,6 +19,8 @@ from openknowledge_contracts.api import (
     MAX_TLDR,
     READ_SECONDS,
     CorpusId,
+    PaperBatch,
+    PaperBatchRequest,
     PaperDetail,
     PaperLookup,
     SearchRequest,
@@ -26,7 +28,7 @@ from openknowledge_contracts.api import (
 )
 from openknowledge_contracts.search.papers import PAPERS
 from services.http import Origin, Problem, RateLimited, connected, fetch, read_json
-from services.search.query import build_query, is_title
+from services.search.query import build_lookup, build_query, is_title
 from services.search.result import Reply, excerpt
 from services.service_auth import CallerSettings, require_caller
 
@@ -110,19 +112,11 @@ def routes(config: Settings) -> APIRouter:
         finally:
             slots.release()
 
-    async def ask(
-        query: SearchRequest,
-        auth: httpx.BasicAuth,
-        deadline: float,
-        *,
-        detail: bool = False,
-        fixes: dict[str, str] | None = None,
-    ) -> tuple[Reply, SearchResponse]:
+    async def send(body: dict[str, JsonValue], auth: httpx.BasicAuth, deadline: float) -> Reply:
         """Search the store once. Any failure is a Problem."""
         left = deadline - asyncio.get_running_loop().time()
         if left < _SHORTEST_SECONDS:
             raise Problem(504, "upstream_timeout")
-        interpretation, body = build_query(query, detail=detail, fixes=fixes)
         request = httpx.Request(
             "POST",
             f"{config.opensearch_url}{PAPERS.name}/_search",
@@ -134,23 +128,40 @@ def routes(config: Settings) -> APIRouter:
         )
         payload = await fetch(request, seconds=left, auth=auth, tls=tls)
         try:
-            reply = Reply.model_validate_json(payload, strict=True)
+            return Reply.model_validate_json(payload, strict=True)
+        except ValidationError:
+            raise Problem(503, "upstream_unavailable") from None
+
+    async def ask(
+        query: SearchRequest,
+        auth: httpx.BasicAuth,
+        deadline: float,
+        *,
+        detail: bool = False,
+        fixes: dict[str, str] | None = None,
+    ) -> tuple[Reply, SearchResponse]:
+        interpretation, body = build_query(query, detail=detail, fixes=fixes)
+        reply = await send(body, auth, deadline)
+        try:
             return reply, reply.page(query, interpretation)
         except ValidationError:
             raise Problem(503, "upstream_unavailable") from None
 
-    async def read(
-        caller: Request, query: SearchRequest, *, detail: bool = False
-    ) -> tuple[Reply, SearchResponse]:
+    def store_auth() -> httpx.BasicAuth:
         if (
             not config.opensearch_url
             or not config.opensearch_username
             or not config.opensearch_password
         ):
             raise Problem(503, "upstream_unavailable")
-        auth = httpx.BasicAuth(
+        return httpx.BasicAuth(
             config.opensearch_username, config.opensearch_password.get_secret_value()
         )
+
+    async def read(
+        caller: Request, query: SearchRequest, *, detail: bool = False
+    ) -> tuple[Reply, SearchResponse]:
+        auth = store_auth()
         deadline: float = caller.state.deadline
         async with connected(caller), slot():
             first = reply, page = await ask(query, auth, deadline, detail=detail)
@@ -193,6 +204,7 @@ def routes(config: Settings) -> APIRouter:
         return PaperLookup(
             data=PaperDetail(
                 **paper.model_dump(exclude={"abstract", "tldr"}),
+                citation=hit.cited().citation,
                 snapshot=hit.index,
                 abstract=excerpt(abstract, MAX_ABSTRACT),
                 abstract_truncated=len(abstract or "") > MAX_ABSTRACT,
@@ -200,5 +212,16 @@ def routes(config: Settings) -> APIRouter:
                 tldr_truncated=len(source.tldr or "") > MAX_TLDR,
             )
         )
+
+    @router.post("/papers/batch")
+    async def batch(request: Request) -> PaperBatch:
+        lookup = await read_json(request, PaperBatchRequest, limit=MAX_SEARCH_BODY)
+        auth = store_auth()
+        async with connected(request), slot():
+            reply = await send(build_lookup(lookup.ids), auth, request.state.deadline)
+        try:
+            return PaperBatch(data=reply.found(lookup.ids))
+        except ValidationError:
+            raise Problem(503, "upstream_unavailable") from None
 
     return router

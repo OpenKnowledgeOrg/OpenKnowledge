@@ -1,6 +1,7 @@
 """The v1 paper API shared by the app and search, independent of the index mapping."""
 
 import re
+from datetime import date
 from typing import Annotated, Literal, Self
 from unicodedata import category, east_asian_width, name
 
@@ -143,9 +144,28 @@ class Paper(BaseModel):
 
 MAX_ABSTRACT = 65_536
 MAX_TLDR = 8_192
+# Authors of a reference, in order. Of 2,000 sampled papers, none had more than 34.
+MAX_CITED_AUTHORS = 50
+# Papers in one batch lookup, so that its answer stays far below 2 MiB.
+MAX_LOOKUP = 10
 
 
-class PaperDetail(Paper):
+class Citation(BaseModel):
+    """What a reference needs beyond a search hit. Unknown values are null or empty."""
+
+    authors: list[str | None] = Field(max_length=MAX_CITED_AUTHORS)
+    journal: str | None = Field(max_length=512)
+    volume: str | None = Field(max_length=64)
+    pages: str | None = Field(max_length=64)
+    publication_date: date | None
+    publication_types: list[Annotated[str, Field(max_length=64)]] = Field(max_length=16)
+
+
+class CitedPaper(Paper):
+    citation: Citation
+
+
+class PaperDetail(CitedPaper):
     snapshot: str = Field(pattern=r"^[a-z0-9][a-z0-9_.-]{0,254}$")
     abstract: str | None = Field(max_length=MAX_ABSTRACT)
     tldr: str | None = Field(max_length=MAX_TLDR)
@@ -155,6 +175,25 @@ class PaperDetail(Paper):
 
 class PaperLookup(BaseModel):
     data: PaperDetail | None
+
+
+class PaperBatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ids: list[CorpusId] = Field(min_length=1, max_length=MAX_LOOKUP)
+
+    @field_validator("ids")
+    @classmethod
+    def distinct(cls, value: list[str]) -> list[str]:
+        if len(set(value)) != len(value):
+            raise ValueError("repeated paper ID")
+        return value
+
+
+class PaperBatch(BaseModel):
+    """The papers that were found, in the order asked for. Missing ones are left out."""
+
+    data: list[CitedPaper] = Field(max_length=MAX_LOOKUP)
 
 
 class SearchMeta(BaseModel):

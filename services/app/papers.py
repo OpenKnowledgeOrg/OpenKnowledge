@@ -41,6 +41,7 @@ _METADATA = {
     "source",
     "release",
     "licence",
+    "citation",
     "snapshot",
 }
 _NO_TEXT = {
