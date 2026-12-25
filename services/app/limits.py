@@ -83,8 +83,19 @@ LIBRARY = Work(
     slots=2,
     slots_per_client=2,
     wait_seconds=BODY_SECONDS,
-    waiting=4,
-    waiting_per_client=3,
+    waiting=1,
+    waiting_per_client=1,
+)
+# Library questions with a body: filtering the papers and which results are saved. Apart from
+# changes, so that a page of search results or typing in a filter never uses those up.
+LIBRARY_READS = Work(
+    per_minute=SEARCH.per_minute + DETAIL.per_minute,
+    burst=SEARCH.burst + DETAIL.burst,
+    slots=2,
+    slots_per_client=2,
+    wait_seconds=BODY_SECONDS,
+    waiting=1,
+    waiting_per_client=1,
 )
 # Calls to WorkOS, whose limits all users share. A session needs one renewal in 5 minutes, but
 # every tab that is open then makes its own.

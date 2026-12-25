@@ -21,7 +21,8 @@ class Event(BaseModel):
     elapsed_ms: int
     error: str | None
     exception: str | None
-    # How a sign-in or sign-out ended, and our own ID of the account. Never an address or WorkOS ID.
+    # How a sign-in or sign-out ended, or which part of a library is full, and our own ID of the
+    # account. Never an address or WorkOS ID.
     outcome: str | None
     account: UUID | None
 
@@ -81,5 +82,7 @@ async def observe(request: Request, call_next: RequestResponseEndpoint) -> Respo
         account=getattr(request.state, "account", None),
     )
     failed = response.status_code >= 500 or trouble
-    logger.log(logging.ERROR if failed else logging.INFO, event.model_dump_json())
+    # Something an operator should notice, although the request itself was handled.
+    level = logging.WARNING if getattr(request.state, "warning", False) else logging.INFO
+    logger.log(logging.ERROR if failed else level, event.model_dump_json())
     return response

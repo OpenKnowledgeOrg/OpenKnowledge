@@ -90,7 +90,8 @@ token runs out.
 | `503 accounts_unavailable` | WorkOS or Postgres cannot answer, WorkOS sent an unusable token, or there are too many [account requests](#limits). The cookie stays |
 
 `GET /api/v1/session` always answers and calls it `unavailable` in the last case. The log names the
-kind of error, and for a sign-in the account ID, but never an address, token or WorkOS ID.
+kind of error, and for a sign-in or a full library the account ID, but never an address, token or
+WorkOS ID.
 If WorkOS renews a session but its new access token is unusable, the cookie keeps the new refresh
 token and the next request renews again.
 
@@ -230,8 +231,8 @@ A new instance is the exception: it needs the signing keys from WorkOS before it
 request uses one kind of place at a time, and together they never take more than 30 places of the
 instance, apart from logouts that are writing to Postgres. A library request reads and writes
 Postgres in the place of its check. Saving a paper looks it up first in the place of a paper page,
-and a body is received in one of 6 places of its own, 2 of them running, so a slow sender holds no
-check.
+and a body is received in places of its own, so a slow sender holds no check: 3 for changes and
+exports, 3 for filters and the question which results are saved, 2 of each running.
 
 | Kind | Run | Wait | Counted per |
 | --- | --- | --- | --- |
@@ -244,6 +245,12 @@ it at WorkOS. Beyond these limits a check answers `503 accounts_unavailable` ins
 logout skips WorkOS but still ends the session here, and a callback ends in
 `/?sign_in=unavailable`. Many addresses together can still keep others from signing in, which only
 limits at the public edge can prevent.
+
+Each library holds at most `OK_LIBRARY_PAPERS` papers (5000, up to 10000), `OK_LIBRARY_FOLDERS`
+folders and `OK_LIBRARY_SEARCHES` saved searches (100 each, up to 200). Beyond that a change answers
+`409 limit_reached`, and the log shows a warning with the kind that is full and the account ID. A
+filter of saved papers can hold words of a note, so it is sent in a request body: Cloud Run's request
+log keeps the whole URL.
 
 The limits also apply to signed-in and dev use. Every `429` carries `Retry-After` in
 seconds. A request keeps its slot until the search service has answered or timed out. That service

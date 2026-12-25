@@ -16,22 +16,33 @@ from pydantic import (
 
 from openknowledge_contracts.api import Citation, CitedPaper, CorpusId, PaperIds, SearchRequest
 
-MAX_SAVED_PAPERS = 2_000
-MAX_FOLDERS = 50
-MAX_SAVED_SEARCHES = 50
-MAX_NOTE = 10_000
+# Highest maximums an operator may set. The app's settings hold the ones in use.
+MAX_SAVED_PAPERS = 10_000
+MAX_FOLDERS = 200
+MAX_SAVED_SEARCHES = 200
+MAX_NOTE = 20_000
 MAX_NAME = 100
+MAX_FILTER = 100
 MAX_LIBRARY_PAGE = 100
+# Paper IDs in one question about which of them are saved, as many as a page of search results.
+MAX_SAVED_LOOKUP = 100
 # Bytes of a request body: a note of escaped Unicode characters, or a saved search.
 MAX_LIBRARY_BODY = 65_536
 
-type Colour = Literal["grey", "red", "orange", "yellow", "green", "blue", "purple", "pink"]
+# "accent" is the colour of the web app's folders, the others are hues next to it.
+type Colour = Literal["accent", "grey", "red", "orange", "yellow", "green", "blue", "pink"]
 type ExportFormat = Literal["bibtex", "ris", "csl-json"]
 
 
 def _no_controls(value: str, allowed: str = "") -> str:
     if any((ord(c) < 32 or 127 <= ord(c) < 160) and c not in allowed for c in value):
         raise ValueError("control character")
+    return value
+
+
+def _distinct(value: list[str]) -> list[str]:
+    if len(set(value)) != len(value):
+        raise ValueError("repeated paper ID")
     return value
 
 
@@ -42,6 +53,11 @@ def _text(value: str) -> str:
 Name = Annotated[
     str,
     StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_NAME),
+    AfterValidator(_no_controls),
+]
+Filter = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_FILTER),
     AfterValidator(_no_controls),
 ]
 # Line breaks and tabs are kept.
@@ -92,6 +108,28 @@ class LibraryQuery(BaseModel):
     offset: int = Field(default=0, ge=0, lt=MAX_SAVED_PAPERS)
 
 
+class LibraryFilter(LibraryQuery):
+    """Papers whose title, author names or note contain q, ignoring case."""
+
+    q: Filter | None = None
+
+
+class SavedLookup(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ids: Annotated[
+        list[CorpusId],
+        Field(min_length=1, max_length=MAX_SAVED_LOOKUP),
+        AfterValidator(_distinct),
+    ]
+
+
+class SavedIds(BaseModel):
+    """The saved ones of the IDs asked for, in their order."""
+
+    ids: list[CorpusId] = Field(max_length=MAX_SAVED_LOOKUP)
+
+
 class NoteChange(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -102,7 +140,7 @@ class NewFolder(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: Name
-    colour: Colour = "blue"
+    colour: Colour = "accent"
 
 
 class FolderChange(BaseModel):
@@ -157,3 +195,5 @@ class ExportQuery(BaseModel):
 
     format: ExportFormat
     folder: UUID | None = None
+    # Notes are private, so only exported when asked for.
+    notes: bool = False

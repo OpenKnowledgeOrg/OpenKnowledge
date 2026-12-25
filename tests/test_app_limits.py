@@ -11,6 +11,7 @@ from services.app.limits import (
     CHECKS,
     DETAIL,
     LIBRARY,
+    LIBRARY_READS,
     LOGIN,
     RENEWAL,
     RENEWALS,
@@ -67,7 +68,7 @@ def test_policies() -> None:
     # Of the 40 requests of an instance.
     assert sum(p.slots + p.waiting for p in (CHECKS, RENEWALS, SIGN_INS)) == 30
     # Every place of an instance, which takes 100 requests at once.
-    places = (SEARCH, DETAIL, SEARCH_BODY, CHECKS, RENEWALS, SIGN_INS, LIBRARY)
+    places = (SEARCH, DETAIL, SEARCH_BODY, CHECKS, RENEWALS, SIGN_INS, LIBRARY, LIBRARY_READS)
     assert sum(p.slots + p.waiting for p in places) == 100
     # One person must leave a place for checking others.
     assert CHECKS.slots_per_client < CHECKS.slots

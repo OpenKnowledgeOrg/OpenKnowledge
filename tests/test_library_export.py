@@ -9,7 +9,7 @@ import pybtex.database  # pyright: ignore[reportMissingTypeStubs]
 
 from openknowledge_contracts.api import PaperIds
 from openknowledge_contracts.library import Reference
-from services.app.export import bibtex, csl_json, ris
+from services.app.export import Entry, bibtex, csl_json, ris
 
 TITLE = "A {b} \\c $&%#_^~ 50%\nof\ttitles: 量子 مرحبا 🧬"
 _UNDO = {
@@ -59,6 +59,8 @@ REFERENCES = [
     ),
     reference("4", title=None, authors=[], author_count=None),
 ]
+# A note as awkward as the title on the first, and none on the others.
+ENTRIES = [Entry(r, TITLE if r.id == "1" else "") for r in REFERENCES]
 
 
 def _undo(text: str) -> str:
@@ -79,11 +81,12 @@ def read_bibtex(text: str) -> list[tuple[str, str, dict[str, str], list[str]]]:
 
 
 def test_bibtex_reads_back() -> None:
-    entries = read_bibtex(bibtex(REFERENCES))
+    entries = read_bibtex(bibtex(ENTRIES))
     keys = [key for key, *_ in entries]
     assert len(set(keys)) == 4 and keys[:2] == ["doetitles", "doetitlesa"]
     (_, _, first, authors), _, (_, kind, third, others), (_, _, fourth, none) = entries
     assert _undo(first["title"]) == plain(TITLE) and authors == ["Doe, Jane"]
+    assert _undo(first["annote"]) == plain(TITLE) and "annote" not in third
     assert kind == "inproceedings" and third["booktitle"] == r"J. Things \& Stuff"
     assert others == ["Smith, Mary {and} Ann", "{Doe, Jr.}", "{张伟}", "O'Neil, Ann", "others"]
     assert third["pages"] == "10--20" and third["year"] == "2024"
@@ -92,7 +95,7 @@ def test_bibtex_reads_back() -> None:
 
 
 def test_ris_reads_back() -> None:
-    records = ris(REFERENCES).split("ER  - \r\n")
+    records = ris(ENTRIES).split("ER  - \r\n")
     assert records.pop().strip() == "" and len(records) == 4
     parsed: list[dict[str, list[str]]] = []
     for record in records:
@@ -102,6 +105,7 @@ def test_ris_reads_back() -> None:
             fields.setdefault(tag, []).append(value)
         parsed.append(fields)
     assert parsed[0]["TI"] == [plain(TITLE)] and parsed[0]["AU"] == ["Doe, Jane"]
+    assert parsed[0]["N1"] == [plain(TITLE)] and "N1" not in parsed[1]
     assert parsed[2]["TY"] == ["CPAPER"] and parsed[2]["DA"] == ["2024/02/29"]
     assert (parsed[2]["SP"], parsed[2]["EP"]) == (["10"], ["20"])
     assert parsed[2]["DO"] == ["10.1000/a_b%{c}"] and len(parsed[2]["AU"]) == 4
@@ -109,9 +113,10 @@ def test_ris_reads_back() -> None:
 
 
 def test_csl_json_reads_back() -> None:
-    items = json.loads(csl_json(REFERENCES))
+    items = json.loads(csl_json(ENTRIES))
     assert [item["title"] for item in items[:3]] == [plain(TITLE)] * 2 + ["Smith and Wesson {"]
     assert len({item["id"] for item in items}) == 4
+    assert items[0]["note"] == TITLE and "note" not in items[1]
     assert items[2]["author"][:3] == [
         {"family": "Smith", "given": "Mary and Ann"},
         {"literal": "Doe, Jr."},

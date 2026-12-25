@@ -6,7 +6,7 @@ CREATE TABLE app.saved_papers
     paper_id text NOT NULL CHECK (paper_id ~ '^(0|[1-9][0-9]{0,19})$'),
     -- What a reference needs, copied from search when the paper was saved.
     citation jsonb NOT NULL,
-    note text NOT NULL DEFAULT '' CHECK (char_length(note) <= 10000),
+    note text NOT NULL DEFAULT '' CHECK (char_length(note) <= 20000),
     saved_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (account_id, paper_id)
 );
@@ -47,7 +47,8 @@ CREATE TABLE app.saved_searches
     created_at timestamptz NOT NULL DEFAULT now()
 );
 
-CREATE INDEX library_folders_account ON app.library_folders (account_id);
+-- Each account names its folders differently, compared trimmed and ignoring case.
+CREATE UNIQUE INDEX library_folders_name ON app.library_folders (account_id, lower(btrim(name)));
 CREATE INDEX saved_searches_account ON app.saved_searches (account_id);
 
 GRANT SELECT, INSERT (account_id, paper_id, citation), UPDATE (note), DELETE

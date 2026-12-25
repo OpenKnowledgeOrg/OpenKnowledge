@@ -1,9 +1,10 @@
-"""Saved papers as BibTeX, RIS and CSL-JSON. Notes stay out of every export."""
+"""Saved papers as BibTeX, RIS and CSL-JSON, with their notes if these are asked for."""
 
 import json
 import re
 import unicodedata
 from collections.abc import Callable, Iterable
+from typing import NamedTuple
 
 from openknowledge_contracts.library import ExportFormat, Reference
 
@@ -32,6 +33,12 @@ _ENTRY = {
 _OTHER = ("misc", "GEN", "article")
 _VENUE = {"article": "journal", "inproceedings": "booktitle", "incollection": "booktitle"}
 _SPACE = frozenset(("Cc", "Zs", "Zl", "Zp"))
+
+
+class Entry(NamedTuple):
+    reference: Reference
+    # Empty when there is none or it stays out.
+    note: str
 
 
 def _plain(text: str | None) -> str:
@@ -105,9 +112,10 @@ def _bibtex_name(family: str, given: str) -> str:
     return f"{family}, {given}"
 
 
-def bibtex(references: list[Reference]) -> str:
-    entries = ["% Encoding: UTF-8\n"]
-    for key, reference in zip(_keys(references), references, strict=True):
+def bibtex(entries: list[Entry]) -> str:
+    written = ["% Encoding: UTF-8\n"]
+    references = [entry.reference for entry in entries]
+    for key, (reference, note) in zip(_keys(references), entries, strict=True):
         names = [_bibtex_name(*name) for name in _authors(reference)]
         if names and (reference.author_count or 0) > len(reference.authors):
             names.append("others")
@@ -123,17 +131,20 @@ def bibtex(references: list[Reference]) -> str:
             # Read verbatim, so only left out when it could break the entry.
             "doi": "" if re.search(r"[{}\\]", doi) else doi,
             "eprint": _latex(reference.ids.arxiv or ""),
+            # Read as a note by Zotero, JabRef and BibDesk. One line, like every other field.
+            "annote": _latex(note),
         }
         if fields["eprint"]:
             fields["archiveprefix"] = "arXiv"
         lines = [f"  {name} = {{{value}}}," for name, value in fields.items() if value]
-        entries.append(f"@{kind}{{{key},\n" + "\n".join(lines) + "\n}\n")
-    return "\n".join(entries)
+        written.append(f"@{kind}{{{key},\n" + "\n".join(lines) + "\n}\n")
+    return "\n".join(written)
 
 
-def ris(references: list[Reference]) -> str:
+def ris(entries: list[Entry]) -> str:
     records: list[str] = []
-    for key, reference in zip(_keys(references), references, strict=True):
+    references = [entry.reference for entry in entries]
+    for key, (reference, note) in zip(_keys(references), entries, strict=True):
         lines = [("TY", _kind(reference)[1]), ("ID", key)]
         lines += [("AU", ", ".join(p for p in name if p)) for name in _authors(reference)]
         start, _, end = _pages(reference, "-").partition("-")
@@ -146,6 +157,7 @@ def ris(references: list[Reference]) -> str:
             ("SP", start),
             ("EP", end),
             ("DO", _plain(reference.ids.doi)),
+            ("N1", _plain(note)),
         ]
         records.append(
             "".join(f"{tag}  - {value}\r\n" for tag, value in lines if value) + "ER  - \r\n"
@@ -153,7 +165,7 @@ def ris(references: list[Reference]) -> str:
     return "\r\n".join(records)
 
 
-def _csl(key: str, reference: Reference) -> dict[str, object]:
+def _csl(key: str, reference: Reference, note: str) -> dict[str, object]:
     item: dict[str, object] = {"id": key, "type": _kind(reference)[2]}
     names = [
         {"family": family, "given": given} if given else {"literal": family}
@@ -170,17 +182,20 @@ def _csl(key: str, reference: Reference) -> dict[str, object]:
         ("page", _pages(reference, "-")),
         ("DOI", _plain(reference.ids.doi)),
         ("PMID", reference.ids.pmid),
+        # Line breaks kept, as JSON can hold them.
+        ("note", note),
     )
     item.update((name, value) for name, value in values if value)
     return item
 
 
-def csl_json(references: list[Reference]) -> str:
-    items = [_csl(key, r) for key, r in zip(_keys(references), references, strict=True)]
+def csl_json(entries: list[Entry]) -> str:
+    keys = _keys([entry.reference for entry in entries])
+    items = [_csl(key, *entry) for key, entry in zip(keys, entries, strict=True)]
     return json.dumps(items, ensure_ascii=False, indent=2) + "\n"
 
 
-type Writer = Callable[[list[Reference]], str]
+type Writer = Callable[[list[Entry]], str]
 
 # Writer, media type and file extension.
 WRITERS: dict[ExportFormat, tuple[Writer, str, str]] = {

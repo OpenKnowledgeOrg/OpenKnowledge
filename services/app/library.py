@@ -1,5 +1,7 @@
 """The library of the signed-in account, at /api/v1/library."""
 
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from typing import Annotated
 from uuid import UUID
 
@@ -13,29 +15,37 @@ from openknowledge_contracts.library import (
     Folder,
     FolderChange,
     Folders,
+    LibraryFilter,
     LibraryQuery,
     NewFolder,
     NewSavedSearch,
     NoteChange,
     Reference,
+    SavedIds,
+    SavedLookup,
     SavedPaper,
     SavedPapers,
     SavedSearch,
     SavedSearches,
 )
-from services.app.export import WRITERS
+from services.app.export import WRITERS, Entry
 from services.app.ingress import identify
-from services.app.limits import DETAIL, LIBRARY, Limiter
+from services.app.limits import DETAIL, LIBRARY, LIBRARY_READS, Limiter, Work
 from services.app.papers import search
 from services.app.settings import Settings
-from services.app.user.identity import Grant
-from services.app.user.library import Library
+from services.app.user.identity import Account, Grant
+from services.app.user.library import Library, LibraryFull, Maxima
 from services.app.user.sessions import Sessions
 from services.http import Problem, connected, read_json
 
 
 def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
-    library = Library(sessions.engine) if sessions.engine else None
+    maxima = Maxima(
+        papers=config.ok_library_papers,
+        folders=config.ok_library_folders,
+        searches=config.ok_library_searches,
+    )
+    library = Library(sessions.engine, maxima) if sessions.engine else None
 
     # A dependency, so that it runs before the parameters are validated.
     async def granted(request: Request) -> Grant:
@@ -49,9 +59,23 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
 
     router = APIRouter(prefix="/library", dependencies=[Depends(granted)])
 
-    async def body[T: BaseModel](request: Request, grant: Grant, model: type[T]) -> T:
-        async with limiter.admit(grant.subject, LIBRARY):
+    async def body[T: BaseModel](
+        request: Request, grant: Grant, model: type[T], pool: Work = LIBRARY
+    ) -> T:
+        async with limiter.admit(grant.subject, pool):
             return await read_json(request, model, limit=MAX_LIBRARY_BODY)
+
+    @asynccontextmanager
+    async def checked(request: Request, grant: Grant) -> AsyncGenerator[Account]:
+        """The account. A full library is logged as a warning, with its kind and account."""
+        async with sessions.account(request, grant) as account:
+            try:
+                yield account
+            except LibraryFull as full:
+                request.state.outcome = f"{full.kind}_full"
+                request.state.account = account.id
+                request.state.warning = True
+                raise
 
     @router.get("/papers")
     async def papers(
@@ -59,12 +83,30 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
         grant: Annotated[Grant, Depends(granted)],
         query: Annotated[LibraryQuery, Query()],
     ) -> SavedPapers:
+        return await listed(request, grant, LibraryFilter.model_validate(query.model_dump()))
+
+    @router.post("/papers/query")
+    async def filtered(request: Request, grant: Annotated[Grant, Depends(granted)]) -> SavedPapers:
+        """A filter can hold words of a note, so it comes in the body, which no log keeps."""
+        opened()
+        query = await body(request, grant, LibraryFilter, LIBRARY_READS)
+        return await listed(request, grant, query)
+
+    async def listed(request: Request, grant: Grant, query: LibraryFilter) -> SavedPapers:
         store = opened()
         async with sessions.account(request, grant) as account:
             page = await store.papers(account.id, query)
         if page is None:
             raise Problem(404, "folder_not_found")
         return page
+
+    @router.post("/saved")
+    async def saved(request: Request, grant: Annotated[Grant, Depends(granted)]) -> SavedIds:
+        """Which of these papers are saved, as for a page of search results."""
+        store = opened()
+        lookup = await body(request, grant, SavedLookup, LIBRARY_READS)
+        async with sessions.account(request, grant) as account:
+            return SavedIds(ids=await store.saved(account.id, lookup.ids))
 
     @router.put("/papers/{paper_id}")
     async def save(
@@ -82,7 +124,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
             found = await search(config, request, "papers/batch", PaperBatch, lookup)
         if [paper.id for paper in found.data] != [paper_id]:
             raise Problem(404, "paper_not_found")
-        async with sessions.account(request, grant) as account:
+        async with checked(request, grant) as account:
             return await store.save(account.id, Reference.of(found.data[0]))
 
     @router.delete("/papers/{paper_id}", status_code=204)
@@ -116,7 +158,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
     async def create_folder(request: Request, grant: Annotated[Grant, Depends(granted)]) -> Folder:
         store = opened()
         folder = await body(request, grant, NewFolder)
-        async with sessions.account(request, grant) as account:
+        async with checked(request, grant) as account:
             return await store.create_folder(account.id, folder)
 
     @router.patch("/folders/{folder_id}")
@@ -181,7 +223,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
     ) -> SavedSearch:
         store = opened()
         search = await body(request, grant, NewSavedSearch)
-        async with sessions.account(request, grant) as account:
+        async with checked(request, grant) as account:
             return await store.save_search(account.id, search)
 
     @router.delete("/searches/{search_id}", status_code=204)
@@ -207,8 +249,9 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
             raise Problem(404, "folder_not_found")
         write, media_type, extension = WRITERS[query.format]
         disposition = f'attachment; filename="openknowledge-library.{extension}"'
+        entries = [Entry(reference, note if query.notes else "") for reference, note in references]
         return Response(
-            write(references), media_type=media_type, headers={"Content-Disposition": disposition}
+            write(entries), media_type=media_type, headers={"Content-Disposition": disposition}
         )
 
     return router

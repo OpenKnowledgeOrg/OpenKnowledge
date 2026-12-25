@@ -1,20 +1,19 @@
 """The library of each account. Schema and rights are in migrations/postgres."""
 
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Literal
 from uuid import UUID
 
 from sqlalchemy import Row, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from openknowledge_contracts.api import SearchRequest
 from openknowledge_contracts.library import (
-    MAX_FOLDERS,
-    MAX_SAVED_PAPERS,
-    MAX_SAVED_SEARCHES,
     Colour,
     Folder,
+    LibraryFilter,
     LibraryMeta,
-    LibraryQuery,
     NewFolder,
     NewSavedSearch,
     Reference,
@@ -35,7 +34,54 @@ _FOLDER = """
         SELECT count(*) FROM app.folder_papers f WHERE f.folder_id = d.id
     ) AS paper_count
 """
-_FULL = Problem(409, "limit_reached")
+# Saved papers in one folder, or whose title, author names or note contain the filter.
+_WITHIN = """
+    AND (CAST(:folder AS uuid) IS NULL OR EXISTS (
+        SELECT 1 FROM app.folder_papers f WHERE f.folder_id = :folder
+        AND f.account_id = p.account_id AND f.paper_id = p.paper_id
+    ))
+    AND (CAST(:pattern AS text) IS NULL
+        OR p.citation ->> 'title' ILIKE :pattern ESCAPE '\\'
+        OR p.note ILIKE :pattern ESCAPE '\\'
+        OR EXISTS (
+            SELECT 1 FROM jsonb_array_elements_text(p.citation -> 'authors') AS a (name)
+            WHERE a.name ILIKE :pattern ESCAPE '\\'
+        ))
+"""
+# The unique index on each account's folder names, compared trimmed and ignoring case.
+_FOLDER_NAME = "library_folders_name"
+
+type Kind = Literal["saved_papers", "folders", "saved_searches"]
+
+
+class LibraryFull(Problem):
+    """One kind of item has reached its maximum. The kind goes to the log, never to the client."""
+
+    def __init__(self, kind: Kind) -> None:
+        super().__init__(409, "limit_reached")
+        self.kind = kind
+
+
+@dataclass(frozen=True)
+class Maxima:
+    papers: int
+    folders: int
+    searches: int
+
+
+def _pattern(q: str | None) -> str | None:
+    """The filter as a LIKE pattern, with its own wildcards taken literally."""
+    if q is None:
+        return None
+    escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def _named(error: IntegrityError) -> Problem:
+    """A folder name that the account already has, or else the error itself."""
+    if _FOLDER_NAME in str(error.orig):
+        return Problem(409, "folder_exists")
+    raise error
 
 
 def _paper(row: Row[Any]) -> SavedPaper:
@@ -70,8 +116,9 @@ async def _lock(connection: AsyncConnection, account: UUID) -> None:
 class Library:
     """Every method takes the account, and another account's items look missing."""
 
-    def __init__(self, engine: AsyncEngine) -> None:
+    def __init__(self, engine: AsyncEngine, maxima: Maxima) -> None:
         self._engine = engine
+        self._maxima = maxima
 
     async def find(self, account: UUID, paper: str) -> SavedPaper | None:
         async with self._engine.begin() as c:
@@ -98,7 +145,7 @@ class Library:
                     a=account,
                     p=reference.id,
                     citation=reference.model_dump_json(),
-                    most=MAX_SAVED_PAPERS,
+                    most=self._maxima.papers,
                 ),
             )
             row = await _one(
@@ -108,7 +155,7 @@ class Library:
                 p=reference.id,
             )
         if row is None:
-            raise _FULL
+            raise LibraryFull("saved_papers")
         return _paper(row)
 
     async def remove(self, account: UUID, paper: str) -> None:
@@ -132,27 +179,17 @@ class Library:
             )
         return None if row is None else _paper(row)
 
-    async def papers(self, account: UUID, query: LibraryQuery) -> SavedPapers | None:
+    async def papers(self, account: UUID, query: LibraryFilter) -> SavedPapers | None:
         """A page of saved papers, in one folder if one is given. None if it is missing."""
-        values = dict(a=account, folder=query.folder)
-        within = """
-            AND (CAST(:folder AS uuid) IS NULL OR EXISTS (
-                SELECT 1 FROM app.folder_papers f WHERE f.folder_id = :folder
-                AND f.account_id = p.account_id AND f.paper_id = p.paper_id
-            ))
-        """
+        values = dict(a=account, folder=query.folder, pattern=_pattern(query.q))
         async with self._engine.begin() as c:
             if query.folder and not await self._has_folder(c, account, query.folder):
                 return None
-            total: int = (
-                await c.execute(
-                    text(f"SELECT count(*) FROM app.saved_papers p WHERE account_id = :a {within}"),
-                    values,
-                )
-            ).scalar_one()
+            count = f"SELECT count(*) FROM app.saved_papers p WHERE account_id = :a {_WITHIN}"
+            total: int = (await c.execute(text(count), values)).scalar_one()
             rows = await c.execute(
                 text(f"""
-                    SELECT {_PAPER} FROM app.saved_papers p WHERE account_id = :a {within}
+                    SELECT {_PAPER} FROM app.saved_papers p WHERE account_id = :a {_WITHIN}
                     ORDER BY saved_at DESC, paper_id LIMIT :limit OFFSET :offset
                 """),
                 values | dict(limit=query.limit, offset=query.offset),
@@ -169,23 +206,37 @@ class Library:
             ),
         )
 
-    async def references(self, account: UUID, folder: UUID | None) -> list[Reference] | None:
-        """Every saved paper, oldest first, or those of one folder. None if it is missing."""
+    async def saved(self, account: UUID, papers: list[str]) -> list[str]:
+        """Those of the papers that are saved, in the order given."""
+        async with self._engine.begin() as c:
+            rows = await c.execute(
+                text("""
+                    SELECT paper_id FROM app.saved_papers
+                    WHERE account_id = :a AND paper_id = ANY(CAST(:papers AS text[]))
+                """),
+                dict(a=account, papers=papers),
+            )
+            found = {row.paper_id for row in rows}
+        return [paper for paper in papers if paper in found]
+
+    async def references(
+        self, account: UUID, folder: UUID | None
+    ) -> list[tuple[Reference, str]] | None:
+        """Every saved paper with its note, oldest first, or those of one folder.
+
+        None if the folder is missing.
+        """
         async with self._engine.begin() as c:
             if folder and not await self._has_folder(c, account, folder):
                 return None
             rows = await c.execute(
-                text("""
-                    SELECT citation FROM app.saved_papers p
-                    WHERE account_id = :a AND (CAST(:folder AS uuid) IS NULL OR EXISTS (
-                        SELECT 1 FROM app.folder_papers f WHERE f.folder_id = :folder
-                        AND f.account_id = p.account_id AND f.paper_id = p.paper_id
-                    ))
+                text(f"""
+                    SELECT citation, note FROM app.saved_papers p WHERE account_id = :a {_WITHIN}
                     ORDER BY saved_at, paper_id
                 """),
-                dict(a=account, folder=folder),
+                dict(a=account, folder=folder, pattern=None),
             )
-            return [Reference.model_validate(row.citation) for row in rows]
+            return [(Reference.model_validate(row.citation), row.note) for row in rows]
 
     async def _has_folder(self, c: AsyncConnection, account: UUID, folder: UUID) -> bool:
         sql = "SELECT 1 FROM app.library_folders WHERE account_id = :a AND id = :folder"
@@ -203,41 +254,49 @@ class Library:
             return [Folder.model_validate(row, from_attributes=True) for row in rows]
 
     async def create_folder(self, account: UUID, folder: NewFolder) -> Folder:
-        async with self._engine.begin() as c:
-            await _lock(c, account)
-            row = await _one(
-                c,
-                f"""
-                    INSERT INTO app.library_folders AS d (account_id, name, colour)
-                    SELECT CAST(:a AS uuid), :name, :colour
-                    WHERE (SELECT count(*) FROM app.library_folders WHERE account_id = :a) < :most
-                    RETURNING {_FOLDER}
-                """,
-                a=account,
-                name=folder.name,
-                colour=folder.colour,
-                most=MAX_FOLDERS,
-            )
+        """A name that the account already has is refused, also when two arrive together."""
+        try:
+            async with self._engine.begin() as c:
+                await _lock(c, account)
+                row = await _one(
+                    c,
+                    f"""
+                        INSERT INTO app.library_folders AS d (account_id, name, colour)
+                        SELECT CAST(:a AS uuid), :name, :colour
+                        WHERE (SELECT count(*) FROM app.library_folders WHERE account_id = :a)
+                            < :most
+                        RETURNING {_FOLDER}
+                    """,
+                    a=account,
+                    name=folder.name,
+                    colour=folder.colour,
+                    most=self._maxima.folders,
+                )
+        except IntegrityError as error:
+            raise _named(error) from None
         if row is None:
-            raise _FULL
+            raise LibraryFull("folders")
         return Folder.model_validate(row, from_attributes=True)
 
     async def change_folder(
         self, account: UUID, folder: UUID, name: str | None, colour: Colour | None
     ) -> Folder | None:
-        async with self._engine.begin() as c:
-            row = await _one(
-                c,
-                f"""
-                    UPDATE app.library_folders d
-                    SET name = coalesce(:name, name), colour = coalesce(:colour, colour)
-                    WHERE account_id = :a AND id = :folder RETURNING {_FOLDER}
-                """,
-                a=account,
-                folder=folder,
-                name=name,
-                colour=colour,
-            )
+        try:
+            async with self._engine.begin() as c:
+                row = await _one(
+                    c,
+                    f"""
+                        UPDATE app.library_folders d
+                        SET name = coalesce(:name, name), colour = coalesce(:colour, colour)
+                        WHERE account_id = :a AND id = :folder RETURNING {_FOLDER}
+                    """,
+                    a=account,
+                    folder=folder,
+                    name=name,
+                    colour=colour,
+                )
+        except IntegrityError as error:
+            raise _named(error) from None
         return None if row is None else Folder.model_validate(row, from_attributes=True)
 
     async def delete_folder(self, account: UUID, folder: UUID) -> None:
@@ -295,10 +354,10 @@ class Library:
                 a=account,
                 name=search.name,
                 request=search.request.model_dump_json(exclude_defaults=True),
-                most=MAX_SAVED_SEARCHES,
+                most=self._maxima.searches,
             )
         if row is None:
-            raise _FULL
+            raise LibraryFull("saved_searches")
         return _search(row)
 
     async def delete_search(self, account: UUID, search: UUID) -> None:
