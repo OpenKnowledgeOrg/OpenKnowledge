@@ -1,17 +1,20 @@
 """The four OK-Score signals. Each rates every paper of a subgraph from 0 to 1, or abstains."""
 
 import math
-from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Annotated, Final, Literal, Protocol, Self
+from typing import Annotated, Final, Protocol, Self
 
 from pydantic import Field, model_validator
 
-from services.graph.scoring.models import CitationEdge, PaperSignalInput, Record, Unit
-
-type Scaling = Literal["min_max", "rank"]
+from services.graph.scoring.models import (
+    CitationEdge,
+    CosineReference,
+    PaperSignalInput,
+    Record,
+    Unit,
+)
 
 ARCHETYPE_PREFERENCES: Final[Mapping[str, float]] = MappingProxyType(
     {
@@ -67,8 +70,10 @@ def _blend(*parts: tuple[float, float | None]) -> float | None:
     known = [(weight, value) for weight, value in parts if weight > 0 and value is not None]
     if not known:
         return None
-    total = math.fsum(weight for weight, _ in known)
-    return min(1.0, math.fsum(weight * value for weight, value in known) / total)
+    # Scaling by the largest first keeps the sums finite for any finite weights.
+    top = max(weight for weight, _ in known)
+    total = math.fsum(weight / top for weight, _ in known)
+    return min(1.0, math.fsum(weight / top * value for weight, value in known) / total)
 
 
 @dataclass(frozen=True)
@@ -87,68 +92,18 @@ class NullSignalProvider:
         return {paper.corpusid: _unavailable(self.explanation) for paper in papers}
 
 
-def _min_max(scores: Mapping[str, float]) -> dict[str, float]:
-    """Best 1, worst 0. Equal scores are all best, unless they are zero and nothing matched."""
-    low, high = min(scores.values()), max(scores.values())
-    if high == 0:
-        return dict.fromkeys(scores, 0.0)
-    if low == high:
-        return dict.fromkeys(scores, 1.0)
-    return {paper: (score - low) / (high - low) for paper, score in scores.items()}
-
-
-def _rank(scores: Mapping[str, float]) -> dict[str, float]:
-    """Best 1, worst 0, evenly spaced. Equal scores share their best rank, but no match is 0."""
-    ordered = sorted(scores.values(), reverse=True)
-    first: dict[float, int] = {}
-    for position, score in enumerate(ordered):
-        first.setdefault(score, position)
-    last = max(1, len(ordered) - 1)
-    return {paper: 1 - first[score] / last if score > 0 else 0.0 for paper, score in scores.items()}
-
-
-def _compare_cosines(
-    cosines: Mapping[str, float], scaling: Scaling
-) -> dict[str, tuple[float, int]]:
-    """Each paper's scaled cosine and the percentage of the other papers it is above.
-
-    Equal cosines share their average rank. The result is empty if no two cosines differ, because
-    nothing then tells whether they are high or low for the model that made them.
-    """
-    # The last digits of a float32 dot product are noise.
-    values = {paper: round(cosine, 6) for paper, cosine in cosines.items()}
-    ordered = sorted(values.values())
-    if not ordered or ordered[0] == ordered[-1]:
-        return {}
-    low, high, others = ordered[0], ordered[-1], len(ordered) - 1
-    result: dict[str, tuple[float, int]] = {}
-    for paper, value in values.items():
-        below, equal_or_below = bisect_left(ordered, value), bisect_right(ordered, value)
-        if scaling == "rank":
-            scaled = (below + equal_or_below - 1) / 2 / others
-        else:
-            scaled = (value - low) / (high - low)
-        result[paper] = scaled, 100 * below // others
-    return result
-
-
 @dataclass(frozen=True)
 class RelevanceSignalProvider:
-    """Blends BM25 with semantic similarity, each scaled within the subgraph.
+    """Blends BM25, relative to the best match of the subgraph, with semantic similarity.
 
-    Embedding models differ in the cosine they give unrelated papers, often far above 0, so only
-    the comparison with the other papers counts. Cosines are ranked by default: a seed is in its
-    own subgraph with a cosine of 1, and under ``min_max`` it would squash all others.
-
-    A paper with only one of the two is rated on that one. Cosines that do not differ, or a
-    single one, are not used. The raw value is the BM25 score or the cosine if only one was used,
-    else the blend.
+    Cosines only count with a ``cosine_reference``, which belongs to the embeddings and has no
+    default. A paper with only one usable part is rated on that one. There is no raw value,
+    because the two parts have different units.
     """
 
     bm25_weight: float = 0.5
     semantic_weight: float = 0.5
-    bm25_scaling: Scaling = "min_max"
-    semantic_scaling: Scaling = "rank"
+    cosine_reference: CosineReference | None = None
 
     def __post_init__(self) -> None:
         _check_weights(bm25_weight=self.bm25_weight, semantic_weight=self.semantic_weight)
@@ -160,54 +115,30 @@ class RelevanceSignalProvider:
         *,
         reference_year: int,
     ) -> dict[str, SignalReading]:
-        scores = {p.corpusid: p.bm25_score for p in papers if p.bm25_score is not None}
-        scale = _min_max if self.bm25_scaling == "min_max" else _rank
-        matches = scale(scores) if scores else {}
-        cosines = {p.corpusid: p.semantic_cosine for p in papers if p.semantic_cosine is not None}
-        similar = _compare_cosines(cosines, self.semantic_scaling)
-        return {
-            paper.corpusid: self._read(
-                paper, matches.get(paper.corpusid), similar.get(paper.corpusid)
-            )
-            for paper in papers
-        }
+        best = max((paper.bm25_score or 0.0 for paper in papers), default=0.0)
+        return {paper.corpusid: self._read(paper, best) for paper in papers}
 
-    def _read(
-        self, paper: PaperSignalInput, match: float | None, similar: tuple[float, int] | None
-    ) -> SignalReading:
-        bm25 = paper.bm25_score if self.bm25_weight > 0 else None
-        cosine = paper.semantic_cosine if self.semantic_weight > 0 else None
+    def _read(self, paper: PaperSignalInput, best: float) -> SignalReading:
+        match = similarity = None
         parts: list[str] = []
-        if bm25 is not None:
-            parts.append(f"text match {bm25:.1f} (BM25)")
-        if cosine is not None:
-            standing = (
-                f"above {similar[1]}% of the others"
-                if similar
-                else "no different one here to compare with"
-            )
-            parts.append(f"cosine {cosine:.2f} ({standing})")
-        value = _blend(
-            (self.bm25_weight, match), (self.semantic_weight, similar[0] if similar else None)
-        )
+        if self.bm25_weight > 0 and paper.bm25_score is not None:
+            match = paper.bm25_score / best if best > 0 else 0.0
+            parts.append(f"BM25 {paper.bm25_score:.1f} (best here {best:.1f})")
+        if self.semantic_weight > 0 and paper.semantic_cosine is not None:
+            cosine = f"cosine {paper.semantic_cosine:z.2f}"
+            if self.cosine_reference is None:
+                cosine += " (not scored without a reference)"
+            else:
+                similarity = self.cosine_reference.scale(paper.semantic_cosine)
+            parts.append(cosine)
+        value = _blend((self.bm25_weight, match), (self.semantic_weight, similarity))
         if value is None:
-            if cosine is None:
-                return _unavailable("No text match or semantic similarity")
-            return SignalReading(
-                available=False,
-                raw=cosine,
-                normalized=None,
-                explanation=f"Relevance unknown: {parts[0]}",
-            )
-        if bm25 is None:
-            raw = cosine
-        else:
-            raw = value if cosine is not None and similar else bm25
+            return _unavailable(f"Relevance unknown: {parts[0] if parts else 'no text match'}")
         return SignalReading(
             available=True,
-            raw=raw,
+            raw=None,
             normalized=value,
-            explanation=f"{_level(value)} relevance among these papers: {', '.join(parts)}",
+            explanation=f"{_level(value)} relevance: {', '.join(parts)}",
         )
 
 
@@ -318,13 +249,13 @@ def _links(papers: Iterable[str], edges: Iterable[CitationEdge]) -> tuple[list[s
     return order, sorted(links)
 
 
-def _check_iteration(tolerance: float, max_iterations: int, damping: float = 0.0) -> None:
+def _check_iteration(tolerance: float, max_iterations: int, damping: float = 0.85) -> None:
     if not 0 < tolerance < math.inf:
         raise ValueError("tolerance must be positive and finite")
     if max_iterations < 1:
         raise ValueError("max_iterations must be positive")
-    if not 0 <= damping < 1:
-        raise ValueError("damping must be within [0, 1)")
+    if not 0 < damping < 1:
+        raise ValueError("damping must be between 0 and 1")
 
 
 def pagerank(
@@ -416,33 +347,30 @@ def _shares(values: list[float]) -> list[float]:
     return [value / total for value in values]
 
 
-def _relative(scores: list[float]) -> list[float]:
-    top = max(scores)
-    return [score / top if top > 0 else 0.0 for score in scores]
+def _relative(scores: list[float], floor: float = 0.0) -> list[float]:
+    span = max(scores) - floor
+    return [(score - floor) / span if span > 0 else 0.0 for score in scores]
 
 
 @dataclass(frozen=True)
 class GraphAuthoritySignalProvider:
     """Blends PageRank and HITS over the citations inside the subgraph.
 
-    HITS favours the densest community and PageRank does not, so the default uses both. Each is
-    scaled to its highest score before blending, and the blend (the raw value) once more, so the
-    top paper has 1. Without any citation in the subgraph the signal is unavailable.
+    HITS favours the densest community and PageRank does not, so the default uses both. PageRank
+    gives every paper a base score, so it is scaled from its lowest to its highest value, and an
+    uncited paper has 0. If all papers have the same PageRank, each is cited equally and has 1.
+    The blend (the raw value) is scaled once more, so the top paper has 1. Without any citation
+    in the subgraph the signal is unavailable.
     """
 
     pagerank_weight: float = 0.5
     authority_weight: float = 0.5
-    hub_weight: float = 0.0
     damping: float = 0.85
     tolerance: float = 1e-10
     max_iterations: int = 200
 
     def __post_init__(self) -> None:
-        _check_weights(
-            pagerank_weight=self.pagerank_weight,
-            authority_weight=self.authority_weight,
-            hub_weight=self.hub_weight,
-        )
+        _check_weights(pagerank_weight=self.pagerank_weight, authority_weight=self.authority_weight)
         _check_iteration(self.tolerance, self.max_iterations, self.damping)
 
     def compute(
@@ -459,17 +387,14 @@ class GraphAuthoritySignalProvider:
         for _, cited in links:
             cited_by[cited] += 1
         ranks = _pagerank(len(order), links, self.damping, self.tolerance, self.max_iterations)
-        hubs, authorities = _hits(len(order), links, self.tolerance, self.max_iterations)
+        _, authorities = _hits(len(order), links, self.tolerance, self.max_iterations)
+        low = min(ranks)
+        # Differences within the tolerance are leftovers of the iteration.
+        equal = max(ranks) - low <= self.tolerance
+        above_base = [1.0] * len(order) if equal else _relative(ranks, low)
         blended = [
-            _blend(
-                (self.pagerank_weight, rank),
-                (self.authority_weight, authority),
-                (self.hub_weight, hub),
-            )
-            or 0.0
-            for rank, authority, hub in zip(
-                _relative(ranks), _relative(authorities), _relative(hubs), strict=True
-            )
+            _blend((self.pagerank_weight, rank), (self.authority_weight, authority)) or 0.0
+            for rank, authority in zip(above_base, _relative(authorities), strict=True)
         ]
         normalized = _relative(blended)
         return {
@@ -480,7 +405,7 @@ class GraphAuthoritySignalProvider:
                 explanation=(
                     f"{_level(normalized[i])} graph authority: cited by {cited_by[i]} of "
                     f"{len(order) - 1} other papers here (PageRank {ranks[i]:.3f}, "
-                    f"HITS authority {authorities[i]:.3f}, hub {hubs[i]:.3f})"
+                    f"HITS authority {authorities[i]:.3f})"
                 ),
             )
             for i, paper in enumerate(order)

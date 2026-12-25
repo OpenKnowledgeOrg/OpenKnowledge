@@ -108,6 +108,27 @@ PRESETS: Final[Mapping[BuiltinPresetName, ScoreWeights]] = MappingProxyType(
 )
 
 
+class CosineReference(Record):
+    """The cosines of one embedding model that mean unrelated (floor) and fully related (ceiling).
+
+    Measure both for the model that made the vectors, on the kind of pairs that are scored. Models
+    differ in the cosine they give unrelated texts, and so do query-paper and paper-paper pairs of
+    one model, so random paper pairs are no floor for scoring papers against a query.
+    """
+
+    floor: Cosine
+    ceiling: Cosine
+
+    @model_validator(mode="after")
+    def check_order(self) -> Self:
+        if self.floor >= self.ceiling:
+            raise ValueError("the floor must be below the ceiling")
+        return self
+
+    def scale(self, cosine: float) -> float:
+        return min(1.0, max(0.0, (cosine - self.floor) / (self.ceiling - self.floor)))
+
+
 class PaperSignalInput(Record):
     """What is known about one paper of the subgraph. ``None`` means unknown, never zero."""
 
@@ -115,8 +136,8 @@ class PaperSignalInput(Record):
     year: int | None = None
     citation_count: NonNegativeInt | None = None
     bm25_score: NonNegative | None = None
-    # Similarity to the query or to the seeds, whichever the caller ranks by. Leave it out for a
-    # paper without a vector: 0 is a real similarity, while a BM25 score of 0 means no match.
+    # Similarity to the query or to the seeds, whichever the caller ranks by. It only counts with
+    # a CosineReference. Leave it out for a paper without a vector, since 0 is a real similarity.
     semantic_cosine: Cosine | None = None
     fwci: NonNegative | None = None
     # OpenAlex citation_normalized_percentile.value, a fraction. 0.94 is the 94th percentile.

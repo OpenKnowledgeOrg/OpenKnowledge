@@ -145,7 +145,11 @@ def rank_correlation(
         raise ValueError("both scorings must cover the same papers")
 
     def comparable(value: float | None) -> float:
-        return -math.inf if value is None else round(value, 12)
+        if value is None:
+            return -math.inf
+        if not math.isfinite(value):
+            raise ValueError("scores must be finite")
+        return round(value, 12)
 
     pairs = sorted((comparable(scores[paper]), comparable(baseline[paper])) for paper in scores)
     xs, ys = [x for x, _ in pairs], [y for _, y in pairs]
@@ -274,45 +278,3 @@ def run_ablation(
         relevant=sum(grade > 0 for grade in judgments.values()),
         rows=tuple(rows),
     )
-
-
-def format_markdown(report: AblationReport) -> str:
-    """Render the report as a Markdown table, one row per configuration."""
-
-    def number(value: float | None) -> str:
-        return "n/a" if value is None else f"{value:.3f}"
-
-    header = (
-        "Configuration",
-        "nDCG@10",
-        "nDCG@20",
-        "P@10",
-        "R@50",
-        "MRR",
-        "Kendall τ-b",
-        "Spearman ρ",
-        "Recent@10",
-    )
-    lines = [f"| {' | '.join(header)} |", f"|---|{'---:|' * (len(header) - 1)}"]
-    for row in report.rows:
-        name = row.name.replace("|", "\\|")
-        metrics = row.metrics
-        cells = (
-            f"{name} (baseline)" if row.name == report.baseline else name,
-            number(metrics.ndcg_at_10),
-            number(metrics.ndcg_at_20),
-            number(metrics.precision_at_10),
-            number(metrics.recall_at_50),
-            number(metrics.mrr),
-            number(row.kendall_tau),
-            number(row.spearman_rho),
-            number(row.recent_share_at_10),
-        )
-        lines.append(f"| {' | '.join(cells)} |")
-    lines.append("")
-    lines.append(
-        f"{report.papers} papers, {report.relevant} relevant of {report.judged} judged. "
-        f"τ-b and ρ compare with {report.baseline}. Recent means published since "
-        f"{report.reference_year - report.recent_years + 1}."
-    )
-    return "\n".join(lines) + "\n"
