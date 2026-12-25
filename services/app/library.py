@@ -1,8 +1,8 @@
 """The library of the signed-in account, at /api/v1/library."""
 
 import asyncio
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Annotated
 from uuid import UUID
 
@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
+from starlette.types import Receive, Scope, Send
 
 from openknowledge_contracts.api import CorpusId, PaperBatch, PaperBatchRequest
 from openknowledge_contracts.library import (
@@ -32,7 +33,7 @@ from openknowledge_contracts.library import (
     SavedSearches,
 )
 from services.app.export import FORMATS, Entry, Writing
-from services.app.limits import DETAIL, EXPORTS, LIBRARY, LIBRARY_READS, Limiter, Work
+from services.app.limits import DETAIL, DOWNLOADS, EXPORTS, LIBRARY, LIBRARY_READS, Limiter, Work
 from services.app.papers import search
 from services.app.settings import Settings
 from services.app.user.identity import Account, Grant
@@ -45,8 +46,11 @@ from services.problem import RateLimited
 # of known length, and the largest page of notes adds a few MiB to the limit while it is written.
 EXPORT_PAGE = 20
 MAX_EXPORT_BYTES = 24 * 2**20
-# Pages of a full library, even when Postgres is slow. The browser waits longer.
-EXPORT_SECONDS = 60
+# Cloud Run ends a request of the app after 60 seconds: 20 to build a file and 40 to send it, in
+# pieces small enough that a client that stops reading holds little of it.
+EXPORT_SECONDS = 20
+SEND_SECONDS = 40
+SEND_PIECE = 2**20
 
 
 def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
@@ -309,6 +313,9 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
             chunks.append(chunk)
             return mark
 
+        # Held until the file is sent, the client has left or time is up: the file is in memory.
+        sending = AsyncExitStack()
+        await sending.enter_async_context(limiter.hold(grant.subject, DOWNLOADS))
         try:
             async with (
                 asyncio.timeout(EXPORT_SECONDS),
@@ -320,17 +327,55 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
                     mark = await page(account.id, None)
                 while mark:
                     mark = await page(account.id, mark)
-        except TimeoutError:
-            raise Problem(503, "export_timeout") from None
+        except BaseException as error:
+            await sending.aclose()
+            if isinstance(error, TimeoutError):
+                raise Problem(503, "export_timeout") from None
+            raise
         name = f"openknowledge-library.{format.extension}"
         headers = {
             "Content-Disposition": f'attachment; filename="{name}"',
             "Content-Length": str(size),
         }
-        # The chunks as they are, without a copy of the whole file.
-        return StreamingResponse(iter(chunks), media_type=format.media_type, headers=headers)
+        return _Download(chunks, format.media_type, headers, sending.aclose)
 
     return router
+
+
+class _Download(StreamingResponse):
+    """A finished file, sent in small pieces. Then, or when sending fails, it calls done."""
+
+    def __init__(
+        self,
+        chunks: list[bytes],
+        media_type: str,
+        headers: dict[str, str],
+        done: Callable[[], Awaitable[object]],
+    ) -> None:
+        super().__init__(iter(()), media_type=media_type, headers=headers)
+        self._chunks = chunks
+        self._done = done
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            # A client that stops reading stops it here. Cut off, the file is shorter than its
+            # length, which the browser and Python's clients take as a failed download.
+            async with asyncio.timeout(SEND_SECONDS):
+                start = {"type": "http.response.start", "status": 200, "headers": self.raw_headers}
+                await send(start)
+                for i, chunk in enumerate(self._chunks):
+                    # Freed as it goes.
+                    self._chunks[i] = b""
+                    for at in range(0, len(chunk), SEND_PIECE):
+                        piece = chunk[at : at + SEND_PIECE]
+                        await send({"type": "http.response.body", "body": piece, "more_body": True})
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+        except TimeoutError:
+            # Logged by the server as a response that ended early. Its place is free again.
+            return
+        finally:
+            self._chunks.clear()
+            await self._done()
 
 
 def _encoded(writing: Writing, entries: list[Entry], *, done: bool) -> bytes:

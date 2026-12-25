@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import re
+import socket
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import date
@@ -25,6 +27,7 @@ from services.app.user.database import pool
 from services.app.user.library import Library, LibraryFull, Maxima
 from services.observability import logger
 from tests import test_user_access as access
+from tests.test_alpha_search import serving
 from tests.test_graph_postgres import connect
 from tests.test_user_access import Hosted, client
 
@@ -520,9 +523,8 @@ async def test_an_export_is_written_in_pages_and_refused_beyond_its_size(
     assert PRIVATE[0] not in caplog.text
 
 
-async def test_one_export_runs_at_a_time(
-    hosted: Hosted, search: list[list[str]], monkeypatch: pytest.MonkeyPatch
-) -> None:
+def gated(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    """Exports that wait for the event before their first query."""
     gate = asyncio.Event()
     references = Library.references
 
@@ -531,20 +533,93 @@ async def test_one_export_runs_at_a_time(
         return await references(*args, **kwargs)  # pyright: ignore[reportArgumentType]
 
     monkeypatch.setattr(Library, "references", held)
+    return gate
+
+
+async def test_three_exports_at_most_one_each(
+    hosted: Hosted, search: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = gated(monkeypatch)
     params = {"format": "ris"}
     async with (
         person(hosted, "user_A") as a,
         person(hosted, "user_B") as b,
         person(hosted, "user_C") as c,
+        person(hosted, "user_D") as d,
     ):
-        running = asyncio.create_task(a.get(f"{LIBRARY}/export", params=params))
-        await asyncio.sleep(0.1)
-        waiting = asyncio.create_task(b.get(f"{LIBRARY}/export", params=params))
-        await asyncio.sleep(0.1)
-        refused = await c.get(f"{LIBRARY}/export", params=params)
-        assert (refused.status_code, refused.headers["Retry-After"]) == (429, "5")
+        running: list[asyncio.Task[httpx.Response]] = []
+        for browser in (a, b, c):
+            running.append(asyncio.create_task(browser.get(f"{LIBRARY}/export", params=params)))
+            await asyncio.sleep(0.1)
+        for browser in (a, d):
+            refused = await browser.get(f"{LIBRARY}/export", params=params)
+            assert (refused.status_code, refused.headers["Retry-After"]) == (429, "5")
         gate.set()
-        assert [(await t).status_code for t in (running, waiting)] == [200, 200]
+        assert [(await t).status_code for t in running] == [200, 200, 200]
+
+
+@asynccontextmanager
+async def raw(url: str, browser: httpx.AsyncClient) -> AsyncGenerator[asyncio.StreamReader]:
+    """An export over a socket that reads only when the test does."""
+    host, port = url.removeprefix("http://").split(":")
+    sock = socket.socket()
+    # A small window, so that the server soon has to wait.
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    sock.connect((host, int(port)))
+    reader, writer = await asyncio.open_connection(sock=sock)
+    cookies = "; ".join(f"{name}={value}" for name, value in browser.cookies.items())
+    lines = [
+        f"GET {LIBRARY}/export?format=bibtex&notes=true HTTP/1.1",
+        f"Host: {browser.base_url.host}",
+        "X-Forwarded-Proto: https",
+        f"Cookie: {cookies}",
+        *(f"{name}: {value}" for name, value in browser.headers.items()),
+    ]
+    writer.write(("\r\n".join(lines) + "\r\n\r\n").encode())
+    await writer.drain()
+    try:
+        yield reader
+    finally:
+        writer.close()
+
+
+async def test_a_download_that_stalls_is_cut_off_and_frees_its_place(
+    hosted: Hosted, search: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("services.app.library.SEND_SECONDS", 1)
+    async with person(hosted, "user_A") as a, serving(hosted.app, proxy=True) as url:
+        await a.put(f"{LIBRARY}/papers/7")
+        # Some 23 MiB of BibTeX, more than the buffers of a connection hold.
+        await hosted.database.run("""
+            INSERT INTO app.saved_papers (account_id, paper_id, citation, note)
+            SELECT account_id, (1000 + g)::text, citation, repeat('\\', 20000)
+            FROM app.saved_papers, generate_series(1, 74) g
+        """)
+        async with raw(url, a) as stalled:
+            ris = {"format": "ris"}
+            await asyncio.sleep(0.5)
+            assert (await a.get(f"{LIBRARY}/export", params=ris)).status_code == 429
+            await asyncio.sleep(2)
+            # Its place is free while it still holds the connection.
+            assert (await a.get(f"{LIBRARY}/export", params=ris)).is_success
+            async with asyncio.timeout(20):
+                head = await stalled.readuntil(b"\r\n\r\n")
+                length = re.search(rb"content-length: (\d+)", head, re.I)
+                assert length
+                body = await stalled.read()
+            assert head.startswith(b"HTTP/1.1 200") and 0 < len(body) < int(length[1])
+
+
+async def test_a_client_that_leaves_while_its_export_is_built_frees_its_place(
+    hosted: Hosted, search: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = gated(monkeypatch)
+    async with person(hosted, "user_A") as a, serving(hosted.app, proxy=True) as url:
+        async with raw(url, a):
+            await asyncio.sleep(0.2)
+        await asyncio.sleep(0.2)
+        gate.set()
+        assert (await a.get(f"{LIBRARY}/export", params={"format": "ris"})).is_success
 
 
 async def test_outdated_rows_stay_visible_and_deletable(

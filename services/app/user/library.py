@@ -324,10 +324,6 @@ class Library:
         mark = (rows[-1].saved_at, rows[-1].paper_id) if len(rows) == limit else None
         return [(_reference(row)[0], row.note) for row in rows], mark
 
-    async def has_folder(self, account: UUID, folder: UUID) -> bool:
-        async with self._engine.begin() as c:
-            return await self._has_folder(c, account, folder)
-
     async def _has_folder(self, c: AsyncConnection, account: UUID, folder: UUID) -> bool:
         sql = "SELECT 1 FROM app.library_folders WHERE account_id = :a AND id = :folder"
         return await _one(c, sql, a=account, folder=folder) is not None
