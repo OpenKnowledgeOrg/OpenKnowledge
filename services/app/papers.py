@@ -67,10 +67,6 @@ def _without_text[T: Paper](paper: T) -> T:
     return type(paper).model_validate({**paper.model_dump(include=_METADATA), **_NO_TEXT})
 
 
-# The one client of RESOLVING, so that its place counts for all clients together.
-_EVERYONE = object()
-
-
 def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
     # A dependency, so that it runs before the parameters are validated.
     async def admitted(request: Request) -> Client:
@@ -150,7 +146,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
         # Takes the place of a search, which shares the slots of the search service.
         async with (
             connected(request),
-            limiter.hold(_EVERYONE, RESOLVING),
+            limiter.hold(client, RESOLVING),
             limiter.hold(client, SEARCH),
         ):
             result = await read(request, "papers/resolve", ResolveResponse, found)

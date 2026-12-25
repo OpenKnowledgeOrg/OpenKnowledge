@@ -250,11 +250,12 @@ the single instance and worker described above.
 with one small search each, two at a time, each looking at ten hits with no rescoring and stopping
 after 3 seconds. It follows the rules of search: who may call it, which text is shown, its body
 slots and its search places. Only one resolve request of all clients at a time takes or waits for a
-search place; another gets `429` with `Retry-After` at once, so lists leave the other places to
-searches and OpenSearch runs at most one search more than the search service has slots. A reference
-whose search fails or runs out of time is answered as `not_checked`, never as not found, and the
-request fails only if none could be checked. Its own rate, `RESOLVE`, takes a list of 300
-references, sent as 12 requests one after another, within its burst; a longer list waits for
+search place. One request of another client may wait up to 15 seconds and goes before the next part
+of the list that held the place; any more get `429` with `Retry-After` at once. So lists leave the
+other places to searches and OpenSearch runs at most one search more than the search service has
+slots. A reference whose search fails or runs out of time is answered as `not_checked`, never as not
+found, and the request fails only if none could be checked. Its own rate, `RESOLVE`, takes a list of
+300 references, sent as 12 requests one after another, within its burst; a longer list waits for
 `Retry-After`. A title alone never matches: the year and first author must agree, no other paper may
 have that title and year, and no DOI or arXiv ID of the reference may differ from the paper's. The
 same holds for a DOI or arXiv ID: it matches only one paper whose other identifier does not differ,

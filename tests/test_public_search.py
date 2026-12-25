@@ -600,14 +600,19 @@ async def test_resolve_route(monkeypatch: pytest.MonkeyPatch) -> None:
         # An answer that does not fit the request is an upstream failure.
         two = {"references": [{"doi": "10.1000/x"}, {"doi": "10.1000/y"}]}
         assert (await c.post(PAPERS + "/resolve", json=two)).status_code == 503
-        # One list is matched at a time, of all clients; another is refused at once.
+        # One list is matched at a time, of all clients. One request of another client waits and
+        # goes before the next part of the first list; any more are refused at once.
         entered.clear()
         release.clear()
         first = asyncio.create_task(c.post(PAPERS + "/resolve", json=body))
         await entered.wait()
-        other = await c.post(
-            PAPERS + "/resolve", json=body, headers=sender("192.0.2.2")
+        waiting = asyncio.create_task(
+            c.post(PAPERS + "/resolve", json=body, headers=sender("192.0.2.2"))
         )
-        assert other.status_code == 429 and other.headers["retry-after"]
+        await asyncio.sleep(0.2)
+        third = await c.post(PAPERS + "/resolve", json=body, headers=sender("192.0.2.3"))
+        assert third.status_code == 429 and third.headers["retry-after"]
+        entered.clear()
         release.set()
         assert (await first).status_code == 200
+        assert (await waiting).status_code == 200

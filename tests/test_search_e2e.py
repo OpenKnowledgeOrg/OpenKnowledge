@@ -27,7 +27,7 @@ from services.search.result import Reply
 from tests import test_load_e2e as load_e2e
 from tests.test_alpha_search import check_indexed_search
 from tests.test_load_e2e import BUCKET, FIXTURE, archive, archive_diff, ran
-from tests.test_resolve_papers import check_resolve
+from tests.test_resolve_papers import check_common_titles, check_resolve
 
 # The same compose stack, started once more for this module, and the same skip without Docker.
 ports = load_e2e.ports
@@ -123,6 +123,7 @@ def test_a_base_pass_then_a_diff_pass_keep_the_index_current(ports: dict[str, st
     ).json().keys() == {physical}
     asyncio.run(check_indexed_search(f"http://127.0.0.1:{ports['OPENSEARCH_PORT']}", physical))
     asyncio.run(check_resolve(f"http://127.0.0.1:{ports['OPENSEARCH_PORT']}", physical))
+    asyncio.run(check_common_titles(f"http://127.0.0.1:{ports['OPENSEARCH_PORT']}"))
     assert paper_ids(ports, "https://arxiv.org/abs/2609.00001v7") == ["101"]
     hits = search(ports, {"match_phrase": {"title": "A Synthetic Paper"}})
     assert [hit["_source"]["corpusid"] for hit in hits] == ["101"]

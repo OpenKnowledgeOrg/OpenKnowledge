@@ -1,7 +1,8 @@
 """Matching reference lists through the app and search, against a real OpenSearch.
 
-test_search_e2e runs ``check_resolve`` on the index it builds. Set OK_TEST_OPENSEARCH_URL to a
-disposable OpenSearch on loopback, without security, to run it here on a few hand-made documents.
+test_search_e2e runs ``check_resolve`` on the index it builds, and ``check_common_titles`` on an
+index of its own. Set OK_TEST_OPENSEARCH_URL to a disposable OpenSearch on loopback, without
+security, to run both here on a few hand-made documents.
 """
 
 import json
@@ -94,7 +95,14 @@ _OTHERS = [
 ]
 
 
-async def check_common_titles() -> None:
+def _point(to: list[str], away: list[str]) -> dict[str, Any]:
+    """Alias actions that move the papers alias from some indexes to others."""
+    moves = [("remove", name) for name in away] + [("add", name) for name in to]
+    return {"actions": [{move: {"index": name, "alias": PAPERS.name}} for move, name in moves]}
+
+
+async def check_common_titles(origin: str) -> None:
+    """Match against an index of its own, to which the alias points for as long as this runs."""
     references: list[dict[str, Any]] = [
         {"title": "Introduction", "author": "Wang", "year": 2020},
         # The paper has no DOI, so the reference's DOI does not differ from it.
@@ -102,9 +110,29 @@ async def check_common_titles() -> None:
         {"title": "Introduction", "author": "Li3", "year": 2019},
         {"arxiv": "math.GT/0309136v1"},
     ]
-    async with search_client(os.environ["OK_TEST_OPENSEARCH_URL"]) as client:
-        response = await client.post(RESOLVE, json={"references": references})
-        result = response.raise_for_status().json()["data"]
+    index = f"papers-v3-common-{uuid4().hex}"
+    mapped = index_body(PAPERS, shards=1)
+    async with httpx.AsyncClient(base_url=origin, trust_env=False, timeout=30) as store:
+        created = await store.put(
+            index, json={"mappings": mapped.mappings, "settings": mapped.settings}
+        )
+        created.raise_for_status()
+        aliased = await store.get(f"_alias/{PAPERS.name}")
+        before = list(aliased.json()) if aliased.status_code == 200 else []
+
+        try:
+            for item in _OTHERS:
+                put = await store.put(f"{index}/_doc/{item['corpusid']}", json=item)
+                put.raise_for_status()
+            (await store.post(f"{index}/_refresh")).raise_for_status()
+            (await store.post("_aliases", json=_point([index], before))).raise_for_status()
+            async with search_client(origin) as client:
+                response = await client.post(RESOLVE, json={"references": references})
+                result = response.raise_for_status().json()["data"]
+        finally:
+            if before:
+                (await store.post("_aliases", json=_point(before, [index]))).raise_for_status()
+            await store.delete(index)
     assert [(r["status"], r["by"]) for r in result] == [
         ("matched", "title"),
         ("matched", "title"),
@@ -170,19 +198,18 @@ async def test_resolve_against_opensearch() -> None:
         "externalids": {"DOI": "10.1000/EXAMPLE.1", "ArXiv": "2609.00001"},
         "source_release": "2026-10-13",
     }
-    async with httpx.AsyncClient(base_url=origin, trust_env=False) as store:
+    async with httpx.AsyncClient(base_url=origin, trust_env=False, timeout=30) as store:
         created = await store.put(
             index, json={"mappings": body.mappings, "settings": body.settings}
         )
         created.raise_for_status()
         try:
-            for item in [document, *_OTHERS]:
-                await store.put(f"{index}/_doc/{item['corpusid']}", json=item)
+            await store.put(f"{index}/_doc/{document['corpusid']}", json=document)
             await store.post(f"{index}/_refresh")
             await store.post(
                 "_aliases", json={"actions": [{"add": {"index": index, "alias": PAPERS.name}}]}
             )
             await check_resolve(origin, index)
-            await check_common_titles()
+            await check_common_titles(origin)
         finally:
             await store.delete(index)
