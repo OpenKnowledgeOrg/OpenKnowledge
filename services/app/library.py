@@ -29,14 +29,14 @@ from openknowledge_contracts.library import (
     SavedSearches,
 )
 from services.app.export import WRITERS, Entry
-from services.app.ingress import identify
 from services.app.limits import DETAIL, LIBRARY, LIBRARY_READS, Limiter, Work
 from services.app.papers import search
 from services.app.settings import Settings
 from services.app.user.identity import Account, Grant
-from services.app.user.library import Library, LibraryFull, Maxima
+from services.app.user.library import Library, LibraryFull, Maxima, unmigrated
 from services.app.user.sessions import Sessions
 from services.http import Problem, connected, read_json
+from services.problem import RateLimited
 
 
 def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
@@ -67,7 +67,10 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
 
     @asynccontextmanager
     async def checked(request: Request, grant: Grant) -> AsyncGenerator[Account]:
-        """The account. A full library is logged as a warning, with its kind and account."""
+        """The account, with the library's own troubles named in the log.
+
+        A full library is a warning, with its kind and account.
+        """
         async with sessions.account(request, grant) as account:
             try:
                 yield account
@@ -76,6 +79,15 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
                 request.state.account = account.id
                 request.state.warning = True
                 raise
+            except Exception as error:
+                # An app that runs before migration 00004. The check names this code in the log.
+                if unmigrated(error):
+                    raise Problem(503, "library_not_migrated") from None
+                raise
+
+    # Accounts that are saving a paper now. One save at a time each, so that nobody fills the
+    # place of paper pages that everybody shares.
+    saving: set[str] = set()
 
     @router.get("/papers")
     async def papers(
@@ -94,7 +106,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
 
     async def listed(request: Request, grant: Grant, query: LibraryFilter) -> SavedPapers:
         store = opened()
-        async with sessions.account(request, grant) as account:
+        async with checked(request, grant) as account:
             page = await store.papers(account.id, query)
         if page is None:
             raise Problem(404, "folder_not_found")
@@ -105,7 +117,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
         """Which of these papers are saved, as for a page of search results."""
         store = opened()
         lookup = await body(request, grant, SavedLookup, LIBRARY_READS)
-        async with sessions.account(request, grant) as account:
+        async with checked(request, grant) as account:
             return SavedIds(ids=await store.saved(account.id, lookup.ids))
 
     @router.put("/papers/{paper_id}")
@@ -115,17 +127,24 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
         """Save a paper with what search knows about it now. Saving it again changes nothing."""
         store = opened()
         limiter.spend(grant.subject, LIBRARY)
-        async with sessions.account(request, grant) as account:
+        async with checked(request, grant) as account:
             saved = await store.find(account.id, paper_id)
         if saved:
             return saved
-        lookup = PaperBatchRequest(ids=[paper_id])
-        async with connected(request), limiter.admit(identify(request, config), DETAIL):
-            found = await search(config, request, "papers/batch", PaperBatch, lookup)
-        if [paper.id for paper in found.data] != [paper_id]:
-            raise Problem(404, "paper_not_found")
-        async with checked(request, grant) as account:
-            return await store.save(account.id, Reference.of(found.data[0]))
+        if grant.subject in saving:
+            raise RateLimited()
+        saving.add(grant.subject)
+        try:
+            lookup = PaperBatchRequest(ids=[paper_id])
+            # Counted per person, so that saves never use up the paper pages of an address.
+            async with connected(request), limiter.admit(grant.subject, DETAIL):
+                found = await search(config, request, "papers/batch", PaperBatch, lookup)
+            if [paper.id for paper in found.data] != [paper_id]:
+                raise Problem(404, "paper_not_found")
+            async with checked(request, grant) as account:
+                return await store.save(account.id, Reference.of(found.data[0]))
+        finally:
+            saving.discard(grant.subject)
 
     @router.delete("/papers/{paper_id}", status_code=204)
     async def remove(
@@ -133,7 +152,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
     ) -> None:
         store = opened()
         limiter.spend(grant.subject, LIBRARY)
-        async with sessions.account(request, grant) as account:
+        async with checked(request, grant) as account:
             await store.remove(account.id, paper_id)
 
     @router.put("/papers/{paper_id}/note")
@@ -142,7 +161,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
     ) -> SavedPaper:
         store = opened()
         change = await body(request, grant, NoteChange)
-        async with sessions.account(request, grant) as account:
+        async with checked(request, grant) as account:
             saved = await store.note(account.id, paper_id, change.note)
         if saved is None:
             raise Problem(404, "paper_not_saved")
@@ -151,7 +170,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
     @router.get("/folders")
     async def folders(request: Request, grant: Annotated[Grant, Depends(granted)]) -> Folders:
         store = opened()
-        async with sessions.account(request, grant) as account:
+        async with checked(request, grant) as account:
             return Folders(data=await store.folders(account.id))
 
     @router.post("/folders", status_code=201)
@@ -167,7 +186,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
     ) -> Folder:
         store = opened()
         change = await body(request, grant, FolderChange)
-        async with sessions.account(request, grant) as account:
+        async with checked(request, grant) as account:
             folder = await store.change_folder(account.id, folder_id, change.name, change.colour)
         if folder is None:
             raise Problem(404, "folder_not_found")
@@ -179,7 +198,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
     ) -> None:
         store = opened()
         limiter.spend(grant.subject, LIBRARY)
-        async with sessions.account(request, grant) as account:
+        async with checked(request, grant) as account:
             await store.delete_folder(account.id, folder_id)
 
     async def file(
@@ -187,7 +206,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
     ) -> None:
         store = opened()
         limiter.spend(grant.subject, LIBRARY)
-        async with sessions.account(request, grant) as account:
+        async with checked(request, grant) as account:
             if not await store.file(account.id, folder_id, paper_id, inside):
                 raise Problem(404, "not_found")
 
@@ -214,7 +233,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
         request: Request, grant: Annotated[Grant, Depends(granted)]
     ) -> SavedSearches:
         store = opened()
-        async with sessions.account(request, grant) as account:
+        async with checked(request, grant) as account:
             return SavedSearches(data=await store.searches(account.id))
 
     @router.post("/searches", status_code=201)
@@ -232,7 +251,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
     ) -> None:
         store = opened()
         limiter.spend(grant.subject, LIBRARY)
-        async with sessions.account(request, grant) as account:
+        async with checked(request, grant) as account:
             await store.delete_search(account.id, search_id)
 
     @router.get("/export")
@@ -243,7 +262,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
     ) -> Response:
         store = opened()
         limiter.spend(grant.subject, LIBRARY)
-        async with sessions.account(request, grant) as account:
+        async with checked(request, grant) as account:
             references = await store.references(account.id, query.folder)
         if references is None:
             raise Problem(404, "folder_not_found")

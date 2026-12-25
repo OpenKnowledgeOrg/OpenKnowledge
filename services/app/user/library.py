@@ -1,14 +1,16 @@
 """The library of each account. Schema and rights are in migrations/postgres."""
 
+import json
 from dataclasses import dataclass
 from typing import Any, Literal
 from uuid import UUID
 
+from pydantic import ValidationError
 from sqlalchemy import Row, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from openknowledge_contracts.api import SearchRequest
+from openknowledge_contracts.api import PaperIds, SearchRequest
 from openknowledge_contracts.library import (
     Colour,
     Folder,
@@ -22,16 +24,18 @@ from openknowledge_contracts.library import (
     SavedSearch,
 )
 from services.http import Problem
+from services.observability import logger
 
 _PAPER = """
-    p.citation, p.note, p.saved_at, ARRAY(
+    p.account_id, p.paper_id, p.citation, p.note, p.saved_at, ARRAY(
         SELECT f.folder_id FROM app.folder_papers f
         WHERE f.account_id = p.account_id AND f.paper_id = p.paper_id ORDER BY f.folder_id
     ) AS folders
 """
 _FOLDER = """
-    id, name, colour, created_at, (
-        SELECT count(*) FROM app.folder_papers f WHERE f.folder_id = d.id
+    id, account_id, name, colour, created_at, (
+        SELECT count(*) FROM app.folder_papers f
+        WHERE f.account_id = d.account_id AND f.folder_id = d.id
     ) AS paper_count
 """
 # Saved papers in one folder, or whose title, author names or note contain the filter.
@@ -48,6 +52,13 @@ _WITHIN = """
             WHERE a.name ILIKE :pattern ESCAPE '\\'
         ))
 """
+
+
+# A repeated creation whose ID this account already uses for something else.
+def _conflict() -> Problem:
+    return Problem(409, "id_conflict")
+
+
 # The unique index on each account's folder names, compared trimmed and ignoring case.
 _FOLDER_NAME = "library_folders_name"
 
@@ -69,6 +80,11 @@ class Maxima:
     searches: int
 
 
+def unmigrated(error: Exception) -> bool:
+    """Whether the library tables are missing: an app that runs before migration 00004."""
+    return isinstance(error, ProgrammingError) and getattr(error.orig, "sqlstate", None) == "42P01"
+
+
 def _pattern(q: str | None) -> str | None:
     """The filter as a LIKE pattern, with its own wildcards taken literally."""
     if q is None:
@@ -84,22 +100,69 @@ def _named(error: IntegrityError) -> Problem:
     raise error
 
 
+def _outdated(kind: str, row: Row[Any], item: object) -> None:
+    """A stored item that the contracts no longer accept. Its content stays out of the log."""
+    event = {"library": "outdated", "kind": kind, "account": str(row.account_id), "id": str(item)}
+    logger.warning(json.dumps(event))
+
+
+def _reference(row: Row[Any]) -> tuple[Reference, bool]:
+    """The stored reference, or only its ID if it no longer fits. True when outdated."""
+    try:
+        return Reference.model_validate(row.citation), False
+    except ValidationError:
+        _outdated("saved_paper", row, row.paper_id)
+    none = PaperIds(doi=None, arxiv=None, pmid=None)
+    return Reference(
+        id=row.paper_id,
+        ids=none,
+        title=None,
+        author_count=None,
+        venue=None,
+        year=None,
+        authors=[],
+        journal=None,
+        volume=None,
+        pages=None,
+        publication_date=None,
+        publication_types=[],
+    ), True
+
+
 def _paper(row: Row[Any]) -> SavedPaper:
+    reference, outdated = _reference(row)
     return SavedPaper(
-        paper=Reference.model_validate(row.citation),
+        paper=reference,
         note=row.note,
         folders=row.folders,
         saved_at=row.saved_at,
+        outdated=outdated,
     )
+
+
+def _folder(row: Row[Any]) -> Folder:
+    try:
+        return Folder.model_validate(row, from_attributes=True)
+    except ValidationError:
+        # Only its colour can be out of date, and the folder stays usable in the default one.
+        _outdated("folder", row, row.id)
+        return Folder(
+            id=row.id,
+            name=row.name,
+            colour="accent",
+            paper_count=row.paper_count,
+            created_at=row.created_at,
+        )
 
 
 def _search(row: Row[Any]) -> SavedSearch:
-    return SavedSearch(
-        id=row.id,
-        name=row.name,
-        request=SearchRequest.model_validate(row.request),
-        created_at=row.created_at,
-    )
+    try:
+        request = SearchRequest.model_validate(row.request)
+    except ValidationError:
+        # Shown and deletable, but no longer runnable.
+        _outdated("saved_search", row, row.id)
+        request = None
+    return SavedSearch(id=row.id, name=row.name, request=request, created_at=row.created_at)
 
 
 async def _one(connection: AsyncConnection, sql: str, **values: object) -> Row[Any] | None:
@@ -231,12 +294,13 @@ class Library:
                 return None
             rows = await c.execute(
                 text(f"""
-                    SELECT citation, note FROM app.saved_papers p WHERE account_id = :a {_WITHIN}
+                    SELECT account_id, paper_id, citation, note
+                    FROM app.saved_papers p WHERE account_id = :a {_WITHIN}
                     ORDER BY saved_at, paper_id
                 """),
                 dict(a=account, folder=folder, pattern=None),
             )
-            return [(Reference.model_validate(row.citation), row.note) for row in rows]
+            return [(_reference(row)[0], row.note) for row in rows]
 
     async def _has_folder(self, c: AsyncConnection, account: UUID, folder: UUID) -> bool:
         sql = "SELECT 1 FROM app.library_folders WHERE account_id = :a AND id = :folder"
@@ -251,23 +315,34 @@ class Library:
                 """),
                 dict(a=account),
             )
-            return [Folder.model_validate(row, from_attributes=True) for row in rows]
+            return [_folder(row) for row in rows]
 
     async def create_folder(self, account: UUID, folder: NewFolder) -> Folder:
-        """A name that the account already has is refused, also when two arrive together."""
+        """A folder, or the same one again if it exists with this content.
+
+        A name that the account already has is refused, also when two arrive together.
+        """
         try:
             async with self._engine.begin() as c:
                 await _lock(c, account)
+                sql = (
+                    f"SELECT {_FOLDER} FROM app.library_folders d WHERE account_id = :a AND id = :i"
+                )
+                if before := await _one(c, sql, a=account, i=folder.id):
+                    if (before.name, before.colour) != (folder.name, folder.colour):
+                        raise _conflict()
+                    return _folder(before)
                 row = await _one(
                     c,
                     f"""
-                        INSERT INTO app.library_folders AS d (account_id, name, colour)
-                        SELECT CAST(:a AS uuid), :name, :colour
+                        INSERT INTO app.library_folders AS d (account_id, id, name, colour)
+                        SELECT CAST(:a AS uuid), :id, :name, :colour
                         WHERE (SELECT count(*) FROM app.library_folders WHERE account_id = :a)
                             < :most
                         RETURNING {_FOLDER}
                     """,
                     a=account,
+                    id=folder.id,
                     name=folder.name,
                     colour=folder.colour,
                     most=self._maxima.folders,
@@ -276,7 +351,7 @@ class Library:
             raise _named(error) from None
         if row is None:
             raise LibraryFull("folders")
-        return Folder.model_validate(row, from_attributes=True)
+        return _folder(row)
 
     async def change_folder(
         self, account: UUID, folder: UUID, name: str | None, colour: Colour | None
@@ -297,7 +372,7 @@ class Library:
                 )
         except IntegrityError as error:
             raise _named(error) from None
-        return None if row is None else Folder.model_validate(row, from_attributes=True)
+        return None if row is None else _folder(row)
 
     async def delete_folder(self, account: UUID, folder: UUID) -> None:
         """Its papers stay in the library."""
@@ -326,14 +401,19 @@ class Library:
                     WHERE account_id = :a AND folder_id = :folder AND paper_id = :p
                 """
             )
-            await c.execute(text(change), dict(a=account, folder=folder, p=paper))
+            try:
+                async with c.begin_nested():
+                    await c.execute(text(change), dict(a=account, folder=folder, p=paper))
+            except IntegrityError:
+                # The folder or paper was deleted after the checks above.
+                return False
         return True
 
     async def searches(self, account: UUID) -> list[SavedSearch]:
         async with self._engine.begin() as c:
             rows = await c.execute(
                 text("""
-                    SELECT id, name, request, created_at FROM app.saved_searches
+                    SELECT id, account_id, name, request, created_at FROM app.saved_searches
                     WHERE account_id = :a ORDER BY created_at DESC, id
                 """),
                 dict(a=account),
@@ -341,17 +421,26 @@ class Library:
             return [_search(row) for row in rows]
 
     async def save_search(self, account: UUID, search: NewSavedSearch) -> SavedSearch:
+        """A saved search, or the same one again if it exists with this content."""
+        returned = "id, account_id, name, request, created_at"
         async with self._engine.begin() as c:
             await _lock(c, account)
+            sql = f"SELECT {returned} FROM app.saved_searches WHERE account_id = :a AND id = :id"
+            if before := await _one(c, sql, a=account, id=search.id):
+                kept = _search(before)
+                if (kept.name, kept.request) != (search.name, search.request):
+                    raise _conflict()
+                return kept
             row = await _one(
                 c,
-                """
-                    INSERT INTO app.saved_searches (account_id, name, request)
-                    SELECT CAST(:a AS uuid), :name, CAST(:request AS jsonb)
+                f"""
+                    INSERT INTO app.saved_searches (account_id, id, name, request)
+                    SELECT CAST(:a AS uuid), :id, :name, CAST(:request AS jsonb)
                     WHERE (SELECT count(*) FROM app.saved_searches WHERE account_id = :a) < :most
-                    RETURNING id, name, request, created_at
+                    RETURNING {returned}
                 """,
                 a=account,
+                id=search.id,
                 name=search.name,
                 request=search.request.model_dump_json(exclude_defaults=True),
                 most=self._maxima.searches,

@@ -2,13 +2,16 @@
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import date
+from functools import partial
+from uuid import uuid4
 
 import httpx
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 
 from openknowledge_contracts.api import Citation, CitedPaper, PaperBatch, PaperIds
 from openknowledge_contracts.library import (
@@ -77,6 +80,11 @@ def search(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     return asked
 
 
+def new(name: str, **values: object) -> dict[str, object]:
+    """A folder or saved search, with an ID of the client's choosing."""
+    return {"id": str(uuid4()), "name": name, **values}
+
+
 @asynccontextmanager
 async def person(hosted: Hosted, subject: str) -> AsyncGenerator[httpx.AsyncClient]:
     """Another browser, signed in as somebody else."""
@@ -105,18 +113,18 @@ async def test_two_people_never_see_each_others_library(
         assert missing.status_code == 404 and missing.json()["code"] == "paper_not_found"
         note = {"note": PRIVATE[0]}
         assert (await a.put(f"{LIBRARY}/papers/7/note", json=note)).json()["note"] == PRIVATE[0]
-        folder = (await a.post(f"{LIBRARY}/folders", json={"name": PRIVATE[1]})).json()
+        folder = (await a.post(f"{LIBRARY}/folders", json=new(PRIVATE[1]))).json()
         assert folder["colour"] == "accent" and folder["paper_count"] == 0
         # A folder name once per account, trimmed and ignoring case, also on a rename.
-        again = await a.post(f"{LIBRARY}/folders", json={"name": " PRIVATE folder "})
+        again = await a.post(f"{LIBRARY}/folders", json=new(" PRIVATE folder "))
         assert (again.status_code, again.json()["code"]) == (409, "folder_exists")
-        other = (await a.post(f"{LIBRARY}/folders", json={"name": "Other"})).json()
+        other = (await a.post(f"{LIBRARY}/folders", json=new("Other"))).json()
         renamed = await a.patch(f"{LIBRARY}/folders/{other['id']}", json={"name": PRIVATE[1]})
         assert (renamed.status_code, renamed.json()["code"]) == (409, "folder_exists")
         assert (await a.delete(f"{LIBRARY}/folders/{other['id']}")).status_code == 204
         inside = f"{LIBRARY}/folders/{folder['id']}/papers/7"
         assert (await a.put(inside)).status_code == 204
-        query = {"name": "Query", "request": {"q": PRIVATE[2], "year_from": 2020}}
+        query = new("Query", request={"q": PRIVATE[2], "year_from": 2020})
         assert (await a.post(f"{LIBRARY}/searches", json=query)).status_code == 201
 
         # Filtered by title, author names and the note, without LIKE wildcards of its own.
@@ -148,7 +156,7 @@ async def test_two_people_never_see_each_others_library(
         page = (await b.post(f"{LIBRARY}/papers/query", json={"q": "line two"})).json()
         assert page["data"] == [] and page["meta"]["total"] == 0
         # Folder names are only compared within one account.
-        mine = await b.post(f"{LIBRARY}/folders", json={"name": PRIVATE[1]})
+        mine = await b.post(f"{LIBRARY}/folders", json=new(PRIVATE[1]))
         assert mine.status_code == 201
         assert (await b.delete(f"{LIBRARY}/folders/{mine.json()['id']}")).status_code == 204
         for request, code in (
@@ -202,9 +210,9 @@ async def test_bad_input_is_refused(hosted: Hosted, search: list[list[str]]) -> 
             ("papers/7/note", {"note": "x", "other": 1}),
         ):
             assert (await a.put(f"{LIBRARY}/{path}", json=body)).status_code == 400
-        for body in ({"name": " "}, {"name": "x" * 101}, {"name": "x", "colour": "#fff"}):
+        for body in (new(" "), new("x" * 101), new("x", colour="#fff"), {"name": "x"}):
             assert (await a.post(f"{LIBRARY}/folders", json=body)).status_code == 400
-        query = {"name": "x", "request": {"q": "x", "limit": 1000}}
+        query = new("x", request={"q": "x", "limit": 1000})
         assert (await a.post(f"{LIBRARY}/searches", json=query)).status_code == 400
         assert (await a.get(f"{LIBRARY}/papers", params={"limit": 101})).status_code == 400
         for body in ({"q": ""}, {"q": "x" * 101}, {"q": "\x00"}, {"q": "x", "other": 1}):
@@ -221,9 +229,9 @@ async def test_deleting_the_account_deletes_its_library(
 ) -> None:
     async with person(hosted, "user_A") as a:
         await a.put(f"{LIBRARY}/papers/7")
-        folder = (await a.post(f"{LIBRARY}/folders", json={"name": "F"})).json()
+        folder = (await a.post(f"{LIBRARY}/folders", json=new("F"))).json()
         await a.put(f"{LIBRARY}/folders/{folder['id']}/papers/7")
-        await a.post(f"{LIBRARY}/searches", json={"name": "S", "request": {"q": "x"}})
+        await a.post(f"{LIBRARY}/searches", json=new("S", request={"q": "x"}))
     tables = ("saved_papers", "library_folders", "folder_papers", "saved_searches")
     count = " + ".join(f"(SELECT count(*) FROM app.{table})" for table in tables)
     assert await hosted.database.run(f"SELECT {count}") == [(4,)]
@@ -244,6 +252,17 @@ async def test_deleting_the_account_deletes_its_library(
     assert await hosted.database.run(f"SELECT {count}") == [(0,)]
 
 
+async def unlocked[T](write: Callable[[], Awaitable[T]]) -> T:
+    """The write, repeated while a busy machine lets it wait too long for the account row."""
+    for _ in range(10):
+        try:
+            return await write()
+        except OperationalError as error:
+            if "lock timeout" not in str(error):
+                raise
+    return await write()
+
+
 async def test_limits_hold_in_parallel(hosted: Hosted) -> None:
     await hosted.sign_in()
     [(account,)] = await hosted.database.run("SELECT id FROM app.accounts")
@@ -252,10 +271,13 @@ async def test_limits_hold_in_parallel(hosted: Hosted) -> None:
 
     try:
         tries = [
-            *(library.save(account, Reference.of(cited(str(i)))) for i in range(5)),
-            *(library.create_folder(account, NewFolder(name=f"F{i}")) for i in range(5)),
+            *(partial(library.save, account, Reference.of(cited(str(i)))) for i in range(5)),
+            *(
+                partial(library.create_folder, account, NewFolder(id=uuid4(), name=f"F{i}"))
+                for i in range(5)
+            ),
         ]
-        results = await asyncio.gather(*tries, return_exceptions=True)
+        results = await asyncio.gather(*map(unlocked, tries), return_exceptions=True)
         refused = [r for r in results if isinstance(r, Exception)]
         assert len(refused) == 4 and all(isinstance(r, LibraryFull) for r in refused)
         assert sorted(r.kind for r in refused if isinstance(r, LibraryFull)) == [
@@ -273,8 +295,10 @@ async def test_limits_hold_in_parallel(hosted: Hosted) -> None:
         # The same new name at once: one folder, the others are told it exists.
         await hosted.database.run("DELETE FROM app.library_folders")
         names = ("Same", " same", "SAME")
-        same = (library.create_folder(account, NewFolder(name=n)) for n in names)
-        results = await asyncio.gather(*same, return_exceptions=True)
+        same = (
+            partial(library.create_folder, account, NewFolder(id=uuid4(), name=n)) for n in names
+        )
+        results = await asyncio.gather(*map(unlocked, same), return_exceptions=True)
         codes = sorted(getattr(r, "code", "created") for r in results)
         assert codes == ["created", "folder_exists", "folder_exists"]
     finally:
@@ -296,8 +320,8 @@ async def test_a_full_library_is_a_warning(
     small = hosted
     monkeypatch.setattr(logger, "handlers", [caplog.handler])
     async with person(small, "user_A") as a:
-        assert (await a.post(f"{LIBRARY}/folders", json={"name": "One"})).status_code == 201
-        full = await a.post(f"{LIBRARY}/folders", json={"name": "Two"})
+        assert (await a.post(f"{LIBRARY}/folders", json=new("One"))).status_code == 201
+        full = await a.post(f"{LIBRARY}/folders", json=new("Two"))
         assert (full.status_code, full.json()["code"]) == (409, "limit_reached")
     [(account,)] = await small.database.run("SELECT id FROM app.accounts")
     [warning] = [r for r in caplog.records if r.levelname == "WARNING"]
@@ -316,3 +340,153 @@ async def test_dev_has_no_library(monkeypatch: pytest.MonkeyPatch) -> None:
         await c.get("/api/v1/auth/login", headers={"Sec-Fetch-Site": "same-origin"})
         refused = await c.get(f"{LIBRARY}/papers")
         assert (refused.status_code, refused.json()["code"]) == (503, "library_unavailable")
+
+
+def sender(
+    browser: httpx.AsyncClient, method: str, path: str, body: object = None
+) -> Callable[[], Awaitable[httpx.Response]]:
+    return lambda: browser.request(method, f"{LIBRARY}/{path}", json=body)
+
+
+async def confirmed(send: Callable[[], Awaitable[httpx.Response]]) -> httpx.Response:
+    """Send until there is an answer other than 429, as the web client does."""
+    for _ in range(50):
+        answer = await send()
+        if answer.status_code != 429:
+            return answer
+        assert int(answer.headers["Retry-After"]) >= 1
+        await asyncio.sleep(0.02)
+    raise AssertionError("never confirmed")
+
+
+async def test_a_change_whose_answer_got_lost_can_be_repeated(
+    hosted: Hosted, search: list[list[str]]
+) -> None:
+    async with person(hosted, "user_A") as a, person(hosted, "user_B") as b:
+        folder = new("Reading", colour="green")
+        made = [await a.post(f"{LIBRARY}/folders", json=folder) for _ in range(2)]
+        assert [r.status_code for r in made] == [201, 201] and made[0].json() == made[1].json()
+        changed = await a.post(f"{LIBRARY}/folders", json=folder | {"colour": "red"})
+        assert (changed.status_code, changed.json()["code"]) == (409, "id_conflict")
+        # Another account may use the same ID, and neither of them notices.
+        theirs = await b.post(f"{LIBRARY}/folders", json=folder | {"name": "Theirs"})
+        assert theirs.status_code == 201 and theirs.json()["id"] == folder["id"]
+        [mine] = (await a.get(f"{LIBRARY}/folders")).json()["data"]
+        assert (mine["name"], mine["colour"]) == ("Reading", "green")
+
+        query = new("Query", request={"q": "x"})
+        made = [await a.post(f"{LIBRARY}/searches", json=query) for _ in range(2)]
+        assert [r.status_code for r in made] == [201, 201] and made[0].json() == made[1].json()
+        changed = await a.post(f"{LIBRARY}/searches", json=query | {"request": {"q": "y"}})
+        assert (changed.status_code, changed.json()["code"]) == (409, "id_conflict")
+        assert len((await a.get(f"{LIBRARY}/searches")).json()["data"]) == 1
+
+        inside = f"{LIBRARY}/folders/{folder['id']}/papers/7"
+        for send in (
+            lambda: a.put(f"{LIBRARY}/papers/7"),
+            lambda: a.put(f"{LIBRARY}/papers/7/note", json={"note": "Read again"}),
+            lambda: a.put(inside),
+            lambda: a.delete(inside),
+            lambda: a.delete(f"{LIBRARY}/papers/7"),
+        ):
+            first, again = await send(), await send()
+            assert first.is_success and (first.status_code, first.text) == (
+                again.status_code,
+                again.text,
+            )
+        assert search == [["7"]]
+
+
+async def test_two_people_writing_in_a_burst_get_everything_stored(
+    hosted: Hosted, search: list[list[str]]
+) -> None:
+    async with person(hosted, "user_A") as a, person(hosted, "user_B") as b:
+        writes: list[Callable[[], Awaitable[httpx.Response]]] = []
+        for browser, first in ((a, 0), (b, 10)):
+            folders = [new(f"F{i}") for i in range(2)]
+            searches = [new(f"S{i}", request={"q": str(i)}) for i in range(2)]
+            for i in range(2):
+                writes += [
+                    sender(browser, "PUT", f"papers/{first + i}"),
+                    sender(browser, "POST", "folders", folders[i]),
+                    sender(browser, "POST", "searches", searches[i]),
+                ]
+        answers = await asyncio.gather(*(confirmed(write) for write in writes))
+        assert all(answer.is_success for answer in answers)
+        for browser in (a, b):
+            assert (await browser.get(f"{LIBRARY}/papers")).json()["meta"]["total"] == 2
+            assert len((await browser.get(f"{LIBRARY}/folders")).json()["data"]) == 2
+            assert len((await browser.get(f"{LIBRARY}/searches")).json()["data"]) == 2
+
+
+async def test_one_save_at_a_time_per_account(
+    hosted: Hosted, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = asyncio.Event()
+
+    async def slow(request: httpx.Request, **_: object) -> bytes:
+        await gate.wait()
+        ids: list[str] = json.loads(request.content)["ids"]
+        return PaperBatch(data=[cited(i) for i in ids]).model_dump_json().encode()
+
+    monkeypatch.setattr("services.app.papers.fetch", slow)
+    async with person(hosted, "user_A") as a, person(hosted, "user_B") as b:
+        first = asyncio.create_task(a.put(f"{LIBRARY}/papers/1"))
+        theirs = asyncio.create_task(b.put(f"{LIBRARY}/papers/2"))
+        await asyncio.sleep(0.1)
+        second = await a.put(f"{LIBRARY}/papers/3")
+        assert (second.status_code, second.headers["Retry-After"]) == (429, "1")
+        gate.set()
+        assert [(await task).status_code for task in (first, theirs)] == [200, 200]
+        assert (await a.put(f"{LIBRARY}/papers/3")).status_code == 200
+
+
+async def test_outdated_rows_stay_visible_and_deletable(
+    hosted: Hosted,
+    search: list[list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
+    async with person(hosted, "user_A") as a:
+        for paper in ("7", "8"):
+            await a.put(f"{LIBRARY}/papers/{paper}")
+        folder, query = new("F"), new("Q", request={"q": "x"})
+        await a.post(f"{LIBRARY}/folders", json=folder)
+        await a.post(f"{LIBRARY}/searches", json=query)
+        for change in (
+            """UPDATE app.saved_papers SET citation = '{"title": "secret"}' WHERE paper_id = '7'""",
+            "UPDATE app.library_folders SET colour = 'teal'",
+            """UPDATE app.saved_searches SET request = '{"q": "secret", "limit": 100000}'""",
+        ):
+            await hosted.database.run(change)
+        listed = (await a.get(f"{LIBRARY}/papers")).json()["data"]
+        assert {p["paper"]["id"]: (p["outdated"], p["paper"]["title"]) for p in listed} == {
+            "7": (True, None),
+            "8": (False, "Paper 8"),
+        }
+        assert (await a.get(f"{LIBRARY}/folders")).json()["data"][0]["colour"] == "accent"
+        assert (await a.get(f"{LIBRARY}/searches")).json()["data"][0]["request"] is None
+        exported = await a.get(f"{LIBRARY}/export", params={"format": "csl-json"})
+        assert len(exported.json()) == 2
+        for path in ("papers/7", f"folders/{folder['id']}", f"searches/{query['id']}"):
+            assert (await a.delete(f"{LIBRARY}/{path}")).status_code == 204
+    events = [json.loads(r.getMessage()) for r in caplog.records if r.levelname == "WARNING"]
+    assert {(e["kind"], e["id"]) for e in events} == {
+        ("saved_paper", "7"),
+        ("folder", folder["id"]),
+        ("saved_search", query["id"]),
+    }
+    assert "secret" not in caplog.text
+
+
+async def test_a_database_without_the_library_is_named_in_the_log(
+    hosted: Hosted, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
+    async with person(hosted, "user_A") as a:
+        await hosted.database.run("DROP TABLE app.saved_searches")
+        refused = await a.get(f"{LIBRARY}/searches")
+    assert refused.status_code == 503
+    [event] = [json.loads(r.getMessage()) for r in caplog.records if r.levelname == "ERROR"]
+    assert event["exception"] == "library_not_migrated"

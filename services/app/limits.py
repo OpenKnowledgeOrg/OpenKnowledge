@@ -75,27 +75,30 @@ SEARCH_BODY = Work(
 # Budgets of one session, so that a stolen cookie spends nothing of its owner's other sessions.
 # Without public search, every search and lookup needs a check.
 ACCOUNT = Rate(per_minute=SEARCH.per_minute + DETAIL.per_minute, burst=SEARCH.burst + DETAIL.burst)
-# Library changes and exports of one person. Receiving a body holds one of these places, so a slow
-# sender takes no place of an account check. The rest runs in the places below.
+# Library changes and exports, per person. Receiving a body holds one of these places, so a slow
+# sender takes no place of an account check. The rest runs in the places below. The places are
+# shared by the instance, and one person never takes all of them. A body arrives in milliseconds,
+# so a short burst waits here and then in the place of its check, not refused.
 LIBRARY = Work(
     per_minute=120,
     burst=60,
     slots=2,
-    slots_per_client=2,
+    slots_per_client=1,
     wait_seconds=BODY_SECONDS,
-    waiting=1,
+    waiting=2,
     waiting_per_client=1,
 )
 # Library questions with a body: filtering the papers and which results are saved. Apart from
-# changes, so that a page of search results or typing in a filter never uses those up.
+# changes, so that a page of search results or typing in a filter never uses those up. They give
+# way to changes and never wait: the browser asks again.
 LIBRARY_READS = Work(
     per_minute=SEARCH.per_minute + DETAIL.per_minute,
     burst=SEARCH.burst + DETAIL.burst,
     slots=2,
-    slots_per_client=2,
+    slots_per_client=1,
     wait_seconds=BODY_SECONDS,
-    waiting=1,
-    waiting_per_client=1,
+    waiting=0,
+    waiting_per_client=0,
 )
 # Calls to WorkOS, whose limits all users share. A session needs one renewal in 5 minutes, but
 # every tab that is open then makes its own.

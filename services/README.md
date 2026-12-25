@@ -223,7 +223,9 @@ documents only the `Full` mode of [Request Body Buffering](https://developers.cl
 as holding a request back until its body is complete, and that is not the default. Searches and
 paper pages together run or wait with at most 25 requests per client, 48 for two clients and 64
 in total. With at most 30 account requests and 6 library bodies that makes 100, the Cloud Run
-concurrency.
+concurrency. Not counted are the first part of a sign-out, which writes to Postgres, and a request
+in the moment between two of its places, such as a library change whose body has arrived and that
+now asks for the place of its check. Requests beyond the places are answered at once.
 
 Account requests have places of their own, separate for each thing they wait for, so a WorkOS that
 hangs or a flood of callbacks does not take the places of people whose access token is still valid.
@@ -231,8 +233,12 @@ A new instance is the exception: it needs the signing keys from WorkOS before it
 request uses one kind of place at a time, and together they never take more than 30 places of the
 instance, apart from logouts that are writing to Postgres. A library request reads and writes
 Postgres in the place of its check. Saving a paper looks it up first in the place of a paper page,
-and a body is received in places of its own, so a slow sender holds no check: 3 for changes and
-exports, 3 for filters and the question which results are saved, 2 of each running.
+and a body is received in places of its own, so a slow sender holds no check: 4 for changes, 2 of
+them running, and 2 running for filters and the question which results are saved, which never wait.
+The instance shares them, and one person takes at most one running and one waiting. One account
+saves one paper at a time, counted per account and not per address. Every change is committed
+before its answer, and the web client sends each person's changes one after the other, repeating
+them after a `429` or a lost answer.
 
 | Kind | Run | Wait | Counted per |
 | --- | --- | --- | --- |

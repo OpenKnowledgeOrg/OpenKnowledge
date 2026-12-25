@@ -70,8 +70,27 @@ def test_policies() -> None:
     # Every place of an instance, which takes 100 requests at once.
     places = (SEARCH, DETAIL, SEARCH_BODY, CHECKS, RENEWALS, SIGN_INS, LIBRARY, LIBRARY_READS)
     assert sum(p.slots + p.waiting for p in places) == 100
-    # One person must leave a place for checking others.
-    assert CHECKS.slots_per_client < CHECKS.slots
+    # One person must leave a place for checking others, and for others' library bodies.
+    for places in (CHECKS, LIBRARY, LIBRARY_READS):
+        assert places.slots_per_client < places.slots
+
+
+@pytest.mark.parametrize(("work", "waits"), [(LIBRARY, True), (LIBRARY_READS, False)])
+async def test_slow_library_bodies_of_one_person_leave_a_place(work: Work, waits: bool) -> None:
+    start, served, finish = requests(work)
+    async with asyncio.timeout(1):
+        slow = start("a0", "a1", "a2")
+        await turn()
+        # One runs, a change waits, and the rest is refused at once.
+        assert served == ["a0"] and [task.done() for task in slow] == [False, not waits, True]
+        assert all(isinstance(t.exception(), RateLimited) for t in slow if t.done())
+        other = start("b0", "b1")
+        await turn()
+        assert served == ["a0", "b0"] and other[1].done() is not waits
+        for name in ("a0", "a1", "b0", "b1"):
+            finish[name].set()
+        await asyncio.gather(*(t for t in (*slow, *other) if not t.done()))
+        assert served == ["a0", "b0", "a1", "b1"] if waits else ["a0", "b0"]
 
 
 def test_budget_refills_and_state_stays_bounded() -> None:

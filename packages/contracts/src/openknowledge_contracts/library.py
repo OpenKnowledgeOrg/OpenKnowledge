@@ -84,6 +84,8 @@ class SavedPaper(BaseModel):
     note: str
     folders: list[UUID]
     saved_at: datetime
+    # Stored in a form that no longer fits, so the paper has only its ID. It can still be removed.
+    outdated: bool = False
 
 
 class LibraryMeta(BaseModel):
@@ -137,8 +139,11 @@ class NoteChange(BaseModel):
 
 
 class NewFolder(BaseModel):
+    """The client chooses the ID, so that it can repeat a creation whose answer got lost."""
+
     model_config = ConfigDict(extra="forbid")
 
+    id: UUID
     name: Name
     colour: Colour = "accent"
 
@@ -171,8 +176,11 @@ class Folders(BaseModel):
 
 
 class NewSavedSearch(BaseModel):
+    """The client chooses the ID, as for a folder."""
+
     model_config = ConfigDict(extra="forbid")
 
+    id: UUID
     name: Name
     request: SearchRequest
 
@@ -180,7 +188,8 @@ class NewSavedSearch(BaseModel):
 class SavedSearch(BaseModel):
     id: UUID
     name: str
-    request: SearchRequest
+    # None if it no longer fits the search. It can still be deleted.
+    request: SearchRequest | None
     created_at: datetime
 
 
