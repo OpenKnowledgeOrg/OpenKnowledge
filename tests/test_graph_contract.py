@@ -337,8 +337,6 @@ async def test_pipeline_without_any_model() -> None:
     [
         {"relevance": 0.1, "graph_authority": 0.2},
         {"relevance": 1e-300, "graph_authority": 1e300},
-        # The baseline does not have this signal.
-        {"archetype_boost": 1},
     ],
 )
 async def test_scores_stay_on_their_scale(weights: dict[str, float]) -> None:
@@ -349,6 +347,15 @@ async def test_scores_stay_on_their_scale(weights: dict[str, float]) -> None:
         assert sum(d.contribution for d in score.breakdown) == pytest.approx(score.total)
         assert score.display_score == pytest.approx(5 * score.total, abs=0.005)
     assert response.nodes[0].ok_score.total > 0
+
+
+async def test_a_missing_signal_does_not_give_its_weight_to_signals_switched_off() -> None:
+    # The baseline has no archetypes, and the request asks for nothing else.
+    only = request(score_preset="custom", custom_weights={"archetype_boost": 1})
+    response = await GraphExplorePipeline(Loader()).run(only)
+    for score in (node.ok_score for node in response.nodes):
+        assert score.total == 0
+        assert all(d.weight_effective == d.contribution == 0 for d in score.breakdown)
 
 
 async def test_result_does_not_depend_on_the_loader_order() -> None:

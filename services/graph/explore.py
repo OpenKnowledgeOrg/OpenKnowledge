@@ -374,11 +374,10 @@ class BaselineScorer:
             explanations["graph_authority"] = (
                 f"{count} citations, at most {most_cited} in the graph"
             )
-        # If only missing signals have a weight, the others share it equally, as in the OK-Score.
+        # A signal with weight zero is switched off. If only missing signals have a weight, the
+        # paper scores 0, as in the OK-Score.
         shares = {name: weights.get(name, 0.0) for name in signals}
-        if not any(shares.values()):
-            shares = dict.fromkeys(signals, 1.0)
-        available = sum(shares.values())
+        available = sum(shares.values()) or 1.0
         breakdown: list[ScoreSignalDetail] = []
         for name in cast(tuple[SignalName, ...], get_args(SignalName)):
             raw, normalized = signals.get(name, (None, None))
