@@ -69,6 +69,7 @@ class OKScorer:
     ) -> list[OKScoreResult]:
         """Score every paper, best first, with ties in corpus ID order.
 
+        A paper scores 0 if none of its available signals has a positive weight.
         Custom weights take precedence over the preset, and the results then say ``custom``. Pass
         a reference year for reproducible results; the default is the current one.
         """
@@ -106,25 +107,25 @@ def _combine(
         if reading.normalized is not None
     }
     effective = weights.normalized(values.keys())
-    # The user weighted only signals this paper lacks, so the others stand in for them.
-    fallback = bool(values) and not any(requested[name] for name in values)
 
     breakdown: list[SignalBreakdown] = []
     for name, reading in readings.items():
         weight = effective.get(name, 0.0)
         explanation = reading.explanation
-        if name not in values and values and requested[name] > 0:
+        if requested[name] == 0:
+            explanation += "; weight is 0, excluded from score"
+        elif name not in values and effective:
             explanation += "; weight redistributed"
-        elif name in values and fallback:
-            explanation += "; used because no weighted signal is available"
+        elif name not in values:
+            explanation += "; no positively weighted signal available"
         breakdown.append(
             SignalBreakdown(
                 signal=name,
                 available=reading.available,
-                raw_value=reading.raw,
-                normalized_value=reading.normalized,
+                raw=reading.raw,
+                normalized=reading.normalized,
                 requested_weight=requested[name],
-                effective_weight=weight,
+                weight_effective=weight,
                 contribution=weight * values.get(name, 0.0),
                 explanation=explanation,
             )

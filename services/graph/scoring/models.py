@@ -11,7 +11,6 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    FiniteFloat,
     NonNegativeInt,
     model_validator,
 )
@@ -19,7 +18,8 @@ from pydantic import (
 from openknowledge_contracts.api import CorpusId
 
 SignalName = Literal["relevance", "recency_velocity", "graph_authority", "archetype_boost"]
-PresetName = Literal["balanced", "foundational", "recent_rising", "custom"]
+BuiltinPresetName = Literal["balanced", "foundational", "recent_rising"]
+PresetName = BuiltinPresetName | Literal["custom"]
 # (citing, cited)
 type CitationEdge = tuple[CorpusId, CorpusId]
 
@@ -39,13 +39,19 @@ def _cosine(value: float) -> float:
     return min(1.0, max(-1.0, value))
 
 
-NonNegative = Annotated[FiniteFloat, Field(ge=0)]
-Unit = Annotated[FiniteFloat, Field(ge=0, le=1)]
-Cosine = Annotated[FiniteFloat, AfterValidator(_cosine)]
+NonNegative = Annotated[float, Field(ge=0)]
+Unit = Annotated[float, Field(ge=0, le=1)]
+Cosine = Annotated[float, AfterValidator(_cosine)]
 
 
 class Record(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, hide_input_in_errors=True)
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        strict=True,
+        allow_inf_nan=False,
+        hide_input_in_errors=True,
+    )
 
 
 class ScoreWeights(Record):
@@ -73,23 +79,21 @@ class ScoreWeights(Record):
     def normalized(self, available: AbstractSet[SignalName]) -> dict[SignalName, float]:
         """Share a total weight of 1 among the available signals, in proportion to the sliders.
 
-        If every available signal has weight zero, they share it equally. Nothing available
-        gives an empty result.
+        A signal with weight zero is switched off and stays at zero. If that leaves no available
+        signal with a positive weight, the result is empty.
         """
         weights: dict[SignalName, float] = {
             name: w for name, w in self.requested().items() if name in available
         }
-        if not weights:
-            return {}
-        top = max(weights.values())
+        top = max(weights.values(), default=0.0)
         if top == 0:
-            return {name: 1 / len(weights) for name in weights}
+            return {}
         # Scaling by the largest first keeps the sum finite for any finite weights.
         total = math.fsum(w / top for w in weights.values())
         return {name: w / top / total for name, w in weights.items()}
 
 
-PRESETS: Final[Mapping[PresetName, ScoreWeights]] = MappingProxyType(
+PRESETS: Final[Mapping[BuiltinPresetName, ScoreWeights]] = MappingProxyType(
     {
         "balanced": ScoreWeights(
             relevance=0.40, recency_velocity=0.25, graph_authority=0.25, archetype_boost=0.10
@@ -123,10 +127,11 @@ class PaperSignalInput(Record):
 class SignalBreakdown(Record):
     signal: SignalName
     available: bool
-    raw_value: FiniteFloat | None
-    normalized_value: Unit | None
+    raw: float | None
+    normalized: Unit | None
     requested_weight: NonNegative
-    effective_weight: Unit
+    # The share of the total after unavailable signals gave up theirs.
+    weight_effective: Unit
     contribution: Unit
     explanation: Annotated[str, Field(min_length=1)]
 
@@ -135,7 +140,7 @@ class OKScoreResult(Record):
     corpusid: CorpusId
     total: Unit
     # The total on the 0 to 5 scale of the web app, rounded for display.
-    display_score: Annotated[FiniteFloat, Field(ge=0, le=5)]
+    display_score: Annotated[float, Field(ge=0, le=5)]
     preset: PresetName
     active_signals: tuple[SignalName, ...]
     missing_signals: tuple[SignalName, ...]

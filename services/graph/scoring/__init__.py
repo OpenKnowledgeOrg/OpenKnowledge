@@ -2,6 +2,7 @@
 
 from services.graph.scoring.models import (
     PRESETS,
+    BuiltinPresetName,
     CitationEdge,
     OKScoreResult,
     PaperSignalInput,
@@ -15,6 +16,7 @@ from services.graph.scoring.signals import NullSignalProvider, SignalProvider, S
 
 __all__ = [
     "PRESETS",
+    "BuiltinPresetName",
     "CitationEdge",
     "NullSignalProvider",
     "OKScoreResult",

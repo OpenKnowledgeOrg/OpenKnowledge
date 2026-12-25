@@ -4,6 +4,8 @@ import math
 import random
 from collections.abc import Mapping, Sequence
 from itertools import pairwise
+from statistics import correlation
+from typing import Any, Literal
 
 import pytest
 from pydantic import ValidationError
@@ -96,13 +98,17 @@ def check_invariants(result: OKScoreResult) -> None:
     assert sum(part.contribution for part in parts) == pytest.approx(result.total, abs=1e-9)
     assert result.active_signals == tuple(part.signal for part in parts if part.available)
     assert set(result.active_signals) | set(result.missing_signals) == set(SIGNALS)
-    if result.active_signals:
-        assert sum(part.effective_weight for part in parts) == pytest.approx(1, abs=1e-9)
+    counted = any(part.available and part.requested_weight > 0 for part in parts)
+    weight = sum(part.weight_effective for part in parts)
+    assert weight == pytest.approx(1 if counted else 0, abs=1e-9)
+    if not counted:
+        assert result.total == 0
     for part in parts:
         assert part.explanation
         if not part.available:
-            assert part.normalized_value is None
-            assert part.effective_weight == part.contribution == 0
+            assert part.normalized is None
+        if not part.available or part.requested_weight == 0:
+            assert part.weight_effective == part.contribution == 0
 
 
 # Weights
@@ -122,8 +128,8 @@ def test_weights_are_shared_among_available_signals() -> None:
         {"relevance": 0.8, "recency_velocity": 0.2}
     )
     assert weights.normalized(set()) == {}
-    # Only a signal without weight is left.
-    assert weights.normalized({"graph_authority"}) == {"graph_authority": 1}
+    # A signal without weight is switched off, even if it is the only one left.
+    assert weights.normalized({"graph_authority"}) == {}
     huge = ScoreWeights(relevance=1e308, recency_velocity=1e308, graph_authority=1e308)
     assert sum(huge.normalized(set(SIGNALS)).values()) == pytest.approx(1)
 
@@ -132,6 +138,8 @@ def test_weights_are_shared_among_available_signals() -> None:
 def test_invalid_weights_are_rejected(bad: float) -> None:
     with pytest.raises(ValidationError):
         ScoreWeights(relevance=bad)
+    with pytest.raises(ValidationError):
+        SignalReading(available=True, raw=math.nan, normalized=0.5, explanation="x")
 
 
 def test_inputs_are_validated() -> None:
@@ -169,6 +177,22 @@ def test_relevance_uses_what_is_there() -> None:
     assert [readings[i].normalized for i in "12345"] == [0, 1, 0.5, None, None]
 
 
+@pytest.mark.parametrize("scaling", ["min_max", "rank"])
+def test_a_text_score_of_zero_is_no_match(scaling: Literal["min_max", "rank"]) -> None:
+    provider = RelevanceSignalProvider(bm25_scaling=scaling)
+
+    def values(*scores: float) -> list[float | None]:
+        papers = [paper(str(i), bm25=score, cosine=None) for i, score in enumerate(scores)]
+        readings = provider.compute(papers, (), reference_year=YEAR)
+        return [readings[p.corpusid].normalized for p in papers]
+
+    assert values(0) == [0]
+    assert values(0, 0, 0) == [0, 0, 0]
+    assert values(0, 0, 0, 7) == [0, 0, 0, 1]
+    assert values(7) == [1]
+    assert values(7, 7) == [1, 1]
+
+
 def test_velocity_is_age_normalized_and_blends_openalex() -> None:
     provider = RecencyVelocitySignalProvider(recency_bonus=0)
     papers = [
@@ -189,6 +213,15 @@ def test_velocity_is_age_normalized_and_blends_openalex() -> None:
     assert readings["6"].explanation == "High citation velocity (42.5/yr, p94, published 2025)"
     assert readings["7"].normalized == 1 and readings["7"].raw is None
 
+    # A part without weight neither counts nor shows up.
+    only_fwci = RecencyVelocitySignalProvider(velocity_weight=0, percentile_weight=0)
+    full = PaperSignalInput(
+        corpusid="1", year=2025, citation_count=85, citation_percentile=0.94, fwci=1.0
+    )
+    reading = only_fwci.compute([full, paper("2")], (), reference_year=YEAR)["1"]
+    assert reading.raw is None
+    assert reading.explanation == "Low citation velocity (FWCI 1.0, published 2025)"
+
     uncited = [paper("1", year=2026, citations=0), paper("2", year=2023, citations=0)]
     readings = RecencyVelocitySignalProvider().compute(uncited, (), reference_year=YEAR)
     assert [readings[i].normalized for i in "12"] == pytest.approx([0.3, 0.15])
@@ -206,8 +239,17 @@ def test_archetypes_prefer_the_best_known_tag_or_abstain() -> None:
     readings = ArchetypeBoostSignalProvider().compute(papers, (), reference_year=YEAR)
     assert [readings[i].normalized for i in "123456"] == [1.0, 0.05, None, None, None, None]
     # An override leaves the other preferences alone.
-    custom = ArchetypeBoostSignalProvider({"survey": 0.1})
+    preferences = {"survey": 0.1}
+    custom = ArchetypeBoostSignalProvider(preferences)
+    preferences["survey"] = 1.0
     assert custom.compute(papers, (), reference_year=YEAR)["1"].normalized == 0.35
+    # Equal preferences do not depend on the order of the tags.
+    tied = [
+        paper("1", tags=("empirical", "theoretical")),
+        paper("2", tags=("theoretical", "empirical")),
+    ]
+    first, second = ArchetypeBoostSignalProvider().compute(tied, (), reference_year=YEAR).values()
+    assert first == second
 
 
 def test_pagerank_and_hits_on_a_star() -> None:
@@ -244,6 +286,17 @@ def test_pagerank_and_hits_on_a_cycle_and_without_edges() -> None:
     assert pagerank("123", []) == pytest.approx(third)
     assert hits("123", []) == (dict.fromkeys("123", 0), dict.fromkeys("123", 0))
     assert pagerank([], []) == {} and hits([], []) == ({}, {})
+
+
+@pytest.mark.parametrize("tolerance", [0.0, -1.0, math.nan, math.inf])
+def test_an_unusable_tolerance_is_rejected(tolerance: float) -> None:
+    for call in (
+        lambda: GraphAuthoritySignalProvider(tolerance=tolerance),
+        lambda: pagerank("123", CYCLE, tolerance=tolerance),
+        lambda: hits("123", CYCLE, tolerance=tolerance),
+    ):
+        with pytest.raises(ValueError, match="tolerance"):
+            call()
 
 
 def test_graph_authority_sees_only_the_subgraph() -> None:
@@ -297,7 +350,7 @@ def test_missing_archetypes_redistribute_their_weight(
     )
     check_invariants(result)
     assert result.missing_signals == ("archetype_boost",)
-    assert [part.effective_weight for part in result.breakdown] == pytest.approx(
+    assert [part.weight_effective for part in result.breakdown] == pytest.approx(
         [0.4 / 0.9, 0.25 / 0.9, 0.25 / 0.9, 0]
     )
     explanation = result.breakdown[-1].explanation
@@ -322,13 +375,38 @@ def test_a_paper_without_signals_scores_zero() -> None:
     assert OKScorer().score_subgraph([], []) == []
 
 
-def test_a_paper_without_any_weighted_signal_falls_back() -> None:
-    papers = [PaperSignalInput(corpusid="1", semantic_cosine=0.0)]
+@pytest.mark.parametrize("signal", SIGNALS)
+def test_a_single_slider_ranks_by_that_signal_alone(signal: SignalName) -> None:
+    papers, edges = random_graph(11)
+    results = OKScorer().score_subgraph(
+        papers, edges, custom_weights=ScoreWeights(**{signal: 1.0}), reference_year=YEAR
+    )
+    for result in results:
+        check_invariants(result)
+        part = next(part for part in result.breakdown if part.signal == signal)
+        assert result.total == (part.normalized or 0)
+
+
+def test_a_switched_off_signal_never_ranks_a_paper() -> None:
+    # Paper 1 lacks the only weighted signal but is perfect in the others.
+    papers = [
+        paper("1", tags=None, year=2026, citations=10**6, bm25=30, cosine=1.0),
+        paper("2", tags=("non_research",), citations=0, bm25=1, cosine=-1.0),
+    ]
     weights = ScoreWeights(archetype_boost=1)
-    (result,) = OKScorer().score_subgraph(papers, [], custom_weights=weights, reference_year=YEAR)
-    check_invariants(result)
-    assert (result.preset, result.total) == ("custom", 0.5)
-    assert result.breakdown[0].explanation.endswith("no weighted signal is available")
+    first, second = OKScorer().score_subgraph(
+        papers, [("2", "1")], custom_weights=weights, reference_year=YEAR
+    )
+    for result in (first, second):
+        check_invariants(result)
+        assert result.preset == "custom"
+    assert (first.corpusid, first.total) == ("2", 0.05)
+    assert (second.corpusid, second.total) == ("1", 0)
+    assert second.active_signals == ("relevance", "recency_velocity", "graph_authority")
+    assert second.breakdown[0].explanation.endswith("; weight is 0, excluded from score")
+    assert second.breakdown[-1].explanation == (
+        "Archetype signal not loaded; no positively weighted signal available"
+    )
 
 
 def test_presets_and_sliders_move_the_expected_papers() -> None:
@@ -366,7 +444,7 @@ def test_raising_a_slider_never_reverses_a_lead_in_that_signal(signal: SignalNam
         )
         places.append({result.corpusid: i for i, result in enumerate(results)})
         for result in results:
-            value = next(p.normalized_value for p in result.breakdown if p.signal == signal)
+            value = next(p.normalized for p in result.breakdown if p.signal == signal)
             assert value is not None
             signal_values[result.corpusid] = value
     for before, after in pairwise(places):
@@ -437,26 +515,87 @@ def test_metrics_use_graded_gains_and_cutoffs() -> None:
     assert (metrics.recall_at_50, metrics.mrr) == (1, 1 / 11)
     # At rank 51 it is too late for recall.
     metrics = ranking_metrics(ranking, {**dict.fromkeys(ranking, 0), "51": 2})
-    assert metrics.recall_at_50 == 0
+    assert (metrics.recall_at_50, metrics.mrr) == (0, 1 / 51)
 
 
 @pytest.mark.parametrize(
     ("ordered", "grades"),
-    [(["1", "1"], {"1": 1}), (["2"], {"1": 1}), (["1"], {"1": 0}), (["1"], {"1": 4})],
+    [
+        (["1", "1"], {"1": 1}),
+        (["2"], {"1": 1}),
+        (["1"], {"1": 0}),
+        (["1"], {"1": 4}),
+        (["1"], {"1": True}),
+        (["1"], {"1": 1.0}),
+    ],
 )
-def test_metrics_reject_unusable_judgments(ordered: list[str], grades: dict[str, int]) -> None:
+def test_metrics_reject_unusable_judgments(ordered: list[str], grades: dict[str, Any]) -> None:
     with pytest.raises(ValueError):
         ranking_metrics(ordered, grades)
 
 
-def test_rank_correlation() -> None:
-    assert rank_correlation("1234", "1234") == (1, 1)
-    assert rank_correlation("4321", "1234") == (-1, -1)
+def scoring(*values: float | None) -> dict[str, float | None]:
+    return {str(i): value for i, value in enumerate(values)}
+
+
+def test_rank_correlation_without_ties() -> None:
+    ascending = scoring(1, 2, 3, 4)
+    assert rank_correlation(ascending, ascending) == (1, 1)
+    assert rank_correlation(scoring(4, 3, 2, 1), ascending) == (-1, -1)
     # One discordant pair of six, and two papers off by one.
-    assert rank_correlation("2134", "1234") == pytest.approx((1 - 2 / 6, 1 - 6 * 2 / 60))
-    assert rank_correlation("1", "1") == (None, None)
+    assert rank_correlation(scoring(2, 1, 3, 4), ascending) == pytest.approx(
+        (1 - 2 / 6, 1 - 6 * 2 / 60)
+    )
     with pytest.raises(ValueError):
-        rank_correlation("12", "13")
+        rank_correlation(scoring(1, 2), {"0": 1, "7": 2})
+
+
+def test_rank_correlation_with_ties() -> None:
+    # Four concordant pairs and one tie in each. Midranks 1, 2.5, 2.5, 4 and 1.5, 3, 1.5, 4.
+    tau, rho = rank_correlation(scoring(1, 2, 2, 3), scoring(1, 2, 1, 3))
+    assert tau == pytest.approx(4 / 5)
+    assert rho == pytest.approx(3.75 / 4.5)
+    # Missing scores are one tie below zero.
+    assert rank_correlation(scoring(None, None, 0, 1), scoring(1, 1, 2, 3)) == (1, 1)
+    # Only rounding tells the first two papers apart.
+    assert rank_correlation(scoring(0.1 + 0.2, 0.3, 1), scoring(1, 1, 2)) == (1, 1)
+    assert rank_correlation(scoring(None, None), scoring(1, 2)) == (None, None)
+    assert rank_correlation(scoring(1), scoring(1)) == (None, None)
+
+
+def test_rank_correlation_agrees_with_counting_pairs() -> None:
+    rng = random.Random(5)
+    for _ in range(200):
+        n = rng.randint(2, 25)
+        xs, ys = ([rng.choice([None, 0, 1, 2, 3, 4]) for _ in range(n)] for _ in range(2))
+        signs = [(compare(xs[i], xs[j]), compare(ys[i], ys[j])) for i in range(n) for j in range(i)]
+        spread = math.sqrt(sum(a * a for a, _ in signs) * sum(b * b for _, b in signs))
+        tau, rho = rank_correlation(scoring(*xs), scoring(*ys))
+        if spread == 0:
+            assert tau is None and rho is None
+            continue
+        assert tau == pytest.approx(sum(a * b for a, b in signs) / spread)
+        ranks = [[sum(compare(v, w) for w in vs) for v in vs] for vs in (xs, ys)]
+        assert rho == pytest.approx(correlation(*ranks))
+
+
+def compare(a: float | None, b: float | None) -> int:
+    x, y = (-1 if value is None else value for value in (a, b))
+    return (x > y) - (x < y)
+
+
+def test_ties_do_not_inflate_the_agreement_of_an_ablation() -> None:
+    # Citations order the papers exactly against their IDs, and almost no text score is known.
+    papers = [paper(str(i), citations=i, bm25=1 if i == 11 else None) for i in range(11, 31)]
+    configs = [
+        AblationConfig(name="text", ranking="bm25_score"),
+        AblationConfig(name="cited", ranking="citation_count"),
+    ]
+    report = run_ablation(
+        papers, [], {str(i): 1 for i in range(11, 31)}, configs, reference_year=YEAR
+    )
+    # 19 pairs differ in text score, all discordant, against 190 pairs of citation counts.
+    assert report.rows[1].kendall_tau == pytest.approx(-19 / math.sqrt(19 * 190))
 
 
 def test_default_ablation_covers_presets_signals_and_baselines() -> None:
@@ -501,19 +640,16 @@ def test_ablation_exposes_popularity_bias() -> None:
     assert {line.replace("\\|", "").count("|") for line in table[:4]} == {10}
 
 
-def test_an_excluded_signal_never_ranks_a_paper() -> None:
-    papers = [paper("1", bm25=None, cosine=None, citations=10**6), paper("2", bm25=1, cosine=None)]
-    config = AblationConfig(name="relevance", ranking=ScoreWeights(relevance=1))
-    report = run_ablation(papers, [], {"1": 0, "2": 1}, [config], reference_year=YEAR)
-    assert report.rows[0].top_10 == ("2", "1")
-
-
 def test_ablation_needs_judgments_only_for_the_top_50() -> None:
     papers = [paper(str(i), bm25=100 - i) for i in range(1, 61)]
     configs = [AblationConfig(name="text", ranking="bm25_score")]
     judgments = {str(i): 1 for i in range(1, 51)}
     report = run_ablation(papers, [], judgments, configs, reference_year=YEAR)
     assert (report.papers, report.rows[0].metrics.recall_at_50) == (60, 1)
+    # A relevant paper below the cutoff still counts for MRR, as in a direct call.
+    late = {**dict.fromkeys(judgments, 0), "55": 3}
+    report = run_ablation(papers, [], late, configs, reference_year=YEAR)
+    assert report.rows[0].metrics.mrr == 1 / 55
     del judgments["50"]
     with pytest.raises(ValueError, match="judge these ranked papers first: 50$"):
         run_ablation(papers, [], judgments, configs, reference_year=YEAR)
