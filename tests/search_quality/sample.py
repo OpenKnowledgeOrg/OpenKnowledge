@@ -23,7 +23,6 @@ except in finding the overlaps. Run ``python -m tests.search_quality sample`` on
 ordinary part of ``queries.json``.
 """
 
-import os
 import random
 import re
 import sys
@@ -33,6 +32,7 @@ from typing import Any, cast
 import httpx
 
 from services.search import query
+from services.search.papers import Settings
 
 SEED = 20261225
 BUCKETS = {"c0_5": (0, 5), "c6_50": (6, 50), "c51_500": (51, 500)}
@@ -131,6 +131,7 @@ def _search(client: httpx.Client, body: dict[str, Any]) -> list[dict[str, Any]]:
 def draw(client: httpx.Client) -> dict[str, list[dict[str, Any]]]:
     rng = random.Random(SEED)
     chosen: dict[str, list[dict[str, Any]]] = {b: [] for b in BUCKETS}
+    seen: set[str] = set()
     for _ in range(100):
         batch = [str(rng.randint(1, 300_000_000)) for _ in range(500)]
         found = {
@@ -142,6 +143,7 @@ def draw(client: httpx.Client) -> dict[str, list[dict[str, Any]]]:
             bucket = next((b for b, (lo, hi) in BUCKETS.items() if lo <= c <= hi), None)
             if (
                 bucket is None
+                or doc["corpusid"] in seen
                 or len(chosen[bucket]) >= PER_BUCKET
                 or not (
                     _ids(doc) and doc.get("year") and surname(doc) and real_title(doc.get("title"))
@@ -150,6 +152,7 @@ def draw(client: httpx.Client) -> dict[str, list[dict[str, Any]]]:
             ):
                 continue
             chosen[bucket].append(doc)
+            seen.add(doc["corpusid"])
         print({b: len(d) for b, d in chosen.items()}, file=sys.stderr)
         if all(len(d) >= PER_BUCKET for d in chosen.values()):
             return chosen
@@ -191,8 +194,15 @@ def sample(data: dict[str, Any]) -> dict[str, Any]:
     """The query set with its ordinary part drawn again."""
     papers = {k: p for k, p in data["papers"].items() if p.get("group", "famous") == "famous"}
     kept = [q for q in data["queries"] if all(k in papers for k in q.get("expect", []))]
-    auth = (os.environ["OPENSEARCH_USERNAME"], os.environ["OPENSEARCH_PASSWORD"])
-    with httpx.Client(base_url=os.environ["OPENSEARCH_URL"], auth=auth, timeout=30) as client:
+    # The service's own store settings, so a private CA works here too.
+    store = Settings()
+    if not (store.opensearch_url and store.opensearch_username and store.opensearch_password):
+        sys.exit("OPENSEARCH_URL, OPENSEARCH_USERNAME and OPENSEARCH_PASSWORD are needed")
+    auth = (store.opensearch_username, store.opensearch_password.get_secret_value())
+    tls = store.store_tls() or True
+    with httpx.Client(
+        base_url=str(store.opensearch_url), auth=auth, timeout=30, verify=tls, trust_env=False
+    ) as client:
         drawn = draw(client)
         overlaps = overlap(client, {k: p["title"] for k, p in papers.items()})
     added: list[dict[str, Any]] = []

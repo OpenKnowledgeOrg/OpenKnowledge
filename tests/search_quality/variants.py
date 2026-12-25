@@ -71,7 +71,11 @@ def year(boost: float) -> Change:
         rest = _YEAR.sub(" ", request.q).strip()
         if not (_ranked(built) and found and _WORD.search(rest) and not is_title(request.q)):
             return built
-        built = build_query(request.model_copy(update={"q": rest}), **args)
+        rebuilt = build_query(request.model_copy(update={"q": rest}), **args)
+        # Without the year the rest can be an identifier, which has no ranking to add to.
+        if not _ranked(rebuilt):
+            return built
+        built = rebuilt
         bonus: JsonValue = {
             "constant_score": {"filter": {"terms": {"year": found}}, "boost": boost}
         }

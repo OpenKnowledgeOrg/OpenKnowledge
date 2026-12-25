@@ -116,7 +116,10 @@ async def _search(variant: str | None, items: list[Query]) -> list[Result]:
     async def timed(request: httpx.Request, **kwargs: Any) -> bytes:  # noqa: ANN401
         start = time.perf_counter()
         payload = await fetch(request, **kwargs)
-        took = json.loads(payload).get("took", -1)
+        try:
+            took = int(json.loads(payload)["took"])
+        except (ValueError, TypeError, KeyError):
+            took = -1  # The service decides what an unreadable reply means.
         calls.append(((time.perf_counter() - start) * 1000, took))
         return payload
 
@@ -281,13 +284,30 @@ def _read(path: str) -> list[Result]:
 def report(path: str, baseline: str | None) -> None:
     judged: dict[str, dict[str, int]] = json.loads(JUDGMENTS.read_text())
     results = _read(path)
+    known = {_key(q) for q in _load().queries}
+    # After a new sample, older runs hold queries that queries.json no longer has.
+    gone = sum(_key(r) not in known for r in results)
+    results = [r for r in results if _key(r) in known]
+    if gone:
+        print(f"left out: {gone} queries that queries.json no longer has")
+    if not results:
+        print("no query of this run is in queries.json; nothing to report")
+        return
     old = {_key(r): r for r in _read(baseline)} if baseline else {}
     if baseline:
         # Compare only what both runs searched, for example a run on a few kinds.
-        skipped = sum(_key(r) not in old for r in results)
+        keys = {_key(r) for r in results}
+        only_new = sum(k not in old for k in keys)
+        only_old = sum(k not in keys for k in old)
         results = [r for r in results if _key(r) in old]
-        if skipped:
-            print(f"left out: {skipped} queries that the baseline does not have")
+        if only_new or only_old:
+            print(
+                f"left out: {only_new} queries that only this run has, "
+                f"{only_old} that only the baseline has"
+            )
+        if not results:
+            print("no query is in both runs; nothing to compare")
+            return
     now = _summary(results, judged, old)
     shown = [r for r in old.values() if _key(r) in {_key(x) for x in results}]
     before = _summary(shown, judged, {}) if baseline else {}
