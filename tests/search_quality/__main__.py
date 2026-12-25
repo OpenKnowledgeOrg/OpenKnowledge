@@ -1,6 +1,7 @@
 """Search quality check against a real papers index, through the search service's own code.
 
-Not a test and not run in CI. One query at a time, read only:
+Not a test and not run in CI. One query at a time, read only, with the search service's own store
+credentials (read-only access to the ``papers`` alias, see ``services/README.md``):
 
     OPENSEARCH_URL=http://127.0.0.1:<port> OPENSEARCH_USERNAME=... OPENSEARCH_PASSWORD=... \
         uv run python -m tests.search_quality run [variant|baseline [kind ...]] > results.jsonl
@@ -12,7 +13,11 @@ Known-item queries name their papers in ``queries.json``, each by its DOI or arX
 three papers whose records lack them were found once by exact title, year and author. Topic results
 are graded in ``judgments.json`` from title and TLDR or abstract: 2 on topic, 1 partly (the topic
 with another outcome, or a narrow case), 0 off topic. A result without a grade counts as 0 and is
-reported as unjudged; grade it before comparing.
+reported as unjudged; grade it before comparing. A topic query without any grades is left out of
+its row and counted there as ``ungraded``.
+
+Titles, identifiers and counts in ``queries.json`` come from the Semantic Scholar Academic Graph
+(ODC-By 1.0).
 """
 
 import asyncio
@@ -23,22 +28,20 @@ import statistics
 import sys
 import time
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Unpack
 
 import httpx
 from pydantic import BaseModel
 
-from openknowledge_contracts.api import Flow, SearchResponse
+from openknowledge_contracts.api import Flow, SearchRequest, SearchResponse
 from services.search import papers
 from services.search.main import create_app
-from tests.search_quality.sample import sample
-from tests.search_quality.variants import VARIANTS
+from tests.search_quality.sample import PAUSE_SECONDS, sample
+from tests.search_quality.variants import VARIANTS, BuildArgs, Built
 
 HERE = Path(__file__).parent
 QUERIES = HERE / "queries.json"
 JUDGMENTS = HERE / "judgments.json"
-# Between searches, so that the check never competes with people for the store.
-PAUSE_SECONDS = 0.5
 
 Kind = Literal[
     "title",
@@ -121,7 +124,11 @@ async def _search(variant: str | None, items: list[Query]) -> list[Result]:
     if variant:
         build = papers.build_query
         change = VARIANTS[variant]
-        papers.build_query = lambda r, **kw: change(r, build(r, **kw))  # type: ignore[assignment]
+
+        def changed(request: SearchRequest, **args: Unpack[BuildArgs]) -> Built:
+            return change(request, build(request, **args), args)
+
+        papers.build_query = changed
     os.environ["OK_SEARCH_TOKEN"] = token = secrets.token_urlsafe()
     results: list[Result] = []
     async with httpx.AsyncClient(
@@ -248,7 +255,10 @@ def _summary(
             row["up"] = sum(a < b for b, a in pairs)
             kept = [a - b for b, a in down if a <= 10]
             row["drop"] = statistics.median(kept) if kept else 0
-        topic = [r for r in group if not queries[_key(r)].expect and r.q in judged]
+        topics = [r for r in group if r.kind.startswith("topic")]
+        topic = [r for r in topics if r.q in judged]
+        if len(topic) < len(topics):
+            row["ungraded"] = len(topics) - len(topic)
         if topic:
             grades = [[judged[r.q].get(id, 0) for id in r.ids[:10]] for r in topic]
             row["judged"] = len(topic)
@@ -272,6 +282,12 @@ def report(path: str, baseline: str | None) -> None:
     judged: dict[str, dict[str, int]] = json.loads(JUDGMENTS.read_text())
     results = _read(path)
     old = {_key(r): r for r in _read(baseline)} if baseline else {}
+    if baseline:
+        # Compare only what both runs searched, for example a run on a few kinds.
+        skipped = sum(_key(r) not in old for r in results)
+        results = [r for r in results if _key(r) in old]
+        if skipped:
+            print(f"left out: {skipped} queries that the baseline does not have")
     now = _summary(results, judged, old)
     shown = [r for r in old.values() if _key(r) in {_key(x) for x in results}]
     before = _summary(shown, judged, {}) if baseline else {}

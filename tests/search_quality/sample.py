@@ -27,6 +27,7 @@ import os
 import random
 import re
 import sys
+import time
 from typing import Any, cast
 
 import httpx
@@ -39,6 +40,8 @@ PER_BUCKET = 20
 PER_FIELD = 4
 OVERLAPS = 10
 IDS = ("DOI", "ArXiv")
+# Between searches, so that the check never competes with people for the store.
+PAUSE_SECONDS = 0.5
 _STOP: frozenset[str] = query._STOP  # pyright: ignore[reportPrivateUsage]
 _WORD: re.Pattern[str] = query._WORD  # pyright: ignore[reportPrivateUsage]
 _JUNK = re.compile(
@@ -121,6 +124,7 @@ def _field(doc: dict[str, Any]) -> str:
 def _search(client: httpx.Client, body: dict[str, Any]) -> list[dict[str, Any]]:
     reply = client.post("/papers/_search", json=body | {"timeout": "10s", "_source": _SOURCE})
     reply.raise_for_status()
+    time.sleep(PAUSE_SECONDS)
     return [h["_source"] for h in reply.json()["hits"]["hits"]]
 
 

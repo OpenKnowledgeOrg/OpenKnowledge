@@ -1,8 +1,8 @@
 """Ranking experiments: each changes the body that the service's own query builder made."""
 
 import re
-from collections.abc import Callable, Iterator
-from typing import Any, cast
+from collections.abc import Callable, Iterator, Mapping
+from typing import Any, TypedDict, cast
 
 from pydantic import JsonValue
 
@@ -16,6 +16,17 @@ _STOP: frozenset[str] = query._STOP  # pyright: ignore[reportPrivateUsage]
 _WORD: re.Pattern[str] = query._WORD  # pyright: ignore[reportPrivateUsage]
 
 type Built = tuple[Flow | Identifier, dict[str, JsonValue]]
+
+
+class BuildArgs(TypedDict, total=False):
+    """What the service passes to ``build_query``; a second search carries the spelling fixes."""
+
+    detail: bool
+    fixes: Mapping[str, str] | None
+    authors: int
+
+
+type Change = Callable[[SearchRequest, Built, BuildArgs], Built]
 _YEAR = re.compile(r"\b(1[89][0-9]{2}|20[0-4][0-9])\b")
 
 
@@ -40,10 +51,10 @@ def _rescore_should(body: dict[str, JsonValue]) -> list[JsonValue]:
     return rescore[0]["query"]["rescore_query"]["bool"]["should"]
 
 
-def tie_breaker(share: float) -> Callable[[SearchRequest, Built], Built]:
+def tie_breaker(share: float) -> Change:
     """A paper's other fields count too, so an author and a title word add up."""
 
-    def change(request: SearchRequest, built: Built) -> Built:
+    def change(request: SearchRequest, built: Built, args: BuildArgs) -> Built:
         if built[0] == "paper":
             for node in _nodes(built[1], "dis_max"):
                 node["tie_breaker"] = share
@@ -52,15 +63,15 @@ def tie_breaker(share: float) -> Callable[[SearchRequest, Built], Built]:
     return change
 
 
-def year(boost: float) -> Callable[[SearchRequest, Built], Built]:
+def year(boost: float) -> Change:
     """A year next to other words in a short search is the paper's year, not a title word."""
 
-    def change(request: SearchRequest, built: Built) -> Built:
+    def change(request: SearchRequest, built: Built, args: BuildArgs) -> Built:
         found = _YEAR.findall(request.q)
         rest = _YEAR.sub(" ", request.q).strip()
         if not (_ranked(built) and found and _WORD.search(rest) and not is_title(request.q)):
             return built
-        built = build_query(request.model_copy(update={"q": rest}))
+        built = build_query(request.model_copy(update={"q": rest}), **args)
         bonus: JsonValue = {
             "constant_score": {"filter": {"terms": {"year": found}}, "boost": boost}
         }
@@ -70,10 +81,10 @@ def year(boost: float) -> Callable[[SearchRequest, Built], Built]:
     return change
 
 
-def cover(boost: float) -> Callable[[SearchRequest, Built], Built]:
+def cover(boost: float) -> Change:
     """A bonus when every word of a short search is in the title or the authors."""
 
-    def change(request: SearchRequest, built: Built) -> Built:
+    def change(request: SearchRequest, built: Built, args: BuildArgs) -> Built:
         words = [w for w in _WORD.findall(request.q) if w.lower() not in _STOP]
         if not _ranked(built) or len(words) < 2 or is_title(request.q):
             return built
@@ -87,12 +98,12 @@ def cover(boost: float) -> Callable[[SearchRequest, Built], Built]:
     return change
 
 
-def prior(weight: float, pivot: float) -> Callable[[SearchRequest, Built], Built]:
+def prior(weight: float, pivot: float) -> Change:
     """A stronger or weaker citation prior: 1 + weight * c / (c + pivot)."""
     source = _CITATION_PRIOR.replace("0.5 * (c / (c + 100.0))", f"{weight} * (c / (c + {pivot}))")
     assert source != _CITATION_PRIOR
 
-    def change(request: SearchRequest, built: Built) -> Built:
+    def change(request: SearchRequest, built: Built, args: BuildArgs) -> Built:
         for node in _nodes(built[1], "script"):
             if node.get("source") == _CITATION_PRIOR:
                 node["source"] = source
@@ -102,17 +113,17 @@ def prior(weight: float, pivot: float) -> Callable[[SearchRequest, Built], Built
 
 
 def both(
-    *changes: Callable[[SearchRequest, Built], Built],
-) -> Callable[[SearchRequest, Built], Built]:
-    def change(request: SearchRequest, built: Built) -> Built:
+    *changes: Change,
+) -> Change:
+    def change(request: SearchRequest, built: Built, args: BuildArgs) -> Built:
         for c in changes:
-            built = c(request, built)
+            built = c(request, built, args)
         return built
 
     return change
 
 
-VARIANTS: dict[str, Callable[[SearchRequest, Built], Built]] = {
+VARIANTS: dict[str, Change] = {
     "tie03": tie_breaker(0.3),
     "prior1": prior(1.0, 100),
     "prior2k": prior(2.0, 1000),
