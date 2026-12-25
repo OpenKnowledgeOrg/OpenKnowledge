@@ -109,15 +109,14 @@ def judge(reference: Reference, papers: list[Paper], *, more: bool) -> Resolutio
     doi, arxiv = (reference.doi or "").casefold(), _arxiv(reference.arxiv)
     by_doi = [p for p in papers if doi and (p.ids.doi or "").casefold() == doi]
     by_arxiv = [p for p in papers if arxiv and _arxiv(p.ids.arxiv) == arxiv]
-    found_by: list[tuple[Literal["doi", "arxiv"], list[Paper]]] = [
-        ("doi", by_doi),
-        ("arxiv", by_arxiv),
-    ]
-    for by, found in found_by:
-        if len(found) == 1:
-            return Resolution(status="matched", by=by, papers=found)
-        if found:
-            return Resolution(status="uncertain", papers=found[:MAX_CANDIDATES])
+    found = list({p.id: p for p in by_doi + by_arxiv}.values())
+    # An identifier is sure only if it names one paper and the reference's other one does not
+    # differ from that paper's, nor name another paper.
+    if len(found) == 1 and not _conflict(reference, found[0]):
+        by: Literal["doi", "arxiv"] = "doi" if by_doi else "arxiv"
+        return Resolution(status="matched", by=by, papers=found)
+    if found:
+        return Resolution(status="uncertain", papers=found[:MAX_CANDIDATES])
     title = _words(reference.title)
     candidates = [p for p in papers if _similarity(title, _words(p.title)) >= _SIMILAR]
     same = [p for p in candidates if _words(p.title) == title and p.year == reference.year]
@@ -154,7 +153,10 @@ def _answer(reference: Reference, payload: bytes | None) -> tuple[Resolution, se
     ):
         return unchecked, set()
     more = reply.hits.total.value > len(reply.hits.hits)
-    papers = [hit.paper() for hit in reply.hits.hits]
+    try:
+        papers = [hit.paper() for hit in reply.hits.hits]
+    except ValidationError:
+        return unchecked, set()
     return judge(reference, papers, more=more), {hit.index for hit in reply.hits.hits}
 
 

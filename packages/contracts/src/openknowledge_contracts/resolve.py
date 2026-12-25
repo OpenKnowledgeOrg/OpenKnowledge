@@ -5,6 +5,7 @@ A browser reads the list, such as a BibTeX file, and sends only these fields, a 
 
 import re
 from typing import Literal, Self
+from urllib.parse import unquote
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -17,11 +18,14 @@ MAX_RESOLVE_BODY = 96 * 1024
 # Papers shown for an uncertain reference.
 MAX_CANDIDATES = 3
 
-DOI = re.compile(r"10\.\d{4,9}/\S+")
+# Printable: no spaces or control characters.
+DOI = re.compile(r"10\.\d{4,9}/[^\s\x00-\x1f\x7f]+")
 ARXIV = re.compile(r"(\d{4}\.\d{4,5}|[a-z][a-z.-]{0,31}/\d{7})(v[1-9]\d*)?", re.I)
 # How reference lists often write them, as a link or with a prefix.
 _DOI_PREFIX = re.compile(r"^(https?://(dx\.)?doi\.org/|doi:\s*)", re.I)
 _ARXIV_PREFIX = re.compile(r"^(https?://arxiv\.org/abs/|arxiv:\s*)", re.I)
+# The DOI that arXiv gives every preprint names the arXiv identifier, not a published article.
+_ARXIV_DOI = re.compile(r"10\.48550/arxiv\.(.+)", re.I)
 
 
 class Reference(BaseModel):
@@ -39,7 +43,11 @@ class Reference(BaseModel):
     @classmethod
     def doi_form(cls, value: str | None) -> str | None:
         if value is not None:
-            value = _DOI_PREFIX.sub("", value, count=1)
+            link = _DOI_PREFIX.match(value)
+            value = value[link.end() :] if link else value
+            # A link may escape characters such as parentheses.
+            if link and link[0].lower().startswith("http"):
+                value = unquote(value)
             if not DOI.fullmatch(value):
                 raise ValueError("not a DOI")
         return value
@@ -48,7 +56,10 @@ class Reference(BaseModel):
     @classmethod
     def arxiv_form(cls, value: str | None) -> str | None:
         if value is not None:
-            value = _ARXIV_PREFIX.sub("", value, count=1)
+            link = _ARXIV_PREFIX.match(value)
+            value = value[link.end() :] if link else value
+            if link and link[0].lower().startswith("http"):
+                value = value.removesuffix("/")
             if not ARXIV.fullmatch(value):
                 raise ValueError("not an arXiv identifier")
         return value
@@ -64,6 +75,11 @@ class Reference(BaseModel):
 
     @model_validator(mode="after")
     def findable(self) -> Self:
+        if self.doi and (preprint := _ARXIV_DOI.fullmatch(self.doi)):
+            # Compared as a DOI it would differ from the article's and hide a sure title match.
+            if self.arxiv is None and ARXIV.fullmatch(preprint[1]):
+                self.arxiv = preprint[1]
+            self.doi = None
         if not (self.doi or self.arxiv or self.title):
             raise ValueError("a reference needs a DOI, an arXiv identifier or a title")
         return self

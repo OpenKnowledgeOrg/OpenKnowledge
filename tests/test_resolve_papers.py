@@ -37,6 +37,11 @@ async def check_resolve(origin: str, index: str) -> None:
         {"title": TITLE},
         {"title": "A Synthetic Paper on Something Else Entirely", "year": 2006},
         {"doi": "10.1000/missing"},
+        # The arXiv ID differs from the paper the DOI names: not sure.
+        {"doi": "10.1000/example.1", "arxiv": "2609.99999"},
+        {"doi": "https://doi.org/10.1000%2FEXAMPLE.1"},
+        {"doi": "10.48550/arXiv.2609.00001"},
+        {"arxiv": "https://arxiv.org/abs/2609.00001/"},
     ]
     async with search_client(origin) as client:
         response = await client.post(RESOLVE, json={"references": references})
@@ -55,9 +60,16 @@ async def check_resolve(origin: str, index: str) -> None:
             ("uncertain", None, ["101"]),
             ("not_found", None, []),
             ("not_found", None, []),
+            ("uncertain", None, ["101"]),
+            ("matched", "doi", ["101"]),
+            ("matched", "arxiv", ["101"]),
+            ("matched", "arxiv", ["101"]),
         ]
         too_many = {"references": [{"doi": "10.1000/example.1"}] * (MAX_REFERENCES + 1)}
-        for body in (too_many, {"references": [{"year": 2006}]}, {"references": [{"doi": "x"}]}):
+        bodies = [too_many, *({"references": [r]} for r in ({"year": 2006}, {"doi": "x"}))]
+        # A DOI with a control character.
+        bodies.append({"references": [{"doi": "10.1000/a\x01b"}]})
+        for body in bodies:
             assert (await client.post(RESOLVE, json=body)).status_code == 400
 
 
@@ -117,6 +129,30 @@ def test_failed_searches_are_not_checked() -> None:
     with pytest.raises(Problem) as failed:
         resolutions(references[:2], [reply(timed_out=True), None])
     assert failed.value.status == 503
+
+
+def test_reference_forms() -> None:
+    assert Reference(doi="https://doi.org/10.1002/%28SICI%291097").doi == "10.1002/(SICI)1097"
+    assert Reference(doi="doi:10.1000/a%28b").doi == "10.1000/a%28b"
+    preprint = Reference(doi="10.48550/ARXIV.2609.00001", title="T")
+    assert (preprint.doi, preprint.arxiv) == (None, "2609.00001")
+    assert Reference(doi="10.48550/arXiv.2609.00001", arxiv="2609.00002").arxiv == "2609.00002"
+    assert Reference(arxiv="https://arxiv.org/abs/2609.00001v2/").arxiv == "2609.00001v2"
+    for doi in ("10.1000/a\x01b", "10.1000/a\x7fb", "10.1000/a b"):
+        with pytest.raises(ValueError):
+            Reference(doi=doi)
+
+
+def test_unreadable_hit_is_not_checked() -> None:
+    shards = {"total": 1, "successful": 1, "failed": 0}
+    hit = {"_index": "papers-v3-x", "fields": {"paper": [{"corpusid": "not a number"}]}}
+    hits = {"total": {"value": 1, "relation": "eq"}, "hits": [hit]}
+    bad = json.dumps({"timed_out": False, "_shards": shards, "hits": hits}).encode()
+    empty: dict[str, Any] = {"total": {"value": 0, "relation": "eq"}, "hits": []}
+    good = json.dumps({"timed_out": False, "_shards": shards, "hits": empty}).encode()
+    references = [Reference(doi=f"10.1000/{name}") for name in "ab"]
+    answer = resolutions(references, [bad, good])
+    assert [r.status for r in answer.data] == ["not_checked", "not_found"]
 
 
 async def test_resolve_against_opensearch() -> None:
