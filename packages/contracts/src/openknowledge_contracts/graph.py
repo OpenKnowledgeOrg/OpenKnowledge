@@ -84,7 +84,8 @@ class _Frozen(BaseModel):
 
 
 class _Response(_Frozen):
-    # Fields can be added within v1, so a reader skips those it does not know yet.
+    # Fields can be added within v1, so a reader skips those it does not know yet. It refuses
+    # unknown enum values, so update every Python reader before a worker sends a new one.
     model_config = ConfigDict(extra="ignore")
 
 
@@ -212,6 +213,9 @@ class NodeOKScore(_Response):
 
 
 class NodeArchetype(_Response):
+    # Loaders create these themselves, possibly without validation.
+    model_config = ConfigDict(revalidate_instances="always")
+
     main_tags: tuple[ArchetypeTag, ...]
     unsure: bool
     model_version: str | None

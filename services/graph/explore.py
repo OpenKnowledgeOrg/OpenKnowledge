@@ -10,7 +10,7 @@ import logging
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from math import fsum, inf, log1p
+from math import fsum, inf, isfinite, log1p
 from time import perf_counter
 from typing import Annotated, Any, Protocol, cast, get_args
 
@@ -561,8 +561,8 @@ class GraphExplorePipeline:
         model = _model(self._expander.model_id, used=True)
         if self._lookup is not None:
             other = _model(self._lookup.model_id, used=True)
-            if model != other:
-                # Their cosines do not compare, for example while an index is rebuilt.
+            if model != other or model == UNKNOWN_MODEL:
+                # Their cosines may not compare, for example while an index is rebuilt.
                 raise _StageError(f"embedding model {model}, but the vector lookup has {other}")
         known = {paper.id for paper in subgraph.papers}.union(request.seeds)
         hits = await self._expander.expand(
@@ -586,6 +586,11 @@ class GraphExplorePipeline:
         vectors = await self._lookup.get_vectors([paper.id for paper in subgraph.papers])
         if not vectors:
             return subgraph
+        # A sum is finite only if all its terms are, and much faster than checking each of them.
+        if len({len(vector) for vector in vectors.values()}) > 1 or not all(
+            len(vector) and isfinite(sum(vector)) for vector in vectors.values()
+        ):
+            raise _StageError("empty, non-finite or differently long vectors")
         model = _model(self._lookup.model_id, used=True)
         return replace(subgraph, vectors=vectors, embedding_model=model)
 
@@ -764,8 +769,6 @@ def _edges(
     for citation in subgraph.citations:
         pair = (citation.citing, citation.cited)
         intent = intents.by_citation.get(pair)
-        if intent is not None and not intent.label:
-            intent = None
         edges.append(
             GraphEdge(
                 citing=citation.citing,

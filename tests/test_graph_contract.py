@@ -875,18 +875,41 @@ async def test_malformed_model_results_drop_only_their_stage() -> None:
         async def load(self, citations: Sequence[LoadedCitation]) -> Intents:
             return Intents("intent-v1", {("6", "5"): Intent("background", 1.5)})
 
-    class RawRows:
+    class UnknownRole:
         async def load(self, papers: Sequence[LoadedPaper]) -> Archetypes:
-            rows: Any = {"1": {"main_tags": ["survey"]}}
-            return Archetypes("archetype-v1", rows)
+            tagged = NodeArchetype.model_construct(
+                main_tags=("poetry",), unsure=False, model_version=None
+            )
+            return Archetypes("archetype-v1", {"1": tagged})
 
     response = await GraphExplorePipeline(
-        Loader(), intents=Overconfident(), archetypes=RawRows()
+        Loader(), intents=Overconfident(), archetypes=UnknownRole()
     ).run(REQUEST)
     made = response.provenance
     assert made.degraded == ("intents", "archetypes")
     assert (made.intent_model, made.archetype_model) == (None, None)
     assert all(edge.intent_label is None for edge in response.edges)
+
+
+@pytest.mark.parametrize(
+    "found",
+    [
+        {"1": (1.0, float("nan"))},
+        {"1": (float("inf"), float("-inf"))},
+        {"1": (1.0, 0.0), "5": (1.0,)},
+        {"1": ()},
+    ],
+)
+async def test_unusable_vectors_are_not_passed_on(found: dict[str, tuple[float, ...]]) -> None:
+    class Vectors:
+        model_id: str | None = "granite-r2-v1"
+
+        async def get_vectors(self, corpusids: Sequence[str]) -> Mapping[str, Sequence[float]]:
+            return found
+
+    pipeline = GraphExplorePipeline(Loader(), scorer=VectorScorer(), vectors=Vectors())
+    made = (await pipeline.run(REQUEST)).provenance
+    assert made.degraded == ("vectors",) and made.embedding_model is None
 
 
 async def test_seeds_alone_no_papers_and_no_labels() -> None:
