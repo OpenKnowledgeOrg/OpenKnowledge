@@ -1,0 +1,302 @@
+"""The v1 graph exploration API shared by the app, the graph worker and the web client.
+
+``OpenKnowledgeWeb/src/api/graphTypes.ts`` mirrors these models. No model is named here, so an
+embedding, archetype, intent, scoring or naming model can arrive without a new version: a missing
+signal is null, and ``GraphProvenance`` states which ones were used.
+"""
+
+from hashlib import sha256
+from math import inf
+from typing import Annotated, Literal, Self, get_args
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    NonNegativeFloat,
+    NonNegativeInt,
+    PositiveInt,
+    model_validator,
+)
+
+from openknowledge_contracts.api import CorpusId
+from openknowledge_contracts.datasets import ReleaseId
+
+Direction = Literal["out", "in", "both"]
+FrontierSelection = Literal["stratified_velocity", "citation_velocity", "corpusid"]
+ClusteringMethod = Literal[
+    "hybrid_leiden", "leiden", "bib_cocitation", "embedding_knn", "openalex_hierarchy", "paris"
+]
+OKScorePreset = Literal["balanced", "foundational", "recent_rising", "custom"]
+SignalName = Literal["relevance", "recency_velocity", "graph_authority", "archetype_boost"]
+LabelSource = Literal["ctfidf", "llm"]
+# The v0.5 taxonomy. A paper can have several tags.
+ArchetypeTag = Literal[
+    "empirical",
+    "methodological",
+    "survey",
+    "dataset_benchmark",
+    "theoretical",
+    "artifact_system",
+    "opinion",
+    "interpretive",
+    "non_research",
+]
+
+MAX_SEEDS = 50
+MAX_HOPS = 3
+MAX_NODES = 4096
+MAX_EDGES = 20_000
+MAX_LAYERS = 4
+
+UnitFloat = Annotated[float, Field(ge=0, le=1)]
+
+
+def _repeats(values: tuple[object, ...]) -> bool:
+    return len(set(values)) != len(values)
+
+
+class _Frozen(BaseModel):
+    # Strict still reads JSON arrays as tuples, so use model_validate_json for wire data.
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        strict=True,
+        allow_inf_nan=False,
+        hide_input_in_errors=True,
+        # A response always states its version.
+        json_schema_serialization_defaults_required=True,
+    )
+
+
+class GraphExploreRequest(_Frozen):
+    schema_version: Literal[1] = 1
+    seeds: tuple[CorpusId, ...] = Field(min_length=1, max_length=MAX_SEEDS)
+    k: int = Field(default=2, ge=1, le=MAX_HOPS)
+    direction: Direction = "both"
+    frontier_selection: FrontierSelection = "stratified_velocity"
+    # Seeds count towards this limit.
+    max_nodes: int = Field(default=500, ge=1, le=MAX_NODES)
+    max_edges: int = Field(default=5000, ge=0, le=MAX_EDGES)
+    clustering_method: ClusteringMethod = "hybrid_leiden"
+    layers: int = Field(default=2, ge=1, le=MAX_LAYERS)
+    score_preset: OKScorePreset = "balanced"
+    # Relative weights, for the custom preset only. A signal left out weighs nothing.
+    custom_weights: dict[SignalName, NonNegativeFloat] | None = None
+    include_labels: bool = True
+    # Waits for generated labels. Without it, labels come from keyphrases only.
+    allow_llm_labels: bool = False
+
+    @model_validator(mode="after")
+    def check(self) -> Self:
+        if _repeats(self.seeds):
+            raise ValueError("duplicate seed")
+        if len(self.seeds) > self.max_nodes:
+            raise ValueError("more seeds than max_nodes")
+        if (self.score_preset == "custom") != (self.custom_weights is not None):
+            raise ValueError("custom_weights go with the custom preset, and only with it")
+        if self.custom_weights is not None and not 0 < sum(self.custom_weights.values()) < inf:
+            raise ValueError("custom_weights need a positive, finite sum")
+        return self
+
+    def fingerprint(self) -> str:
+        """Pin the whole request with its defaults. Seed order counts, weight order does not."""
+        weights = self.custom_weights
+        if weights is not None:
+            # Adding 0.0 turns -0.0 into 0.0.
+            weights = {
+                name: weights[name] + 0.0 for name in get_args(SignalName) if name in weights
+            }
+        canonical = self.model_copy(update={"custom_weights": weights})
+        return sha256(canonical.model_dump_json().encode()).hexdigest()
+
+
+class GraphProvenance(_Frozen):
+    """What produced a response. A null model means that its signal was not used."""
+
+    # Release per source, such as s2 or openalex. Null if the source did not state it.
+    releases: dict[str, ReleaseId | None]
+    embedding_model: str | None
+    intent_model: str | None
+    archetype_model: str | None
+    naming_model: str | None
+    # As requested. clustering_engine is what ran, which can be a fallback.
+    clustering_method: ClusteringMethod
+    clustering_engine: str = Field(min_length=1)
+    elapsed_ms: NonNegativeFloat
+
+
+class ScoreSignalDetail(_Frozen):
+    signal: SignalName
+    available: bool
+    raw: float | None
+    normalized: UnitFloat | None
+    # The share of the total after unavailable signals gave up theirs.
+    weight_effective: NonNegativeFloat
+
+
+class NodeOKScore(_Frozen):
+    total: NonNegativeFloat
+    preset: OKScorePreset
+    active_signals: tuple[SignalName, ...]
+    missing_signals: tuple[SignalName, ...]
+    breakdown: tuple[ScoreSignalDetail, ...]
+
+    @model_validator(mode="after")
+    def check(self) -> Self:
+        if _repeats(self.active_signals + self.missing_signals):
+            raise ValueError("signal listed twice")
+        if _repeats(tuple(detail.signal for detail in self.breakdown)):
+            raise ValueError("signal broken down twice")
+        for detail in self.breakdown:
+            listed = self.active_signals if detail.available else self.missing_signals
+            if detail.signal not in listed:
+                raise ValueError("breakdown disagrees with the active and missing signals")
+        return self
+
+
+class NodeArchetype(_Frozen):
+    main_tags: tuple[ArchetypeTag, ...]
+    unsure: bool
+    model_version: str | None
+
+    @model_validator(mode="after")
+    def check(self) -> Self:
+        if _repeats(self.main_tags):
+            raise ValueError("duplicate archetype tag")
+        return self
+
+
+class GraphNode(_Frozen):
+    id: CorpusId
+    hop: int = Field(ge=0, le=MAX_HOPS)
+    title: str | None
+    year: int | None
+    venue: str | None
+    citation_count: NonNegativeInt | None
+    # The paper's cluster_id in each layer of the hierarchy, coarsest first.
+    cluster_path: tuple[NonNegativeInt, ...]
+    ok_score: NodeOKScore
+    archetype: NodeArchetype | None
+
+
+class GraphEdge(_Frozen):
+    citing: CorpusId
+    cited: CorpusId
+    is_influential: bool
+    intent_label: str | None
+    intent_confidence: UnitFloat | None
+    # The strength that clustering gave this citation, 1 if it did not weigh citations.
+    weight: NonNegativeFloat
+
+    @model_validator(mode="after")
+    def check(self) -> Self:
+        if self.citing == self.cited:
+            raise ValueError("a paper cites itself")
+        if self.intent_label is None and self.intent_confidence is not None:
+            raise ValueError("intent confidence without a label")
+        return self
+
+
+class ClusterBridge(_Frozen):
+    """Citations in either direction between two clusters with the same parent."""
+
+    target_cluster_id: NonNegativeInt
+    edge_count: PositiveInt
+    weight: NonNegativeFloat
+
+
+class ClusterSummary(_Frozen):
+    # Unique within its layer only.
+    cluster_id: NonNegativeInt
+    parent_id: NonNegativeInt | None
+    size: PositiveInt
+    member_ids: tuple[CorpusId, ...]
+    representative_ids: tuple[CorpusId, ...]
+    keyphrases: tuple[str, ...]
+    # Empty if labels were not requested or no member has usable text.
+    label: str
+    summary: str | None
+    label_source: LabelSource
+    # Papers per tag, leaving out those the model was unsure about. Null without archetypes.
+    role_counts: dict[ArchetypeTag, PositiveInt] | None
+    bridges: tuple[ClusterBridge, ...]
+
+    @model_validator(mode="after")
+    def check(self) -> Self:
+        members = set(self.member_ids)
+        if len(members) != len(self.member_ids) or len(members) != self.size:
+            raise ValueError("size differs from the number of distinct members")
+        if _repeats(self.representative_ids) or not members.issuperset(self.representative_ids):
+            raise ValueError("representatives are not distinct members")
+        if self.role_counts and max(self.role_counts.values()) > self.size:
+            raise ValueError("more papers in a role than in the cluster")
+        targets = tuple(bridge.target_cluster_id for bridge in self.bridges)
+        if _repeats(targets) or self.cluster_id in targets:
+            raise ValueError("bridges do not lead to distinct other clusters")
+        return self
+
+
+class ClusterLayer(_Frozen):
+    # The position in the hierarchy. 0 is the coarsest layer.
+    depth: int = Field(ge=0, lt=MAX_LAYERS)
+    clusters: tuple[ClusterSummary, ...]
+
+
+class GraphExploreResponse(_Frozen):
+    """A citation graph whose papers are partitioned by every layer of a nested hierarchy."""
+
+    schema_version: Literal[1] = 1
+    provenance: GraphProvenance
+    nodes: tuple[GraphNode, ...] = Field(max_length=MAX_NODES)
+    edges: tuple[GraphEdge, ...] = Field(max_length=MAX_EDGES)
+    hierarchy: tuple[ClusterLayer, ...] = Field(max_length=MAX_LAYERS)
+
+    @model_validator(mode="after")
+    def check(self) -> Self:
+        paths = {node.id: node.cluster_path for node in self.nodes}
+        if len(paths) != len(self.nodes):
+            raise ValueError("duplicate node")
+        if any(len(path) != len(self.hierarchy) for path in paths.values()):
+            raise ValueError("cluster_path and hierarchy differ in length")
+        if _repeats(tuple((edge.citing, edge.cited) for edge in self.edges)):
+            raise ValueError("duplicate edge")
+        if any(edge.citing not in paths or edge.cited not in paths for edge in self.edges):
+            raise ValueError("edge endpoint is not a node")
+        parents: dict[int, int | None] = {}
+        for depth, layer in enumerate(self.hierarchy):
+            if layer.depth != depth:
+                raise ValueError("layers are not in order of depth")
+            parents = _check_layer(layer, paths, set(parents))
+        return self
+
+
+def _check_layer(
+    layer: ClusterLayer, paths: dict[str, tuple[int, ...]], above: set[int]
+) -> dict[int, int | None]:
+    """Check one layer against the nodes and the cluster IDs above it. Return its parents."""
+    depth = layer.depth
+    parents = {cluster.cluster_id: cluster.parent_id for cluster in layer.clusters}
+    if len(parents) != len(layer.clusters):
+        raise ValueError("duplicate cluster in a layer")
+    for cluster in layer.clusters:
+        if depth == 0 and cluster.parent_id is not None:
+            raise ValueError("a cluster of the first layer has a parent")
+        if depth > 0 and cluster.parent_id not in above:
+            raise ValueError("parent_id is not a cluster of the previous layer")
+        for member in cluster.member_ids:
+            path = paths.get(member)
+            if path is None:
+                raise ValueError("cluster member is not a node")
+            if path[depth] != cluster.cluster_id:
+                raise ValueError("cluster member has another cluster_path")
+            if depth > 0 and path[depth - 1] != cluster.parent_id:
+                raise ValueError("cluster member is outside the parent cluster")
+        for bridge in cluster.bridges:
+            target = bridge.target_cluster_id
+            if target not in parents or parents[target] != cluster.parent_id:
+                raise ValueError("bridge does not lead to a sibling cluster")
+    # No member is listed twice, since cluster_path names one cluster per layer.
+    if sum(cluster.size for cluster in layer.clusters) != len(paths):
+        raise ValueError("a node is in no cluster of a layer")
+    return parents

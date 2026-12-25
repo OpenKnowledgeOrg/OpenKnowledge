@@ -1,0 +1,556 @@
+"""Turn an exploration request into a named, scored cluster hierarchy. Not wired to a route yet.
+
+Only the subgraph loader is required. Every other part has a default that needs no model, and a
+model arrives as another implementation of the same protocol. The defaults compute on the event
+loop, like the final validation, so a worker should run the pipeline off its request loop.
+"""
+
+import logging
+from collections import Counter, defaultdict
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, field
+from math import log1p
+from time import perf_counter
+from typing import Any, Protocol, cast, get_args
+
+from openknowledge_contracts.graph import (
+    ArchetypeTag,
+    ClusterBridge,
+    ClusterLayer,
+    ClusterSummary,
+    GraphEdge,
+    GraphExploreRequest,
+    GraphExploreResponse,
+    GraphNode,
+    GraphProvenance,
+    NodeArchetype,
+    NodeOKScore,
+    OKScorePreset,
+    ScoreSignalDetail,
+    SignalName,
+)
+from services.graph.naming import CachedClusterNamer, ClusterDocuments, ClusterLabel, NamedCluster
+
+logger = logging.getLogger("openknowledge.graph")
+
+REPRESENTATIVES = 5
+# Characters of a paper's text that naming reads. Whole abstracts would take seconds at full size.
+NAMING_TEXT = 400
+UNNAMED = NamedCluster((), ClusterLabel(label="", label_source="ctfidf"))
+
+# (citing, cited)
+type Pair = tuple[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedPaper:
+    id: str
+    hop: int
+    title: str | None = None
+    year: int | None = None
+    venue: str | None = None
+    citation_count: int | None = None
+    # A TLDR or abstract. It only helps to name clusters and is not returned.
+    text: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedCitation:
+    citing: str
+    cited: str
+    is_influential: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Subgraph:
+    papers: tuple[LoadedPaper, ...]
+    citations: tuple[LoadedCitation, ...] = ()
+    # Release per source.
+    releases: Mapping[str, str | None] = field(default_factory=dict[str, str | None])
+
+
+@dataclass(frozen=True, slots=True)
+class Intent:
+    label: str
+    confidence: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Intents:
+    """The model is null if there is none, which differs from a model that found nothing."""
+
+    model: str | None = None
+    by_citation: Mapping[Pair, Intent] = field(default_factory=dict[Pair, Intent])
+
+
+@dataclass(frozen=True, slots=True)
+class Archetypes:
+    """The model is null if there is none, which differs from a model that found nothing."""
+
+    model: str | None = None
+    by_paper: Mapping[str, NodeArchetype] = field(default_factory=dict[str, NodeArchetype])
+
+
+@dataclass(frozen=True, slots=True)
+class Clustering:
+    # Names the implementation in the provenance.
+    engine: str
+    # One label per layer for each paper, coarsest first. Labels need only differ between clusters
+    # with the same parent. Give each noise paper a label of its own.
+    paths: Mapping[str, tuple[int, ...]]
+    # Citations left out weigh 1.
+    weights: Mapping[Pair, float] = field(default_factory=dict[Pair, float])
+    embedding_model: str | None = None
+
+
+class SubgraphLoader(Protocol):
+    async def load(self, request: GraphExploreRequest) -> Subgraph:
+        """Expand the seeds within the request's hop, node and edge limits."""
+        ...
+
+
+class IntentLoader(Protocol):
+    async def load(self, citations: Sequence[LoadedCitation]) -> Intents: ...
+
+
+class ArchetypeLoader(Protocol):
+    async def load(self, papers: Sequence[LoadedPaper]) -> Archetypes: ...
+
+
+class ClusterEngine(Protocol):
+    async def cluster(
+        self, request: GraphExploreRequest, subgraph: Subgraph, intents: Intents
+    ) -> Clustering:
+        """Partition the papers into at most ``request.layers`` nested layers.
+
+        Archetypes are not an input: they are roles within a cluster, not topics.
+        """
+        ...
+
+
+class NodeScorer(Protocol):
+    async def score(
+        self, request: GraphExploreRequest, subgraph: Subgraph, archetypes: Archetypes
+    ) -> Mapping[str, NodeOKScore]:
+        """Score every paper."""
+        ...
+
+
+class SeedLoader:
+    """Loads only the seeds, without metadata, to run the pipeline without a graph store."""
+
+    async def load(self, request: GraphExploreRequest) -> Subgraph:
+        return Subgraph(tuple(LoadedPaper(id=seed, hop=0) for seed in request.seeds))
+
+
+class NoIntents:
+    async def load(self, citations: Sequence[LoadedCitation]) -> Intents:
+        return Intents()
+
+
+class NoArchetypes:
+    async def load(self, papers: Sequence[LoadedPaper]) -> Archetypes:
+        return Archetypes()
+
+
+class LabelPropagationEngine:
+    """Deterministic clusters from citations alone, whichever method was requested.
+
+    The first layer holds the connected components. Each further layer splits every cluster by
+    label propagation. A citation weighs 1 plus the neighbours that its two papers share, so that a
+    lone link between two dense groups does not merge them.
+    """
+
+    rounds = 20
+
+    async def cluster(
+        self, request: GraphExploreRequest, subgraph: Subgraph, intents: Intents
+    ) -> Clustering:
+        neighbours: dict[str, set[str]] = {paper.id: set() for paper in subgraph.papers}
+        for citation in subgraph.citations:
+            neighbours[citation.citing].add(citation.cited)
+            neighbours[citation.cited].add(citation.citing)
+        weights = {
+            (c.citing, c.cited): 1.0 + len(neighbours[c.citing] & neighbours[c.cited])
+            for c in subgraph.citations
+        }
+        links: dict[str, dict[str, float]] = {
+            paper: {other: weights.get((paper, other)) or weights[other, paper] for other in others}
+            for paper, others in neighbours.items()
+        }
+        paths: dict[str, tuple[int, ...]] = dict.fromkeys(links, ())
+        groups = [sorted(links, key=int)]
+        for layer in range(request.layers):
+            split = self._components if layer == 0 else self._propagate
+            groups = [part for group in groups for part in split(group, links)]
+            for label, group in enumerate(groups):
+                for paper in group:
+                    paths[paper] = (*paths[paper], label)
+        return Clustering("label-propagation-v1", paths, weights)
+
+    def _components(
+        self, group: Sequence[str], links: Mapping[str, Mapping[str, float]]
+    ) -> list[list[str]]:
+        parts: list[list[str]] = []
+        seen: set[str] = set()
+        for root in group:
+            if root in seen:
+                continue
+            seen.add(root)
+            part = [root]
+            for paper in part:  # Grows while it is read.
+                fresh = links[paper].keys() - seen
+                seen |= fresh
+                part.extend(fresh)
+            parts.append(sorted(part, key=int))
+        return parts
+
+    def _propagate(
+        self, group: Sequence[str], links: Mapping[str, Mapping[str, float]]
+    ) -> list[list[str]]:
+        labels = {paper: i for i, paper in enumerate(group)}
+        for _ in range(self.rounds):
+            changed = False
+            for paper in group:
+                votes: defaultdict[int, float] = defaultdict(float)
+                for other, weight in links[paper].items():
+                    if other in labels:
+                        votes[labels[other]] += weight
+                if not votes:
+                    continue
+                best = max(votes.values())
+                if votes.get(labels[paper]) != best:
+                    labels[paper] = min(label for label, vote in votes.items() if vote == best)
+                    changed = True
+            if not changed:
+                break
+        parts: defaultdict[int, list[str]] = defaultdict(list)
+        for paper in group:
+            parts[labels[paper]].append(paper)
+        return list(parts.values())
+
+
+class BaselineScorer:
+    """Scores papers by distance to the seeds and by citations relative to the most cited paper.
+
+    Velocity and archetypes stay missing, and the weights of the other signals make up for them.
+    """
+
+    # Untuned. The OK-Score replaces this scorer.
+    weights: Mapping[OKScorePreset, Mapping[SignalName, float]] = {
+        "balanced": {"relevance": 0.5, "graph_authority": 0.5},
+        "foundational": {"relevance": 0.3, "graph_authority": 0.7},
+        "recent_rising": {"relevance": 0.7, "graph_authority": 0.3},
+    }
+
+    async def score(
+        self, request: GraphExploreRequest, subgraph: Subgraph, archetypes: Archetypes
+    ) -> Mapping[str, NodeOKScore]:
+        weights = request.custom_weights or self.weights[request.score_preset]
+        most = max((paper.citation_count or 0 for paper in subgraph.papers), default=0)
+        return {
+            paper.id: self._score(paper, request.score_preset, weights, most)
+            for paper in subgraph.papers
+        }
+
+    def _score(
+        self,
+        paper: LoadedPaper,
+        preset: OKScorePreset,
+        weights: Mapping[SignalName, float],
+        most_cited: int,
+    ) -> NodeOKScore:
+        signals: dict[SignalName, tuple[float, float]] = {
+            "relevance": (float(paper.hop), 1 / (1 + paper.hop))
+        }
+        if (count := paper.citation_count) is not None:
+            authority = log1p(count) / log1p(most_cited) if most_cited else 0.0
+            signals["graph_authority"] = (float(count), authority)
+        available = sum(weights.get(name, 0.0) for name in signals)
+        breakdown: list[ScoreSignalDetail] = []
+        total = 0.0
+        for name in cast(tuple[SignalName, ...], get_args(SignalName)):
+            raw, normalized = signals.get(name, (None, None))
+            share = 0.0
+            if normalized is not None and available > 0:
+                share = weights.get(name, 0.0) / available
+                total += share * normalized
+            breakdown.append(
+                ScoreSignalDetail(
+                    signal=name,
+                    available=name in signals,
+                    raw=raw,
+                    normalized=normalized,
+                    weight_effective=share,
+                )
+            )
+        return NodeOKScore(
+            total=total,
+            preset=preset,
+            active_signals=tuple(detail.signal for detail in breakdown if detail.available),
+            missing_signals=tuple(detail.signal for detail in breakdown if not detail.available),
+            breakdown=tuple(breakdown),
+        )
+
+
+@dataclass(slots=True)
+class _Cluster:
+    parent: int | None
+    members: list[str]
+
+
+class GraphExplorePipeline:
+    def __init__(
+        self,
+        loader: SubgraphLoader,
+        *,
+        intents: IntentLoader | None = None,
+        engine: ClusterEngine | None = None,
+        archetypes: ArchetypeLoader | None = None,
+        scorer: NodeScorer | None = None,
+        namer: CachedClusterNamer | None = None,
+    ) -> None:
+        self._loader = loader
+        self._intents = intents or NoIntents()
+        self._engine = engine or LabelPropagationEngine()
+        self._archetypes = archetypes or NoArchetypes()
+        self._scorer = scorer or BaselineScorer()
+        self._namer = namer or CachedClusterNamer()
+
+    async def run(self, request: GraphExploreRequest) -> GraphExploreResponse:
+        start = perf_counter()
+        subgraph = _checked(request, await self._loader.load(request))
+        intents = await self._load_intents(subgraph)
+        clustering = await self._engine.cluster(request, subgraph, intents)
+        # Loaded after clustering, which must not see them.
+        archetypes = await self._load_archetypes(subgraph)
+        scores = await self._scorer.score(request, subgraph, archetypes)
+
+        ranked = sorted(
+            subgraph.papers,
+            key=lambda p: (-scores[p.id].total, -(p.citation_count or 0), int(p.id)),
+        )
+        layers, paths = _layers(request, [paper.id for paper in ranked], clustering.paths)
+        edges = _edges(subgraph, intents, clustering.weights)
+        names = await self._name(request, layers, ranked)
+        roles = None if archetypes.model is None else archetypes.by_paper
+        hierarchy = tuple(
+            ClusterLayer(
+                depth=depth,
+                clusters=_summaries(
+                    layer, _bridges(depth, layer, edges, paths), names[depth], roles
+                ),
+            )
+            for depth, layer in enumerate(layers)
+        )
+        generated = any(name.label.label_source == "llm" for layer in names for name in layer)
+        return GraphExploreResponse(
+            provenance=GraphProvenance(
+                releases=dict(subgraph.releases),
+                embedding_model=clustering.embedding_model,
+                intent_model=intents.model,
+                archetype_model=archetypes.model,
+                naming_model=self._namer.model_id if generated else None,
+                clustering_method=request.clustering_method,
+                clustering_engine=clustering.engine,
+                elapsed_ms=(perf_counter() - start) * 1000,
+            ),
+            nodes=tuple(
+                GraphNode(
+                    id=paper.id,
+                    hop=paper.hop,
+                    title=paper.title,
+                    year=paper.year,
+                    venue=paper.venue,
+                    citation_count=paper.citation_count,
+                    cluster_path=paths[paper.id],
+                    ok_score=scores[paper.id],
+                    archetype=archetypes.by_paper.get(paper.id),
+                )
+                for paper in ranked
+            ),
+            edges=edges,
+            hierarchy=hierarchy,
+        )
+
+    async def _load_intents(self, subgraph: Subgraph) -> Intents:
+        try:
+            return await self._intents.load(subgraph.citations)
+        except Exception as error:
+            _warn("intents", error)
+            return Intents()
+
+    async def _load_archetypes(self, subgraph: Subgraph) -> Archetypes:
+        try:
+            return await self._archetypes.load(subgraph.papers)
+        except Exception as error:
+            _warn("archetypes", error)
+            return Archetypes()
+
+    async def _name(
+        self,
+        request: GraphExploreRequest,
+        layers: Sequence[Sequence[_Cluster]],
+        papers: Sequence[LoadedPaper],
+    ) -> list[list[NamedCluster]]:
+        if not request.include_labels:
+            return [[UNNAMED] * len(layer) for layer in layers]
+        texts = {
+            p.id: tuple(text for text in (p.title, (p.text or "")[:NAMING_TEXT]) if text)
+            for p in papers
+        }
+        documents = [
+            {
+                cluster_id: ClusterDocuments(
+                    member_ids=tuple(cluster.members),
+                    texts=tuple(text for member in cluster.members for text in texts[member]),
+                )
+                for cluster_id, cluster in enumerate(layer)
+            }
+            for layer in layers
+        ]
+        named = await self._namer.name(documents, allow_llm=request.allow_llm_labels)
+        return [[names[cluster_id] for cluster_id in range(len(names))] for names in named]
+
+
+def _warn(part: str, error: Exception) -> None:
+    # Exception text can contain paper texts or upstream bodies.
+    logger.warning("graph exploration: %s failed with %s", part, type(error).__name__)
+
+
+def _checked(request: GraphExploreRequest, subgraph: Subgraph) -> Subgraph:
+    """Refuse a subgraph beyond the request's limits, and drop citations that cannot be drawn."""
+    papers = {paper.id for paper in subgraph.papers}
+    if len(papers) != len(subgraph.papers):
+        raise ValueError("the loader returned a paper twice")
+    if len(papers) > request.max_nodes or any(p.hop > request.k for p in subgraph.papers):
+        raise ValueError("the loader exceeded the request's node or hop limit")
+    citations: dict[Pair, LoadedCitation] = {}
+    for citation in subgraph.citations:
+        pair = (citation.citing, citation.cited)
+        if citation.citing == citation.cited or not papers.issuperset(pair):
+            continue
+        if pair not in citations or citation.is_influential:
+            citations[pair] = citation
+    if len(citations) > request.max_edges:
+        raise ValueError("the loader exceeded the request's edge limit")
+    return Subgraph(subgraph.papers, tuple(citations.values()), subgraph.releases)
+
+
+def _layers(
+    request: GraphExploreRequest, ranked: Sequence[str], labels: Mapping[str, tuple[int, ...]]
+) -> tuple[list[list[_Cluster]], dict[str, tuple[int, ...]]]:
+    """Number the clusters of each layer from 0, largest first, whatever labels the engine used.
+
+    A cluster is a distinct prefix of the engine's paths, which makes the layers nested. Members
+    keep the order of ``ranked``.
+    """
+    if not ranked:
+        return [], {}
+    depths = {len(labels[paper]) for paper in ranked}
+    if len(depths) != 1 or (depth := depths.pop()) > request.layers:
+        raise ValueError("the cluster engine returned an unexpected number of layers")
+    layers: list[list[_Cluster]] = []
+    paths: dict[str, tuple[int, ...]] = dict.fromkeys(ranked, ())
+    for level in range(depth):
+        groups: defaultdict[tuple[int, ...], list[str]] = defaultdict(list)
+        for paper in ranked:
+            groups[labels[paper][: level + 1]].append(paper)
+        layer: list[_Cluster] = []
+        for members in sorted(groups.values(), key=lambda m: (-len(m), min(map(int, m)))):
+            above = paths[members[0]]
+            for paper in members:
+                paths[paper] = (*paths[paper], len(layer))
+            layer.append(_Cluster(above[-1] if above else None, members))
+        layers.append(layer)
+    return layers, paths
+
+
+def _edges(
+    subgraph: Subgraph, intents: Intents, weights: Mapping[Pair, float]
+) -> tuple[GraphEdge, ...]:
+    edges: list[GraphEdge] = []
+    for citation in subgraph.citations:
+        pair = (citation.citing, citation.cited)
+        intent = intents.by_citation.get(pair)
+        edges.append(
+            GraphEdge(
+                citing=citation.citing,
+                cited=citation.cited,
+                is_influential=citation.is_influential,
+                intent_label=intent.label if intent else None,
+                intent_confidence=intent.confidence if intent else None,
+                weight=weights.get(pair, 1.0),
+            )
+        )
+    return tuple(sorted(edges, key=lambda edge: (int(edge.citing), int(edge.cited))))
+
+
+def _bridges(
+    depth: int,
+    layer: Sequence[_Cluster],
+    edges: Collection[GraphEdge],
+    paths: Mapping[str, tuple[int, ...]],
+) -> list[tuple[ClusterBridge, ...]]:
+    """Sum the citations between siblings. Those between cousins show up in a layer above."""
+    counts: Counter[tuple[int, int]] = Counter()
+    weights: defaultdict[tuple[int, int], float] = defaultdict(float)
+    for edge in edges:
+        a, b = paths[edge.citing][depth], paths[edge.cited][depth]
+        if a != b and layer[a].parent == layer[b].parent:
+            for pair in ((a, b), (b, a)):
+                counts[pair] += 1
+                weights[pair] += edge.weight
+    bridges: list[list[ClusterBridge]] = [[] for _ in layer]
+    for source, target in sorted(counts, key=lambda pair: (-weights[pair], pair)):
+        bridges[source].append(
+            ClusterBridge(
+                target_cluster_id=target,
+                edge_count=counts[source, target],
+                weight=weights[source, target],
+            )
+        )
+    return [tuple(found) for found in bridges]
+
+
+def _summaries(
+    layer: Sequence[_Cluster],
+    bridges: Sequence[tuple[ClusterBridge, ...]],
+    names: Sequence[NamedCluster],
+    archetypes: Mapping[str, NodeArchetype] | None,
+) -> tuple[ClusterSummary, ...]:
+    return tuple(
+        ClusterSummary(
+            cluster_id=cluster_id,
+            parent_id=cluster.parent,
+            size=len(cluster.members),
+            member_ids=tuple(cluster.members),
+            representative_ids=tuple(cluster.members[:REPRESENTATIVES]),
+            keyphrases=name.keyphrases,
+            label=name.label.label,
+            summary=name.label.summary,
+            label_source=name.label.label_source,
+            role_counts=None if archetypes is None else _roles(cluster.members, archetypes),
+            bridges=bridges[cluster_id],
+        )
+        for cluster_id, (cluster, name) in enumerate(zip(layer, names, strict=True))
+    )
+
+
+def _roles(
+    members: Sequence[str], archetypes: Mapping[str, NodeArchetype]
+) -> dict[ArchetypeTag, int]:
+    counts: Counter[ArchetypeTag] = Counter()
+    for member in members:
+        archetype = archetypes.get(member)
+        if archetype is not None and not archetype.unsure:
+            counts.update(archetype.main_tags)
+    return dict(sorted(counts.items()))
+
+
+def export_json_schema() -> dict[str, Any]:
+    """Return what a client may send and will receive, to compare with its own types."""
+    return {
+        "request": GraphExploreRequest.model_json_schema(mode="validation"),
+        "response": GraphExploreResponse.model_json_schema(mode="serialization"),
+    }
