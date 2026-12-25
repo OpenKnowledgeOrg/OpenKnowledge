@@ -74,7 +74,8 @@ sign-in methods, keep passwords off and [switch sign-up off](#who-has-an-account
 settings are under [accounts](#accounts).
 
 WorkOS holds the session and ends it after 14 days at the latest. The browser keeps its tokens in an
-encrypted cookie, which ends when the browser closes unless the login address had `remember=true`.
+encrypted cookie, which ends when the browser closes. If our own page opened the login address with
+`remember=true`, it lasts for those 14 days instead; the parameter is ignored in links from elsewhere.
 The app stores only which sessions were signed out, so a restart signs nobody out. The app checks
 the access token itself and renews it at WorkOS once it has run out. Every account route also reads
 the account from Postgres, so a session that was signed out here is refused on its next request,
