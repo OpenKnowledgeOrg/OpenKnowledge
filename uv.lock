@@ -44,7 +44,7 @@ members = [
 app = [
     { name = "asyncpg", specifier = ">=0.32,<1" },
     { name = "cloud-sql-python-connector", extras = ["asyncpg"], specifier = ">=1.24.4,<2" },
-    { name = "feedback-kit", path = "vendor/feedback_kit-0.1.0-py3-none-any.whl" },
+    { name = "feedback-kit", url = "https://github.com/flix-wg/feedback-kit/releases/download/v0.1.0/feedback_kit-0.1.0-py3-none-any.whl" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.10,<3" },
     { name = "workos", specifier = ">=11.1.1,<12" },
 ]
@@ -52,7 +52,7 @@ dev = [
     { name = "asyncpg", specifier = ">=0.32,<1" },
     { name = "cloud-sql-python-connector", extras = ["asyncpg"], specifier = ">=1.24.4,<2" },
     { name = "fastapi", specifier = ">=0.139,<0.151" },
-    { name = "feedback-kit", path = "vendor/feedback_kit-0.1.0-py3-none-any.whl" },
+    { name = "feedback-kit", url = "https://github.com/flix-wg/feedback-kit/releases/download/v0.1.0/feedback_kit-0.1.0-py3-none-any.whl" },
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "import-linter", specifier = ">=2.17,<3" },
     { name = "openknowledge-contracts", editable = "packages/contracts" },
@@ -1055,13 +1055,13 @@ wheels = [
 [[package]]
 name = "feedback-kit"
 version = "0.1.0"
-source = { path = "vendor/feedback_kit-0.1.0-py3-none-any.whl" }
+source = { url = "https://github.com/flix-wg/feedback-kit/releases/download/v0.1.0/feedback_kit-0.1.0-py3-none-any.whl" }
 dependencies = [
     { name = "fastapi" },
     { name = "sqlalchemy", extra = ["asyncio"] },
 ]
 wheels = [
-    { filename = "feedback_kit-0.1.0-py3-none-any.whl", hash = "sha256:dac24fdb03ef9aac800a0f692cb3a2fce2254e2369074ec5d0e5ea322b5fa42f" },
+    { url = "https://github.com/flix-wg/feedback-kit/releases/download/v0.1.0/feedback_kit-0.1.0-py3-none-any.whl", hash = "sha256:dac24fdb03ef9aac800a0f692cb3a2fce2254e2369074ec5d0e5ea322b5fa42f" },
 ]
 
 [package.metadata]
