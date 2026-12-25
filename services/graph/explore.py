@@ -12,9 +12,16 @@ from collections.abc import Awaitable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from math import fsum, inf, log1p
 from time import perf_counter
-from typing import Any, Protocol, cast, get_args
+from typing import Annotated, Any, Protocol, cast, get_args
 
-from pydantic import ConfigDict, FiniteFloat, NonNegativeInt, TypeAdapter, ValidationError
+from pydantic import (
+    ConfigDict,
+    Field,
+    FiniteFloat,
+    NonNegativeInt,
+    TypeAdapter,
+    ValidationError,
+)
 
 from openknowledge_contracts.api import CorpusId
 from openknowledge_contracts.graph import (
@@ -34,6 +41,7 @@ from openknowledge_contracts.graph import (
     OptionalStage,
     ScoreSignalDetail,
     SignalName,
+    UnitFloat,
 )
 from services.graph.naming import CachedClusterNamer, ClusterDocuments, ClusterLabel, NamedCluster
 
@@ -77,9 +85,9 @@ class LoadedCitation:
 
 
 # Checks what a store returned. Dataclasses do not check their fields themselves.
+_CHECKED = ConfigDict(strict=True, revalidate_instances="always", hide_input_in_errors=True)
 _ATTACHED: TypeAdapter[tuple[tuple[LoadedPaper, ...], tuple[LoadedCitation, ...]]] = TypeAdapter(
-    tuple[tuple[LoadedPaper, ...], tuple[LoadedCitation, ...]],
-    config=ConfigDict(strict=True, revalidate_instances="always", hide_input_in_errors=True),
+    tuple[tuple[LoadedPaper, ...], tuple[LoadedCitation, ...]], config=_CHECKED
 )
 
 
@@ -103,8 +111,8 @@ class Subgraph:
 
 @dataclass(frozen=True, slots=True)
 class Intent:
-    label: str
-    confidence: float | None = None
+    label: Annotated[str, Field(min_length=1)]
+    confidence: UnitFloat | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,6 +129,12 @@ class Archetypes:
 
     model: str | None = None
     by_paper: Mapping[str, NodeArchetype] = field(default_factory=dict[str, NodeArchetype])
+
+
+_INTENTS: TypeAdapter[Mapping[Pair, Intent]] = TypeAdapter(Mapping[Pair, Intent], config=_CHECKED)
+_ARCHETYPES: TypeAdapter[Mapping[str, NodeArchetype]] = TypeAdapter(
+    Mapping[str, NodeArchetype], config=_CHECKED
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -579,13 +593,15 @@ class GraphExplorePipeline:
         if not subgraph.citations:
             return Intents()
         found = await self._intents.load(subgraph.citations)
-        return replace(found, model=_model(found.model, used=bool(found.by_citation)))
+        intents = _INTENTS.validate_python(found.by_citation)
+        return Intents(_model(found.model, used=bool(intents)), intents)
 
     async def _load_archetypes(self, subgraph: Subgraph) -> Archetypes:
         if not subgraph.papers:
             return Archetypes()
         found = await self._archetypes.load(subgraph.papers)
-        return replace(found, model=_model(found.model, used=bool(found.by_paper)))
+        archetypes = _ARCHETYPES.validate_python(found.by_paper)
+        return Archetypes(_model(found.model, used=bool(archetypes)), archetypes)
 
     async def _name(
         self,

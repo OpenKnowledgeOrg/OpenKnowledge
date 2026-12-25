@@ -870,6 +870,25 @@ async def test_failing_optional_models_degrade_to_none() -> None:
     assert all(node.archetype is None for node in response.nodes)
 
 
+async def test_malformed_model_results_drop_only_their_stage() -> None:
+    class Overconfident:
+        async def load(self, citations: Sequence[LoadedCitation]) -> Intents:
+            return Intents("intent-v1", {("6", "5"): Intent("background", 1.5)})
+
+    class RawRows:
+        async def load(self, papers: Sequence[LoadedPaper]) -> Archetypes:
+            rows: Any = {"1": {"main_tags": ["survey"]}}
+            return Archetypes("archetype-v1", rows)
+
+    response = await GraphExplorePipeline(
+        Loader(), intents=Overconfident(), archetypes=RawRows()
+    ).run(REQUEST)
+    made = response.provenance
+    assert made.degraded == ("intents", "archetypes")
+    assert (made.intent_model, made.archetype_model) == (None, None)
+    assert all(edge.intent_label is None for edge in response.edges)
+
+
 async def test_seeds_alone_no_papers_and_no_labels() -> None:
     response = await GraphExplorePipeline(SeedLoader()).run(REQUEST)
     assert [node.id for node in response.nodes] == ["1", "6"]
