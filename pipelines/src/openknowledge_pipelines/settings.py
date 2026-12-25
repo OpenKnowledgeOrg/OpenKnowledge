@@ -230,3 +230,4 @@ class CitationIntentSettings(CommonSettings):
     citation_intent_device: Literal["auto", "cpu", "mps", "cuda"] = "auto"
     citation_intent_batch_size: int = Field(default=32, ge=1, le=1024)
     citation_intent_require_gpu: bool = False
+    citation_intent_allow_unapproved: bool = False

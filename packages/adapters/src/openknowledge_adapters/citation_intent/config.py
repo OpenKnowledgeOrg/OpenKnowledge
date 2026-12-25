@@ -18,3 +18,5 @@ class CitationIntentAdapterConfig(BaseModel):
     batch_size: PositiveInt = 32
     require_gpu: bool = False
     """If true, fail immediately when CUDA is unavailable instead of falling back to CPU."""
+    allow_unapproved: bool = False
+    """Load a package that is not in ``APPROVED_PACKAGES``, such as a candidate model."""

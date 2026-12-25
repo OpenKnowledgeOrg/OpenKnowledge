@@ -21,7 +21,9 @@ from openknowledge_adapters.citation_intent import (
     connect,
 )
 from openknowledge_adapters.citation_intent.arch import build_architecture
+from openknowledge_adapters.citation_intent.config import DeviceChoice
 from openknowledge_core.citation_intent import (
+    APPROVED_PACKAGES,
     PACKAGE_FORMAT,
     ROLES_7,
     ArchKind,
@@ -49,6 +51,23 @@ GOLDEN_LOGITS: dict[ArchKind, list[list[float]]] = {
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _config(
+    package_dir: Path,
+    device: DeviceChoice = "cpu",
+    *,
+    batch_size: int = 32,
+    require_gpu: bool = False,
+) -> CitationIntentAdapterConfig:
+    """Synthetic packages are never on the approved list."""
+    return CitationIntentAdapterConfig(
+        package_dir=package_dir,
+        device=device,
+        batch_size=batch_size,
+        require_gpu=require_gpu,
+        allow_unapproved=True,
+    )
 
 
 def _build_synthetic_package(
@@ -155,6 +174,18 @@ def _build_synthetic_package(
         "decode_rule": {"threshold": 0.5, "applies_to": "calibrated probabilities"},
         "calibrator": {"kind": "platt_per_class", "sha256": cal_sha, "fitted_on": "synthetic"},
         "files": {name: _sha256(pkg_dir / name) for name in tracked},
+        "base_model": {
+            "id": "example/encoder",
+            "revision": "0" * 40,
+            "license": "apache-2.0",
+            "weights_sha256": "0" * 64,
+        },
+        "license": "test only",
+        "training_data": {
+            "description": "synthetic",
+            "license": "none",
+            "dataset_sha256": "0" * 64,
+        },
     }
     (pkg_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return pkg_dir
@@ -177,17 +208,13 @@ async def test_packaged_scorer_matches_golden_reference_and_batch_invariance(
         SentenceTargets(text=s2, spans=((14, 19),), target_indices=(2,)),
     ]
 
-    async with connect(
-        CitationIntentAdapterConfig(package_dir=pkg, device="cpu", batch_size=1)
-    ) as scorer_b1:
+    async with connect(_config(package_dir=pkg, device="cpu", batch_size=1)) as scorer_b1:
         logits_b1, too_long, _ = await scorer_b1.predict_logits(sentences, 3)
         assert not too_long
         np.testing.assert_allclose(logits_b1, np.array(GOLDEN_LOGITS[arch]), atol=1e-5)
         rows_b1, summary_b1 = await CitationIntentScoringService(scorer_b1).score_mentions(mentions)
 
-    async with connect(
-        CitationIntentAdapterConfig(package_dir=pkg, device="cpu", batch_size=4)
-    ) as scorer_b4:
+    async with connect(_config(package_dir=pkg, device="cpu", batch_size=4)) as scorer_b4:
         rows_b4, _ = await CitationIntentScoringService(scorer_b4).score_mentions(mentions)
 
     assert summary_b1.status == {"ok": 3}
@@ -211,15 +238,55 @@ async def test_overlong_context_is_isolated_by_bisection(tmp_path: Path) -> None
             citing_id=2, cited_id=11, text=long_text, char_start=c2_start, char_end=c2_start + 5
         ),
     ]
-    async with connect(
-        CitationIntentAdapterConfig(package_dir=pkg, device="cpu", batch_size=4)
-    ) as scorer:
+    async with connect(_config(package_dir=pkg, device="cpu", batch_size=4)) as scorer:
         rows, summary = await CitationIntentScoringService(scorer).score_mentions(mentions)
 
     assert rows[0].status == "ok"
     assert rows[1].status == "context_too_long"
     assert rows[1].edge_weight_hint == 1.0
     assert summary.status == {"ok": 1, "context_too_long": 1}
+
+
+async def test_cut_off_span_is_too_long_even_if_a_later_span_fits(tmp_path: Path) -> None:
+    pkg = _build_synthetic_package(tmp_path / "pkg_nested", max_len=8)
+    text = "we use cite1 and compare with " + " ".join(["extra"] * 10)
+    mentions = [
+        CitationMentionInput(citing_id=1, cited_id=10, text=text, char_start=3, char_end=len(text)),
+        CitationMentionInput(citing_id=1, cited_id=11, text=text, char_start=7, char_end=12),
+    ]
+    async with connect(_config(package_dir=pkg, device="cpu")) as scorer:
+        rows, _ = await CitationIntentScoringService(scorer).score_mentions(mentions)
+
+    assert rows[0].status == "context_too_long"
+
+
+async def test_only_the_approved_manifest_loads_without_opting_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pkg = _build_synthetic_package(tmp_path / "pkg")
+    manifest_sha256 = _sha256(pkg / "manifest.json")
+    strict = CitationIntentAdapterConfig(package_dir=pkg, device="cpu")
+    mention = CitationMentionInput(text="we use cite1", char_start=7, char_end=12)
+
+    with pytest.raises(PackageInvalid, match="not the approved"):
+        PackagedCitationIntentScorer(strict)
+    async with connect(_config(package_dir=pkg, device="cpu")) as scorer:
+        rows, summary = await CitationIntentScoringService(scorer).score_mentions([mention])
+    assert not summary.approved
+    assert rows[0].manifest_sha256 == summary.manifest_sha256 == manifest_sha256
+    assert rows[0].weights_sha256 == summary.weights_sha256 == _sha256(pkg / "model.safetensors")
+
+    monkeypatch.setitem(APPROVED_PACKAGES, "v-synth-1", manifest_sha256)
+    async with connect(strict) as scorer:
+        _, summary = await CitationIntentScoringService(scorer).score_mentions([mention])
+    assert summary.approved
+
+    # Same version and calibrator, other content: no longer the approved package.
+    m = json.loads((pkg / "manifest.json").read_text(encoding="utf-8"))
+    m["training_data"]["description"] = "retrained"
+    (pkg / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
+    with pytest.raises(PackageInvalid, match="not the approved"):
+        PackagedCitationIntentScorer(strict)
 
 
 async def test_exact_fit_with_special_tokens_is_not_truncated(tmp_path: Path) -> None:
@@ -245,9 +312,7 @@ async def test_exact_fit_with_special_tokens_is_not_truncated(tmp_path: Path) ->
             char_end=overflow.index("cite2") + 5,
         ),
     ]
-    async with connect(
-        CitationIntentAdapterConfig(package_dir=pkg, device="cpu", batch_size=4)
-    ) as scorer:
+    async with connect(_config(package_dir=pkg, device="cpu", batch_size=4)) as scorer:
         rows, summary = await CitationIntentScoringService(scorer).score_mentions(mentions)
 
     assert rows[0].status == "ok"
@@ -262,23 +327,17 @@ def test_package_integrity_and_device_guards(
     pkg = _build_synthetic_package(tmp_path / "pkg_base")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     with pytest.raises(ScorerUnavailable, match="conflicts with device"):
-        PackagedCitationIntentScorer(
-            CitationIntentAdapterConfig(package_dir=pkg, device="cpu", require_gpu=True)
-        )
+        PackagedCitationIntentScorer(_config(package_dir=pkg, device="cpu", require_gpu=True))
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     with pytest.raises(ScorerUnavailable, match="no CUDA device"):
-        PackagedCitationIntentScorer(
-            CitationIntentAdapterConfig(package_dir=pkg, device="auto", require_gpu=True)
-        )
+        PackagedCitationIntentScorer(_config(package_dir=pkg, device="auto", require_gpu=True))
 
     # 2. Unlisted extra file (e.g. added_tokens.json) is rejected
     extra_pkg = _build_synthetic_package(tmp_path / "pkg_extra")
     (extra_pkg / "added_tokens.json").write_text('{"extra_tok": 15}', encoding="utf-8")
     with pytest.raises(PackageInvalid, match="unlisted file"):
-        PackagedCitationIntentScorer(
-            CitationIntentAdapterConfig(package_dir=extra_pkg, device="cpu")
-        )
+        PackagedCitationIntentScorer(_config(package_dir=extra_pkg, device="cpu"))
 
     # 3. Path traversal in manifest.files is rejected
     escape_pkg = _build_synthetic_package(tmp_path / "pkg_escape")
@@ -288,9 +347,7 @@ def test_package_integrity_and_device_guards(
     m["files"]["../outside.txt"] = _sha256(outside)
     (escape_pkg / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
     with pytest.raises(PackageInvalid, match="escapes package dir"):
-        PackagedCitationIntentScorer(
-            CitationIntentAdapterConfig(package_dir=escape_pkg, device="cpu")
-        )
+        PackagedCitationIntentScorer(_config(package_dir=escape_pkg, device="cpu"))
 
     # 4. Calibrator / manifest mismatch and non-object calibrator.json are rejected
     cal_pkg = _build_synthetic_package(tmp_path / "pkg_cal_bad")
@@ -299,7 +356,7 @@ def test_package_integrity_and_device_guards(
     m["files"]["calibrator.json"] = _sha256(cal_pkg / "calibrator.json")
     (cal_pkg / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
     with pytest.raises(PackageInvalid, match="JSON object"):
-        PackagedCitationIntentScorer(CitationIntentAdapterConfig(package_dir=cal_pkg, device="cpu"))
+        PackagedCitationIntentScorer(_config(package_dir=cal_pkg, device="cpu"))
 
     # 5. Corrupt safetensors with matching checksum raises PackageInvalid (not SafetensorError)
     corrupt_pkg = _build_synthetic_package(tmp_path / "pkg_corrupt")
@@ -308,9 +365,7 @@ def test_package_integrity_and_device_guards(
     m["files"]["model.safetensors"] = _sha256(corrupt_pkg / "model.safetensors")
     (corrupt_pkg / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
     with pytest.raises(PackageInvalid, match="could not read model.safetensors"):
-        PackagedCitationIntentScorer(
-            CitationIntentAdapterConfig(package_dir=corrupt_pkg, device="cpu")
-        )
+        PackagedCitationIntentScorer(_config(package_dir=corrupt_pkg, device="cpu"))
 
     # 6. Arch mismatch raises PackageInvalid (not raw RuntimeError)
     arch_pkg = _build_synthetic_package(tmp_path / "pkg_arch_mismatch", arch="multi_target")
@@ -318,9 +373,7 @@ def test_package_integrity_and_device_guards(
     m["arch"] = "per_target"
     (arch_pkg / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
     with pytest.raises(PackageInvalid, match="does not match declared arch"):
-        PackagedCitationIntentScorer(
-            CitationIntentAdapterConfig(package_dir=arch_pkg, device="cpu")
-        )
+        PackagedCitationIntentScorer(_config(package_dir=arch_pkg, device="cpu"))
 
     # 7. Corrupt backbone_config.json or tokenizer.json with matching checksum raises PackageInvalid
     bad_cfg_pkg = _build_synthetic_package(tmp_path / "pkg_bad_cfg")
@@ -329,9 +382,7 @@ def test_package_integrity_and_device_guards(
     m["files"]["backbone_config.json"] = _sha256(bad_cfg_pkg / "backbone_config.json")
     (bad_cfg_pkg / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
     with pytest.raises(PackageInvalid, match="backbone_config.json"):
-        PackagedCitationIntentScorer(
-            CitationIntentAdapterConfig(package_dir=bad_cfg_pkg, device="cpu")
-        )
+        PackagedCitationIntentScorer(_config(package_dir=bad_cfg_pkg, device="cpu"))
 
     bad_tok_pkg = _build_synthetic_package(tmp_path / "pkg_bad_tok")
     (bad_tok_pkg / "tokenizer.json").write_text("{not-json", encoding="utf-8")
@@ -339,12 +390,10 @@ def test_package_integrity_and_device_guards(
     m["files"]["tokenizer.json"] = _sha256(bad_tok_pkg / "tokenizer.json")
     (bad_tok_pkg / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
     with pytest.raises(PackageInvalid, match="tokenizer"):
-        PackagedCitationIntentScorer(
-            CitationIntentAdapterConfig(package_dir=bad_tok_pkg, device="cpu")
-        )
+        PackagedCitationIntentScorer(_config(package_dir=bad_tok_pkg, device="cpu"))
 
     # 8. Tampered weights fail checksum
     weights_path = pkg / "model.safetensors"
     weights_path.write_bytes(weights_path.read_bytes() + b"\x00")
     with pytest.raises(PackageInvalid, match="does not match its checksum"):
-        PackagedCitationIntentScorer(CitationIntentAdapterConfig(package_dir=pkg, device="cpu"))
+        PackagedCitationIntentScorer(_config(package_dir=pkg, device="cpu"))

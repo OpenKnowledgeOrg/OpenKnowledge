@@ -806,6 +806,7 @@ async def open_citation_intent_scorer(
         device=settings.citation_intent_device,
         batch_size=settings.citation_intent_batch_size,
         require_gpu=settings.citation_intent_require_gpu,
+        allow_unapproved=settings.citation_intent_allow_unapproved,
     )
     async with citation_intent.connect(config) as scorer:
         yield CitationIntentScoringService(scorer)

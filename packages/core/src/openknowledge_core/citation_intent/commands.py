@@ -20,6 +20,7 @@ class ScoreCitationIntentFile(BaseModel):
     output_path: Path
     device: Literal["auto", "cpu", "mps", "cuda"] = "auto"
     batch_size: int = Field(32, ge=1, le=1024)
+    allow_unapproved: bool = False
 
     @model_validator(mode="after")
     def _distinct_io_paths(self) -> Self:
@@ -35,6 +36,9 @@ class ScoreCitationIntentResult(BaseModel):
 
     output: str
     model_version: str
+    manifest_sha256: str
+    weights_sha256: str
+    approved: bool
     device: str
     versions: dict[str, str]
     citations: NonNegativeInt
@@ -48,6 +52,9 @@ class ScoreCitationIntentResult(BaseModel):
         return cls(
             output=str(output_path),
             model_version=summary.model_version,
+            manifest_sha256=summary.manifest_sha256,
+            weights_sha256=summary.weights_sha256,
+            approved=summary.approved,
             device=summary.device,
             versions=dict(summary.versions),
             citations=summary.citations,

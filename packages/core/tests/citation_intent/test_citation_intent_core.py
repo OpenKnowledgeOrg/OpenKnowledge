@@ -17,7 +17,6 @@ from pydantic import ValidationError
 from openknowledge_core.citation_intent import (
     PACKAGE_FORMAT,
     ROLES_7,
-    CalibratorParams,
     CitationIntentError,
     CitationIntentScoringService,
     CitationMentionInput,
@@ -25,6 +24,7 @@ from openknowledge_core.citation_intent import (
     PackageInvalid,
     PackageManifest,
     SentenceTargets,
+    VerifiedPackage,
     decode_roles,
     group_mentions,
     project_7_to_4,
@@ -33,7 +33,12 @@ from openknowledge_core.citation_intent import (
     verify_calibrator_dict,
     write_scores_file,
 )
-from openknowledge_core.citation_intent.models import CalibratorMeta
+from openknowledge_core.citation_intent.models import BaseModelRef, CalibratorMeta, TrainingData
+
+BASE_MODEL = BaseModelRef(
+    id="example/encoder", revision="0" * 40, license="apache-2.0", weights_sha256="0" * 64
+)
+TRAINING_DATA = TrainingData(description="synthetic", license="none", dataset_sha256="0" * 64)
 
 
 def _make_calibrator_dict(labels: tuple[str, ...] = ROLES_7) -> dict[str, Any]:
@@ -72,13 +77,18 @@ class _FakeScorer:
             deterministic=True,
             decode_rule=DecodeRule(threshold=0.5),
             calibrator=CalibratorMeta(kind="platt_per_class", sha256=self._cal.sha256),
-            files={},
+            files={"model.safetensors": "1" * 64},
+            base_model=BASE_MODEL,
+            license="test only",
+            training_data=TRAINING_DATA,
         )
         self._logits = logits_by_target
         self._too_long = too_long
 
-    async def package_info(self) -> tuple[PackageManifest, CalibratorParams]:
-        return self._manifest, self._cal
+    async def package_info(self) -> VerifiedPackage:
+        return VerifiedPackage(
+            manifest=self._manifest, calibrator=self._cal, manifest_sha256="2" * 64
+        )
 
     async def predict_logits(
         self, sentences: Sequence[SentenceTargets], n_targets: int
@@ -128,9 +138,15 @@ def test_manifest_requires_background_first_and_ignores_extra_meta_keys() -> Non
         calibrator=CalibratorMeta.model_validate(
             {"kind": "platt_per_class", "sha256": cal.sha256, "future_key": 123}
         ),
-        files={},
+        files={"model.safetensors": "1" * 64},
+        base_model=BASE_MODEL,
+        license="test only",
+        training_data=TRAINING_DATA,
     )
     assert manifest.roles[0] == "B"
+    for field in ("base_model", "license", "training_data"):
+        with pytest.raises(ValidationError, match=field):
+            PackageManifest.model_validate(manifest.model_dump(exclude={field}))
 
     with pytest.raises(ValidationError, match="background"):
         PackageManifest(
@@ -144,7 +160,10 @@ def test_manifest_requires_background_first_and_ignores_extra_meta_keys() -> Non
             deterministic=True,
             decode_rule=DecodeRule(threshold=0.5),
             calibrator=CalibratorMeta(kind="platt_per_class", sha256=cal.sha256),
-            files={},
+            files={"model.safetensors": "1" * 64},
+            base_model=BASE_MODEL,
+            license="test only",
+            training_data=TRAINING_DATA,
         )
 
     with pytest.raises(ValidationError, match="unique"):
@@ -159,7 +178,10 @@ def test_manifest_requires_background_first_and_ignores_extra_meta_keys() -> Non
             deterministic=True,
             decode_rule=DecodeRule(threshold=0.5),
             calibrator=CalibratorMeta(kind="platt_per_class", sha256=cal.sha256),
-            files={},
+            files={"model.safetensors": "1" * 64},
+            base_model=BASE_MODEL,
+            license="test only",
+            training_data=TRAINING_DATA,
         )
 
 
@@ -401,3 +423,5 @@ async def test_parquet_and_jsonl_io_roundtrip(tmp_path: Path) -> None:
     assert pq_rows[1]["status"] == "context_unavailable" and pq_rows[1]["edge_weight_hint"] == 1.0
     assert jsonl_rows[0]["primary_role"] == "U"
     assert jsonl_rows[1]["status"] == "context_unavailable"
+    for row in (*pq_rows, *jsonl_rows):
+        assert (row["manifest_sha256"], row["weights_sha256"]) == ("2" * 64, "1" * 64)
