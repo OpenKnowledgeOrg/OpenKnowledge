@@ -5,8 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
-from typing import Literal
+from dataclasses import dataclass
 
 import numpy as np
 import numpy.typing as npt
@@ -15,6 +14,7 @@ from openknowledge_contracts.manifests import ObjectPath
 from openknowledge_core.embedding_runs.errors import ShardInvalid
 from openknowledge_core.embedding_runs.models import (
     GRANITE_R2_V1,
+    EmbeddingBatch,
     Precision,
     RunConfig,
     RunPaths,
@@ -30,26 +30,7 @@ from openknowledge_core.embedding_runs.shards import (
 log = logging.getLogger(__name__)
 
 
-@dataclass(frozen=True, kw_only=True, eq=False)
-class EmbeddingBatch:
-    model_id: str
-    run: str | None
-    dim: int
-    normalized: Literal[True] = True
-    """Every vector has length 1, or 0 where the model gave an all-zero one."""
-    vectors: dict[int, npt.NDArray[np.float32]]
-    """In the order first asked."""
-    missing: tuple[int, ...]
-    """IDs without a vector, in the order first asked."""
-    text_sources: dict[int, TextSource] = field(default_factory=dict[int, TextSource])
-    """Which text gave each vector, where the provider knows."""
-    shards_touched: int = 0
-    """Shards the IDs fall in, whether or not those exist."""
-    cache_hits: int = 0
-    """Shards read from the cache."""
-
-
-def _distinct(corpusids: Iterable[int]) -> tuple[int, ...]:
+def distinct(corpusids: Iterable[int]) -> tuple[int, ...]:
     """In the order first asked, as plain ints so NumPy IDs work as keys."""
     return tuple(dict.fromkeys(int(corpusid) for corpusid in corpusids))
 
@@ -100,7 +81,7 @@ class GraniteParquetProvider:
         return self._config.dim
 
     async def fetch(self, corpusids: Sequence[int]) -> EmbeddingBatch:
-        wanted = _distinct(corpusids)
+        wanted = distinct(corpusids)
         shards: dict[int, list[int]] = {}
         for corpusid in wanted:
             if 0 <= corpusid <= MAX_CORPUSID:  # any other ID is in no shard
@@ -132,6 +113,10 @@ class GraniteParquetProvider:
             shards_touched=len(shards),
             cache_hits=sum(found.cached for found in reads),
         )
+
+    async def get_vectors(self, corpusids: Sequence[int]) -> EmbeddingBatch:
+        """``fetch`` under the name the ``VectorLookup`` port gives it."""
+        return await self.fetch(corpusids)
 
     async def _read(self, path: ObjectPath, corpusids: list[int]) -> _ShardRead:
         cached = await self._cached(path)
@@ -196,8 +181,12 @@ class NullEmbeddingProvider:
             run=None,
             dim=self.dim,
             vectors={},
-            missing=_distinct(corpusids),
+            missing=distinct(corpusids),
         )
+
+    async def get_vectors(self, corpusids: Sequence[int]) -> EmbeddingBatch:
+        """``fetch`` under the name the ``VectorLookup`` port gives it."""
+        return await self.fetch(corpusids)
 
 
 class InMemoryEmbeddingProvider:
@@ -235,7 +224,7 @@ class InMemoryEmbeddingProvider:
         return self._dim
 
     async def fetch(self, corpusids: Sequence[int]) -> EmbeddingBatch:
-        wanted = _distinct(corpusids)
+        wanted = distinct(corpusids)
         present = [corpusid for corpusid in wanted if corpusid in self._vectors]
         kept: dict[int, TextSource] = {
             corpusid: self._sources[corpusid] for corpusid in present if corpusid in self._sources
@@ -248,3 +237,7 @@ class InMemoryEmbeddingProvider:
             missing=tuple(corpusid for corpusid in wanted if corpusid not in self._vectors),
             text_sources=kept,
         )
+
+    async def get_vectors(self, corpusids: Sequence[int]) -> EmbeddingBatch:
+        """``fetch`` under the name the ``VectorLookup`` port gives it."""
+        return await self.fetch(corpusids)

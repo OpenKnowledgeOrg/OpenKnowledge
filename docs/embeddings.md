@@ -174,6 +174,32 @@ async with gcs.connect(config) as store:
 - **Stale cache:** cached shards never expire. Delete the directory if a shard is embedded again.
 - **Offline:** `LocalFileShardByteSource(directory)` reads downloaded shards without credentials.
 
+## Vector stores (OK-103)
+
+Code that needs vectors takes a `VectorStore` and does not know the backend. The port has two halves:
+
+- **Workload A, `VectorLookup`:** `get_vectors(corpusids)` returns the unit-length vectors of
+  known papers. Pairwise work on them stays in memory: `pairwise_cosine_matrix`, `mmr_select`.
+- **Workload B, `VectorSearch`:** `search_similar` and `recommend` find the nearest papers of the
+  whole corpus, optionally with a `VectorFilter`.
+
+| Backend | A | B |
+|---|---|---|
+| `GraniteParquetProvider`, `InMemoryEmbeddingProvider`, `NullEmbeddingProvider` | yes | no |
+| `InMemoryVectorStore` (exact, for tests and small sets) | yes | yes |
+
+`CompositeVectorStore(lookup, search)` joins an A and a B backend; both must hold the same model's
+vectors.
+
+- **Granite cosines are high:** two random papers have a median cosine of 0.69 (1st to 99th
+  percentile 0.63 to 0.77). Rank by cosine, but never compare it with a fixed threshold.
+  `mmr_select` is not affected, as similarity that all papers share cancels out.
+- **Stored vectors keep the corpus mean:** subtracting it changed 17% of the exact top 10 in a
+  test. Whether that helps is undecided, so it is left to the reader of the vectors.
+- **Examples without a vector:** `recommend` in memory ignores them. Check them with
+  `get_vectors` first.
+- **Unknown metadata:** a paper whose value is unknown fails any filter on it.
+
 ## Running it
 
 The commands run on the control VM in `pipelines`
