@@ -17,7 +17,10 @@ from services.app.main import create_app
 from services.app.settings import Settings
 from services.app.user.database import pool
 from services.observability import logger
+from tests import test_user_access as access
 from tests.accounts import ORIGIN, Database, accounts_database, login_settings
+from tests.test_graph_postgres import connect
+from tests.test_user_access import LOGOUT, SESSION_COOKIE, Hosted
 
 FEEDBACK = "/api/v1/feedback"
 EDGE_SECRET = secrets.token_urlsafe(32)
@@ -31,8 +34,12 @@ ENTRY = {
 }
 
 
+# The app with login, a fake WorkOS and a real Postgres.
+hosted = access.hosted
+
+
 @pytest.fixture(autouse=True)
-def hosted(monkeypatch: pytest.MonkeyPatch) -> None:
+def settings(monkeypatch: pytest.MonkeyPatch) -> None:
     for field in Settings.model_fields:
         monkeypatch.delenv(field.upper(), raising=False)
     for name, value in login_settings().items():
@@ -106,3 +113,66 @@ def test_feedback_needs_the_database_of_workos_mode(monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv("OK_APP_MODE", "disabled")
     with pytest.raises(ValidationError, match="OK_FEEDBACK needs"):
         create_app()
+
+
+@pytest.fixture
+def on(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OK_FEEDBACK", "true")
+
+
+async def test_a_person_who_ticks_it_is_linked_by_account_until_the_account_goes(
+    on: None, hosted: Hosted, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    browser, database = hosted.browser, hosted.database
+    # The next check renews the session, whose cookie must reach the browser.
+    hosted.workos.lifetime = 0
+    assert await hosted.sign_in() == "/"
+    # The sign-in itself logs the account. Feedback never does.
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
+    caplog.clear()
+    unticked = {key: value for key, value in ENTRY.items() if key != "email"}
+    ticked = {**unticked, "id": str(uuid4()), "message": "private-ticked", "contact": True}
+    old = browser.cookies[SESSION_COOKIE]
+    sent = await browser.post(FEEDBACK, json=ticked)
+    assert sent.status_code == 201
+    assert browser.cookies[SESSION_COOKIE] != old
+    assert (await browser.post(FEEDBACK, json=ticked)).status_code == 201
+    assert (await browser.post(FEEDBACK, json=unticked)).status_code == 201
+    [[account]] = await database.run("SELECT id FROM app.accounts")
+    forged = await browser.post(FEEDBACK, json={**unticked, "account": str(account)})
+    assert forged.json() == {"error": "body"}
+
+    # A session that is over stores nothing, and the form keeps the text.
+    copied = browser.cookies[SESSION_COOKIE]
+    csrf = await hosted.csrf()
+    assert (await browser.post(LOGOUT, headers=csrf)).status_code == 200
+    browser.cookies.set(SESSION_COOKIE, copied, domain="app.example")
+    over = await browser.post(FEEDBACK, json={**ticked, "id": str(uuid4()), "message": "over"})
+    assert (over.status_code, over.json()) == (401, {"error": "signed_out"})
+    assert SESSION_COOKIE not in browser.cookies
+
+    rows = await database.run("SELECT message, account FROM feedback.entries ORDER BY created_at")
+    assert [tuple(row) for row in rows] == [("private-ticked", account), ("private-message", None)]
+    assert str(account) not in caplog.text and "private" not in caplog.text
+
+    engine = connect()
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(text("SET LOCAL ROLE feedback_reader"))
+            found = await connection.execute(
+                text("""
+                    SELECT subject FROM feedback.entries JOIN app.accounts ON accounts.id = account
+                    WHERE message = 'private-ticked'
+                """)
+            )
+            assert found.scalar_one() == hosted.workos.subject
+            with pytest.raises(DBAPIError, match="permission denied"):
+                async with connection.begin_nested():
+                    await connection.execute(text("SELECT issuer FROM app.accounts"))
+        async with engine.begin() as connection:
+            await connection.execute(text("SET LOCAL ROLE app_operator"))
+            await connection.execute(text("DELETE FROM app.accounts"))
+    finally:
+        await engine.dispose()
+    rows = await database.run("SELECT message FROM feedback.entries")
+    assert [tuple(row) for row in rows] == [("private-message",)]

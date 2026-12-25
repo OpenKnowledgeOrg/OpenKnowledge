@@ -1,6 +1,7 @@
 -- +goose Up
--- What people send with the feedback form: feedback-kit's schema.sql, unchanged. The app deletes
--- entries after 365 days, a few with each new one.
+-- What people send with the feedback form: feedback-kit's schema.sql, with the account as a
+-- reference, so deleting an account deletes its feedback. The app deletes entries after 365 days, a
+-- few with each new one.
 CREATE TABLE feedback.entries
 (
     id uuid PRIMARY KEY,
@@ -14,21 +15,29 @@ CREATE TABLE feedback.entries
     context jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(context) = 'object'),
     -- Only if the person wants an answer.
     email text CHECK (char_length(email) <= 254),
+    -- Only if a signed-in person ticked that we may contact them about it.
+    account uuid REFERENCES app.accounts (id) ON DELETE CASCADE,
     status text NOT NULL DEFAULT 'new' CHECK (status IN ('new', 'read', 'done'))
 );
 
 CREATE INDEX entries_created_at ON feedback.entries (created_at);
 CREATE INDEX entries_app_created_at ON feedback.entries (app, created_at DESC);
+CREATE INDEX entries_account ON feedback.entries (account) WHERE account IS NOT NULL;
 
 -- The app adds entries and deletes expired ones. It cannot read what people wrote.
 GRANT USAGE ON SCHEMA feedback TO feedback_writer;
-GRANT INSERT (id, app, kind, message, page, context, email), SELECT (created_at), DELETE
+GRANT INSERT (id, app, kind, message, page, context, email, account), SELECT (created_at), DELETE
     ON feedback.entries TO feedback_writer;
 
--- Whoever reads feedback lists entries, sets their status and deletes them, also on request.
+-- Whoever reads feedback lists entries, sets their status and deletes them, also on request. For an
+-- answer, the WorkOS user of the account, which has the address.
 GRANT USAGE ON SCHEMA feedback TO feedback_reader;
 GRANT SELECT, UPDATE (status), DELETE ON feedback.entries TO feedback_reader;
+GRANT USAGE ON SCHEMA app TO feedback_reader;
+GRANT SELECT (id, subject) ON app.accounts TO feedback_reader;
 
 -- +goose Down
 DROP TABLE IF EXISTS feedback.entries;
+REVOKE SELECT (id, subject) ON app.accounts FROM feedback_reader;
+REVOKE USAGE ON SCHEMA app FROM feedback_reader;
 REVOKE USAGE ON SCHEMA feedback FROM feedback_writer, feedback_reader;

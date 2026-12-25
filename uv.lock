@@ -1061,7 +1061,7 @@ dependencies = [
     { name = "sqlalchemy", extra = ["asyncio"] },
 ]
 wheels = [
-    { filename = "feedback_kit-0.1.0-py3-none-any.whl", hash = "sha256:f5d0d3a4e6539d26b21022d47245d731a0a4f6d7cf7043a878319716b9038baa" },
+    { filename = "feedback_kit-0.1.0-py3-none-any.whl", hash = "sha256:dac24fdb03ef9aac800a0f692cb3a2fce2254e2369074ec5d0e5ea322b5fa42f" },
 ]
 
 [package.metadata]

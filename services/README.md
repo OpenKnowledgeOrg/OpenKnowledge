@@ -182,7 +182,8 @@ invitation. The team manages people in the WorkOS dashboard, in the environment 
 
 The row holds the WorkOS ID and a few dates, but no name or address. It also holds the person's
 library: saved papers, notes, folders and saved searches, also for somebody in the user study whose
-row stays until the study ends. Deleting the row deletes the library with it. Somebody who was
+row stays until the study ends. Deleting the row deletes the library with it, and the feedback the
+person allowed us to answer through the account. Somebody who was
 removed and is invited again gets a new, empty account.
 
 ### Feedback
@@ -192,9 +193,13 @@ signed in or not. It shares the database of `OK_APP_MODE=workos` and needs migra
 is off by default and an image without the table starts. `feedback` in `GET /api/v1/session` tells
 the web client whether it is on. The edge, origin and client address checks of search apply. An
 entry holds the topic, the message, the page path, what the form showed with it, such as the page
-title or a paper ID, and an email address only if one was given. Entries are deleted after 365 days,
-a few with each new one. The app can add and delete entries but not read them, and the logs name
-only the route and the status.
+title or a paper ID, and an email address only if one was given. Signed in, the form offers a tick
+instead of the address, "You may contact me about this". Only then does the browser send its
+cookie, the account check of every account route runs, with its place and 6 seconds, and the entry
+holds the account's ID. A session that is over stores nothing and answers 401 `signed_out`.
+Deleting an account deletes the feedback linked to it. Entries are deleted after 365 days, a few
+with each new one. The app can add and delete entries but not read them, and the logs name only
+the route and the status.
 
 Before migration `00005`, run this once as `postgres` in the database:
 
@@ -205,7 +210,8 @@ CREATE SCHEMA feedback AUTHORIZATION app_owner;
 GRANT feedback_writer TO app_runtime;
 ```
 
-Whoever reads feedback needs `feedback_reader`, which lists entries, marks them and deletes them. One
+Whoever reads feedback needs `feedback_reader`, which lists entries, marks them and deletes them,
+and reads `id` and `subject` of an account, the WorkOS user with the address. One
 address can send 5 at once and then one every 6 minutes, and everybody together 1,000 a day.
 
 ## Public search

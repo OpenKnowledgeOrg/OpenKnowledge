@@ -63,7 +63,7 @@ def create_app(
     router.include_router(papers.routes(config, sessions, limiter))
     router.include_router(library.routes(config, sessions, limiter))
     if config.ok_feedback and sessions.engine:
-        router.include_router(feedback.routes(config, Store(sessions.engine), limiter))
+        router.include_router(feedback.routes(config, sessions, Store(sessions.engine), limiter))
     app.include_router(router)
     if dist.is_dir():
         if (dist / "assets").is_dir():
