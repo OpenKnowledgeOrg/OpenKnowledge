@@ -188,7 +188,7 @@ def test_store_bounds_paper_text_before_transport(ports: dict[str, str]) -> None
         "externalids": {"DOI": "x" * 2000},
         "journal": {"name": "J" * 600, "volume": " ", "pages": "x" * 65},
         "publicationdate": "2026-01-02",
-        "publicationtypes": ["Review", "x" * 65, *["Study"] * 20],
+        "publicationtypes": [" Review ", "", " ", "x" * 65, *["Study"] * 20],
     }
     variants = {
         42: {"abstract": abstract},

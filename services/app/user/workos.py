@@ -14,7 +14,7 @@ from workos._errors import AuthenticationFlowError  # pyright: ignore[reportPriv
 from openknowledge_contracts.api import LoginRequest
 from services.app.limits import RENEWAL, SIGN_OUT, Limiter
 from services.app.settings import Settings
-from services.app.user.identity import ATTEMPT_SECONDS, Attempt, Grant
+from services.app.user.identity import ATTEMPT_SECONDS, SESSION_SECONDS, Attempt, Grant
 from services.http import Problem
 from services.signing import SigningKeys
 
@@ -62,14 +62,14 @@ def _signed_out() -> Problem:
     return Problem(401, "signed_out")
 
 
-def _grant(answer: _Answer, claims: _Claims, *, remember: bool) -> Grant:
+def _grant(answer: _Answer, claims: _Claims, *, keep_until: int | None) -> Grant:
     return Grant(
         subject=claims.sub,
         sid=claims.sid,
         expires=claims.exp,
         access_token=answer.access_token,
         refresh_token=answer.refresh_token,
-        remember=remember,
+        keep_until=keep_until,
     )
 
 
@@ -118,7 +118,8 @@ class WorkOS:
         claims = await self._verify(answer.access_token)
         if claims.sub != answer.user.id or not answer.user.email_verified:
             raise _signed_out()
-        return _grant(answer, claims, remember=attempt.remember)
+        keep_until = int(time()) + SESSION_SECONDS if attempt.remember else None
+        return _grant(answer, claims, keep_until=keep_until)
 
     async def check(self, grant: Grant) -> None:
         await self._verify(grant.access_token)
@@ -141,7 +142,7 @@ class WorkOS:
             raise Problem(503, "upstream_unavailable") from None
         if (claims.sub, claims.sid) != (grant.subject, grant.sid):
             raise _signed_out()
-        return _grant(answer, claims, remember=grant.remember)
+        return _grant(answer, claims, keep_until=grant.keep_until)
 
     async def end(self, grant: Grant) -> bool:
         """Return False if WorkOS does not know the session, for example after deleting the user.

@@ -22,6 +22,8 @@ opensearch = ["opensearch-py[async]>=3.2.0,<4"]
 encoder-gpu = [
     "torch==2.14.1",
     "transformers>=5.25.0,<6",
+    "safetensors>=0.8,<1",
+    "tokenizers>=0.23,<1",
     "huggingface-hub>=0.30,<3",
     "nvidia-ml-py>=12,<14",
     "numpy>=2,<3",
@@ -29,6 +31,8 @@ encoder-gpu = [
 encoder-cpu = [
     "torch==2.14.1",
     "transformers>=5.25.0,<6",
+    "safetensors>=0.8,<1",
+    "tokenizers>=0.23,<1",
     "huggingface-hub>=0.30,<3",
     "nvidia-ml-py>=12,<14",
     "numpy>=2,<3",

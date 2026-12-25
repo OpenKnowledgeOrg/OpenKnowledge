@@ -215,10 +215,14 @@ def routes(config: Settings) -> APIRouter:
         hit = reply.hits.hits[0]
         source = hit.source
         abstract = source.abstract if paper.abstract_source else None
+        try:
+            citation = hit.citation()
+        except ValidationError:
+            raise Problem(503, "upstream_unavailable") from None
         return PaperLookup(
             data=PaperDetail(
                 **paper.model_dump(exclude={"abstract", "tldr"}),
-                citation=hit.cited().citation,
+                citation=citation,
                 snapshot=hit.index,
                 abstract=excerpt(abstract, MAX_ABSTRACT),
                 abstract_truncated=len(abstract or "") > MAX_ABSTRACT,

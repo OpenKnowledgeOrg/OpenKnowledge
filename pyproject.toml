@@ -51,6 +51,8 @@ dev = [
     "import-linter>=2.17,<3",
     "pyarrow-stubs>=26.0.1.20261216,<27",
     "pyright[nodejs]>=1.1.414,<1.2",
+    # Reads library exports back, as BibTeX would.
+    "pybtex>=0.25,<0.26",
     "pytest>=9.2.0,<10",
     "pytest-asyncio>=1.5.0,<2",
     "ruff>=0.17.7,<1",
@@ -267,6 +269,28 @@ forbidden_modules = [
     "openknowledge_adapters.batch",
     "openknowledge_adapters.duckdb",
     "openknowledge_adapters.opensearch",
+    "openknowledge_adapters.citation_intent",
+]
+
+[[tool.importlinter.contracts]]
+name = "The citation intent adapter imports only its own extra"
+type = "forbidden"
+source_modules = ["openknowledge_adapters.citation_intent"]
+forbidden_modules = [
+    "httpx",
+    "aiohttp",
+    "google",
+    "gcloud",
+    "duckdb",
+    "google_crc32c",
+    "openknowledge_adapters.semantic_scholar",
+    "openknowledge_adapters.openalex",
+    "openknowledge_adapters.gcs",
+    "openknowledge_adapters.clickhouse",
+    "openknowledge_adapters.batch",
+    "openknowledge_adapters.duckdb",
+    "openknowledge_adapters.opensearch",
+    "openknowledge_adapters.encoders",
 ]
 
 [[tool.importlinter.contracts]]
@@ -285,6 +309,7 @@ forbidden_modules = [
     "openknowledge_adapters.batch",
     "openknowledge_adapters.opensearch",
     "openknowledge_adapters.encoders",
+    "openknowledge_adapters.citation_intent",
 ]
 
 [[tool.importlinter.contracts]]

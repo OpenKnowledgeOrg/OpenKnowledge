@@ -20,8 +20,16 @@ PROJECTS = {
 FEATURE_FILES = {"models.py", "commands.py", "service.py", "ports.py", "errors.py"}
 # No project, core feature, adapter or extra may exist outside these sets.
 ALLOWED_PROJECTS = {"packages/contracts", "packages/core", "packages/adapters", "pipelines"}
-ALLOWED_FEATURES = {"duplicates", "embedding_runs", "embeddings", "ingestion", "search"}
+ALLOWED_FEATURES = {
+    "citation_intent",
+    "duplicates",
+    "embedding_runs",
+    "embeddings",
+    "ingestion",
+    "search",
+}
 ALLOWED_ADAPTERS = {
+    "citation_intent",
     "semantic_scholar",
     "openalex",
     "gcs",
@@ -162,6 +170,7 @@ def providers(name: str, modules: dict[str, set[str]]) -> set[str]:
         ("openknowledge_adapters", "duckdb", "duckdb"),
         ("openknowledge_adapters", "opensearch", "opensearch"),
         ("openknowledge_adapters", "encoders", "encoder-cpu"),
+        ("openknowledge_adapters", "citation_intent", "encoder-cpu"),
         ("openknowledge_pipelines", None, None),
     ],
 )
