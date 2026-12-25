@@ -57,7 +57,8 @@ OK_APP_MODE=dev uv run --locked --only-group services --only-group app uvicorn s
 
 Dev requires direct loopback HTTP with a matching numeric host and port. Do not proxy or
 tunnel it. Leave app origin, WorkOS, cookie and database settings unset. **Dev login** always uses
-the same built-in account without a database, and a restart signs you out. Search is optional and
+the same built-in account without a database, and a restart signs you out. Without a database, the
+library under `/api/v1/library` answers `503 library_unavailable`. Search is optional and
 must use a loopback IP in this mode. Keep proxy header handling disabled for dev.
 
 For `OK_APP_MODE=workos`, set `OK_APP_ORIGIN` to the external HTTPS origin and
@@ -123,7 +124,8 @@ connects on the first use and starts without a database. An account check ends a
 If the connection breaks at that moment, giving it up can take 4.5 seconds more.
 
 The first sign-in creates the account. It holds the ID of the WorkOS user and a few dates. Names and
-addresses stay in WorkOS. A sign-in whose address WorkOS has not verified is refused.
+addresses stay in WorkOS. The account's library, with its saved papers, notes, folders and saved
+searches, is deleted with it. A sign-in whose address WorkOS has not verified is refused.
 
 The schema is in `migrations/postgres`, for [goose](https://github.com/pressly/goose). Before the
 first migration, run this once as `postgres` in the database:
@@ -177,8 +179,10 @@ invitation. The team manages people in the WorkOS dashboard, in the environment 
   DELETE FROM app.accounts WHERE subject = 'user_...'; -- the user ID in WorkOS
   ```
 
-The row holds the WorkOS ID and a few dates, but no name or address. Somebody who was removed and is
-invited again gets a new, empty account.
+The row holds the WorkOS ID and a few dates, but no name or address. It also holds the person's
+library: saved papers, notes, folders and saved searches, also for somebody in the user study whose
+row stays until the study ends. Deleting the row deletes the library with it. Somebody who was
+removed and is invited again gets a new, empty account.
 
 ## Public search
 
@@ -217,14 +221,17 @@ Receiving a search body has its own slots, so slow senders never take search slo
 documents only the `Full` mode of [Request Body Buffering](https://developers.cloudflare.com/rules/configuration-rules/settings/#request-body-buffering)
 as holding a request back until its body is complete, and that is not the default. Searches and
 paper pages together run or wait with at most 25 requests per client, 48 for two clients and 64
-in total. With at most 30 account requests that makes 94, which fit into a Cloud Run
-concurrency of 100.
+in total. With at most 30 account requests and 6 library bodies that makes 100, the Cloud Run
+concurrency.
 
 Account requests have places of their own, separate for each thing they wait for, so a WorkOS that
 hangs or a flood of callbacks does not take the places of people whose access token is still valid.
 A new instance is the exception: it needs the signing keys from WorkOS before its first check. A
-request uses one kind of place only, and together they never take more than 30 places of the instance,
-apart from logouts that are writing to Postgres.
+request uses one kind of place at a time, and together they never take more than 30 places of the
+instance, apart from logouts that are writing to Postgres. A library request reads and writes
+Postgres in the place of its check. Saving a paper looks it up first in the place of a paper page,
+and a body is received in one of 6 places of its own, 2 of them running, so a slow sender holds no
+check.
 
 | Kind | Run | Wait | Counted per |
 | --- | --- | --- | --- |

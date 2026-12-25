@@ -75,14 +75,26 @@ SEARCH_BODY = Work(
 # Budgets of one session, so that a stolen cookie spends nothing of its owner's other sessions.
 # Without public search, every search and lookup needs a check.
 ACCOUNT = Rate(per_minute=SEARCH.per_minute + DETAIL.per_minute, burst=SEARCH.burst + DETAIL.burst)
+# Library changes and exports of one person. Receiving a body holds one of these places, so a slow
+# sender takes no place of an account check. The rest runs in the places below.
+LIBRARY = Work(
+    per_minute=120,
+    burst=60,
+    slots=2,
+    slots_per_client=2,
+    wait_seconds=BODY_SECONDS,
+    waiting=4,
+    waiting_per_client=3,
+)
 # Calls to WorkOS, whose limits all users share. A session needs one renewal in 5 minutes, but
 # every tab that is open then makes its own.
 RENEWAL = Rate(per_minute=10, burst=20)
 # Apart from renewals, so that these cannot use up what ends the session.
 SIGN_OUT = Rate(per_minute=5, burst=5)
 
-# Places for account requests, by what they wait for. Each request uses one kind only. Running and
-# waiting they take at most 30 of the 100 requests of an instance, and searches and paper pages 64.
+# Places for account requests, by what they wait for. Each request uses one kind at a time. Running
+# and waiting they take at most 30 of the 100 requests of an instance, searches and paper pages 64
+# and library bodies 6.
 # Only the first part of a sign-out, which writes to Postgres, runs outside of them.
 # Checks of a valid token need only Postgres and take milliseconds. Per person, enough for ten tabs
 # at once, and one person never runs them all.
