@@ -8,16 +8,18 @@ loop, like the final validation, so a worker should run the pipeline off its req
 import logging
 from collections import Counter, defaultdict
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import log1p
 from time import perf_counter
 from typing import Any, Protocol, cast, get_args
 
+from openknowledge_contracts.api import CorpusId
 from openknowledge_contracts.graph import (
     ArchetypeTag,
     ClusterBridge,
     ClusterLayer,
     ClusterSummary,
+    DiscoverySource,
     GraphEdge,
     GraphExploreRequest,
     GraphExploreResponse,
@@ -52,6 +54,8 @@ class LoadedPaper:
     citation_count: int | None = None
     # A TLDR or abstract. It only helps to name clusters and is not returned.
     text: str | None = None
+    # Cosine similarity to the seeds. The pipeline sets it on papers from semantic expansion only.
+    similarity: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +71,14 @@ class Subgraph:
     citations: tuple[LoadedCitation, ...] = ()
     # Release per source.
     releases: Mapping[str, str | None] = field(default_factory=dict[str, str | None])
+    # Only the loader knows whether max_nodes or max_edges made it leave something out.
+    nodes_truncated: bool = False
+    edges_truncated: bool = False
+    # Unit vectors for the engine and scorer, from the pipeline's vector lookup. Papers without a
+    # vector are absent.
+    vectors: Mapping[CorpusId, Sequence[float]] = field(
+        default_factory=dict[CorpusId, Sequence[float]]
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,7 +117,41 @@ class Clustering:
 
 class SubgraphLoader(Protocol):
     async def load(self, request: GraphExploreRequest) -> Subgraph:
-        """Expand the seeds within the request's hop, node and edge limits."""
+        """Expand the seeds within the request's hop, node and edge limits.
+
+        Mark the result as truncated if the node or edge limit left something out.
+        """
+        ...
+
+    async def attach(
+        self, request: GraphExploreRequest, subgraph: Subgraph, candidates: Sequence[CorpusId]
+    ) -> Subgraph:
+        """Return only what adding the candidates to the subgraph brings.
+
+        That is their metadata and the citations among them and with the subgraph, most important
+        first, since the pipeline cuts them at max_edges. Leave out papers the store lacks.
+        """
+        ...
+
+
+class SemanticCandidateExpander(Protocol):
+    async def expand(
+        self,
+        seeds: Sequence[CorpusId],
+        *,
+        limit: int,
+        year_min: int | None = None,
+        year_max: int | None = None,
+    ) -> tuple[tuple[CorpusId, float], ...]:
+        """Search the whole index for papers similar to the seeds, with their cosine similarity."""
+        ...
+
+
+class SubgraphVectorLookup(Protocol):
+    async def get_vectors(
+        self, corpusids: Sequence[CorpusId]
+    ) -> Mapping[CorpusId, Sequence[float]]:
+        """Return unit vectors, so that a dot product is a cosine. Leave out unknown papers."""
         ...
 
 
@@ -141,6 +187,23 @@ class SeedLoader:
 
     async def load(self, request: GraphExploreRequest) -> Subgraph:
         return Subgraph(tuple(LoadedPaper(id=seed, hop=0) for seed in request.seeds))
+
+    async def attach(
+        self, request: GraphExploreRequest, subgraph: Subgraph, candidates: Sequence[CorpusId]
+    ) -> Subgraph:
+        return Subgraph(tuple(LoadedPaper(id=candidate, hop=1) for candidate in candidates))
+
+
+class NullSemanticCandidateExpander:
+    async def expand(
+        self,
+        seeds: Sequence[CorpusId],
+        *,
+        limit: int,
+        year_min: int | None = None,
+        year_max: int | None = None,
+    ) -> tuple[tuple[CorpusId, float], ...]:
+        return ()
 
 
 class NoIntents:
@@ -304,6 +367,8 @@ class GraphExplorePipeline:
         self,
         loader: SubgraphLoader,
         *,
+        expander: SemanticCandidateExpander | None = None,
+        vectors: SubgraphVectorLookup | None = None,
         intents: IntentLoader | None = None,
         engine: ClusterEngine | None = None,
         archetypes: ArchetypeLoader | None = None,
@@ -311,6 +376,8 @@ class GraphExplorePipeline:
         namer: CachedClusterNamer | None = None,
     ) -> None:
         self._loader = loader
+        self._expander = expander or NullSemanticCandidateExpander()
+        self._vectors = vectors
         self._intents = intents or NoIntents()
         self._engine = engine or LabelPropagationEngine()
         self._archetypes = archetypes or NoArchetypes()
@@ -320,6 +387,8 @@ class GraphExplorePipeline:
     async def run(self, request: GraphExploreRequest) -> GraphExploreResponse:
         start = perf_counter()
         subgraph = _checked(request, await self._loader.load(request))
+        subgraph = await self._expand(request, subgraph)
+        subgraph = replace(subgraph, vectors=await self._load_vectors(subgraph))
         intents = await self._load_intents(subgraph)
         clustering = await self._engine.cluster(request, subgraph, intents)
         # Loaded after clustering, which must not see them.
@@ -353,11 +422,15 @@ class GraphExplorePipeline:
                 naming_model=self._namer.model_id if generated else None,
                 clustering_method=request.clustering_method,
                 clustering_engine=clustering.engine,
+                nodes_truncated=subgraph.nodes_truncated,
+                edges_truncated=subgraph.edges_truncated,
+                semantic_candidates_added=sum(p.similarity is not None for p in ranked),
                 elapsed_ms=(perf_counter() - start) * 1000,
             ),
             nodes=tuple(
                 GraphNode(
                     id=paper.id,
+                    discovery_source=_source(paper),
                     hop=paper.hop,
                     title=paper.title,
                     year=paper.year,
@@ -372,6 +445,57 @@ class GraphExplorePipeline:
             edges=edges,
             hierarchy=hierarchy,
         )
+
+    async def _expand(self, request: GraphExploreRequest, subgraph: Subgraph) -> Subgraph:
+        """Fill the room that citations left with the papers most similar to the seeds."""
+        limit = request.semantic_expansion_limit
+        if limit == 0:
+            return subgraph
+        try:
+            hits = await self._expander.expand(
+                request.seeds,
+                limit=limit,
+                year_min=request.expansion_year_min,
+                year_max=request.expansion_year_max,
+            )
+        except Exception as error:
+            _warn("semantic expansion", error)
+            return subgraph
+        known = {paper.id for paper in subgraph.papers}.union(request.seeds)
+        similarity: dict[str, float] = {}
+        for paper, score in sorted(hits, key=lambda hit: (-hit[1], int(hit[0])))[:limit]:
+            if paper not in known:
+                similarity.setdefault(paper, score)
+        fitting = list(similarity)[: request.max_nodes - len(subgraph.papers)]
+        if len(fitting) < len(similarity):
+            subgraph = replace(subgraph, nodes_truncated=True)
+        if not fitting:
+            return subgraph
+        found = await self._loader.attach(request, subgraph, fitting)
+        if not {paper.id for paper in found.papers} <= set(fitting):
+            raise ValueError("the loader attached a paper that is no candidate")
+        papers = (
+            *subgraph.papers,
+            *(replace(p, hop=1, similarity=similarity[p.id]) for p in found.papers),
+        )
+        citations = _drawable(papers, (*subgraph.citations, *found.citations))
+        return replace(
+            subgraph,
+            papers=papers,
+            citations=citations[: request.max_edges],
+            edges_truncated=subgraph.edges_truncated
+            or found.edges_truncated
+            or len(citations) > request.max_edges,
+        )
+
+    async def _load_vectors(self, subgraph: Subgraph) -> Mapping[CorpusId, Sequence[float]]:
+        if self._vectors is None:
+            return {}
+        try:
+            return await self._vectors.get_vectors([paper.id for paper in subgraph.papers])
+        except Exception as error:
+            _warn("vectors", error)
+            return {}
 
     async def _load_intents(self, subgraph: Subgraph) -> Intents:
         try:
@@ -418,23 +542,40 @@ def _warn(part: str, error: Exception) -> None:
     logger.warning("graph exploration: %s failed with %s", part, type(error).__name__)
 
 
+def _source(paper: LoadedPaper) -> DiscoverySource:
+    if paper.hop == 0:
+        return "seed"
+    return "citation" if paper.similarity is None else "semantic_ann"
+
+
 def _checked(request: GraphExploreRequest, subgraph: Subgraph) -> Subgraph:
     """Refuse a subgraph beyond the request's limits, and drop citations that cannot be drawn."""
-    papers = {paper.id for paper in subgraph.papers}
-    if len(papers) != len(subgraph.papers):
-        raise ValueError("the loader returned a paper twice")
-    if len(papers) > request.max_nodes or any(p.hop > request.k for p in subgraph.papers):
+    if len(subgraph.papers) > request.max_nodes or any(p.hop > request.k for p in subgraph.papers):
         raise ValueError("the loader exceeded the request's node or hop limit")
-    citations: dict[Pair, LoadedCitation] = {}
-    for citation in subgraph.citations:
-        pair = (citation.citing, citation.cited)
-        if citation.citing == citation.cited or not papers.issuperset(pair):
-            continue
-        if pair not in citations or citation.is_influential:
-            citations[pair] = citation
+    if any((paper.hop == 0) != (paper.id in request.seeds) for paper in subgraph.papers):
+        raise ValueError("the loader gave hop 0 to a paper that is no seed, or not to a seed")
+    citations = _drawable(subgraph.papers, subgraph.citations)
     if len(citations) > request.max_edges:
         raise ValueError("the loader exceeded the request's edge limit")
-    return Subgraph(subgraph.papers, tuple(citations.values()), subgraph.releases)
+    papers = tuple(replace(paper, similarity=None) for paper in subgraph.papers)
+    return replace(subgraph, papers=papers, citations=citations)
+
+
+def _drawable(
+    papers: Sequence[LoadedPaper], citations: Sequence[LoadedCitation]
+) -> tuple[LoadedCitation, ...]:
+    """Keep one citation per pair of different papers, in the given order."""
+    known = {paper.id for paper in papers}
+    if len(known) != len(papers):
+        raise ValueError("the loader returned a paper twice")
+    kept: dict[Pair, LoadedCitation] = {}
+    for citation in citations:
+        pair = (citation.citing, citation.cited)
+        if citation.citing == citation.cited or not known.issuperset(pair):
+            continue
+        if pair not in kept or citation.is_influential:
+            kept[pair] = citation
+    return tuple(kept.values())
 
 
 def _layers(

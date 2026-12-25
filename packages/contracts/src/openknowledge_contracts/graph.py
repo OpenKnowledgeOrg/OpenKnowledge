@@ -30,6 +30,8 @@ ClusteringMethod = Literal[
 OKScorePreset = Literal["balanced", "foundational", "recent_rising", "custom"]
 SignalName = Literal["relevance", "recency_velocity", "graph_authority", "archetype_boost"]
 LabelSource = Literal["ctfidf", "llm"]
+# How a paper got into the graph: requested, over citations, or by similarity to the seeds.
+DiscoverySource = Literal["seed", "citation", "semantic_ann"]
 # The v0.5 taxonomy. A paper can have several tags.
 ArchetypeTag = Literal[
     "empirical",
@@ -48,8 +50,10 @@ MAX_HOPS = 3
 MAX_NODES = 4096
 MAX_EDGES = 20_000
 MAX_LAYERS = 4
+MAX_SEMANTIC_CANDIDATES = 500
 
 UnitFloat = Annotated[float, Field(ge=0, le=1)]
+Year = Annotated[int, Field(ge=0, le=9999)]
 
 
 def _repeats(values: tuple[object, ...]) -> bool:
@@ -78,6 +82,11 @@ class GraphExploreRequest(_Frozen):
     # Seeds count towards this limit.
     max_nodes: int = Field(default=500, ge=1, le=MAX_NODES)
     max_edges: int = Field(default=5000, ge=0, le=MAX_EDGES)
+    # Papers similar to the seeds to add where citations leave room under max_nodes. 0 is off.
+    semantic_expansion_limit: int = Field(default=0, ge=0, le=MAX_SEMANTIC_CANDIDATES)
+    # Inclusive publication years. They restrict only those similar papers.
+    expansion_year_min: Year | None = None
+    expansion_year_max: Year | None = None
     clustering_method: ClusteringMethod = "hybrid_leiden"
     layers: int = Field(default=2, ge=1, le=MAX_LAYERS)
     score_preset: OKScorePreset = "balanced"
@@ -93,6 +102,9 @@ class GraphExploreRequest(_Frozen):
             raise ValueError("duplicate seed")
         if len(self.seeds) > self.max_nodes:
             raise ValueError("more seeds than max_nodes")
+        first, last = self.expansion_year_min, self.expansion_year_max
+        if first is not None and last is not None and first > last:
+            raise ValueError("inverted expansion year range")
         if (self.score_preset == "custom") != (self.custom_weights is not None):
             raise ValueError("custom_weights go with the custom preset, and only with it")
         if self.custom_weights is not None and not 0 < sum(self.custom_weights.values()) < inf:
@@ -123,6 +135,11 @@ class GraphProvenance(_Frozen):
     # As requested. clustering_engine is what ran, which can be a fallback.
     clustering_method: ClusteringMethod
     clustering_engine: str = Field(min_length=1)
+    # max_nodes left out papers, or max_edges left out citations between the papers shown.
+    nodes_truncated: bool = False
+    edges_truncated: bool = False
+    # Nodes whose discovery_source is semantic_ann.
+    semantic_candidates_added: NonNegativeInt = 0
     elapsed_ms: NonNegativeFloat
 
 
@@ -169,6 +186,8 @@ class NodeArchetype(_Frozen):
 
 class GraphNode(_Frozen):
     id: CorpusId
+    discovery_source: DiscoverySource = "citation"
+    # 0 for seeds only. A paper found by similarity counts as one step away.
     hop: int = Field(ge=0, le=MAX_HOPS)
     title: str | None
     year: int | None
@@ -178,6 +197,12 @@ class GraphNode(_Frozen):
     cluster_path: tuple[NonNegativeInt, ...]
     ok_score: NodeOKScore
     archetype: NodeArchetype | None
+
+    @model_validator(mode="after")
+    def check(self) -> Self:
+        if (self.discovery_source == "seed") != (self.hop == 0):
+            raise ValueError("discovery_source and hop disagree about a seed")
+        return self
 
 
 class GraphEdge(_Frozen):
@@ -257,6 +282,9 @@ class GraphExploreResponse(_Frozen):
         paths = {node.id: node.cluster_path for node in self.nodes}
         if len(paths) != len(self.nodes):
             raise ValueError("duplicate node")
+        semantic = sum(node.discovery_source == "semantic_ann" for node in self.nodes)
+        if semantic != self.provenance.semantic_candidates_added:
+            raise ValueError("semantic_candidates_added differs from the semantic nodes")
         if any(len(path) != len(self.hierarchy) for path in paths.values()):
             raise ValueError("cluster_path and hierarchy differ in length")
         if _repeats(tuple((edge.citing, edge.cited) for edge in self.edges)):

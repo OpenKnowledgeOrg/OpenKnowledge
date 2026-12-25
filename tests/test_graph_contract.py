@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from typing import Any, cast, get_args
 
 import pytest
@@ -16,10 +17,12 @@ from openknowledge_contracts.graph import (
 )
 from services.graph.explore import (
     Archetypes,
+    BaselineScorer,
     Clustering,
     GraphExplorePipeline,
     Intent,
     Intents,
+    LabelPropagationEngine,
     LoadedCitation,
     LoadedPaper,
     SeedLoader,
@@ -72,6 +75,16 @@ class Loader:
     async def load(self, request: GraphExploreRequest) -> Subgraph:
         return self.subgraph
 
+    async def attach(
+        self, request: GraphExploreRequest, subgraph: Subgraph, candidates: Sequence[str]
+    ) -> Subgraph:
+        """Paper 404 is not in the store. Each other candidate cites papers 1 and 2."""
+        found = [candidate for candidate in candidates if candidate != "404"]
+        return Subgraph(
+            tuple(LoadedPaper(id=i, hop=3, title=f"Similar {i}") for i in found),
+            tuple(LoadedCitation(i, cited) for i in found for cited in ("1", "2")),
+        )
+
 
 BAD_REQUESTS: tuple[dict[str, object], ...] = (
     {"schema_version": 2},
@@ -89,6 +102,10 @@ BAD_REQUESTS: tuple[dict[str, object], ...] = (
     {"layers": 5},
     {"clustering_method": "archetype"},
     {"include_labels": 1},
+    {"semantic_expansion_limit": 501},
+    {"semantic_expansion_limit": -1},
+    {"expansion_year_min": 2021, "expansion_year_max": 2020},
+    {"expansion_year_max": 10_000},
     {"unknown": True},
 )
 
@@ -151,6 +168,14 @@ CHANGES: dict[str, tuple[Change, str]] = {
             archetype={"main_tags": ["review"], "unsure": False, "model_version": None}
         ),
         "main_tags",
+    ),
+    "unmarked seed": (
+        lambda d: next(n for n in d["nodes"] if n["hop"] == 0).update(discovery_source="citation"),
+        "about a seed",
+    ),
+    "wrong semantic count": (
+        lambda d: d["provenance"].update(semantic_candidates_added=1),
+        "semantic nodes",
     ),
     "repeated node": (lambda d: d["nodes"].append(d["nodes"][0]), "duplicate node"),
     "unknown endpoint": (lambda d: d["edges"][0].update(citing="999"), "edge endpoint"),
@@ -326,6 +351,9 @@ async def test_pipeline_with_every_model() -> None:
         "naming_model": "llm-v1",
         "clustering_method": "leiden",
         "clustering_engine": "leiden-test",
+        "nodes_truncated": False,
+        "edges_truncated": False,
+        "semantic_candidates_added": 0,
     }
     top, fine = response.hierarchy
     assert [c.size for c in top.clusters] == [6, 5] and len(fine.clusters) == 4
@@ -341,6 +369,105 @@ async def test_pipeline_with_every_model() -> None:
     assert instant.provenance.naming_model is None
 
 
+class Expander:
+    def __init__(self, *hits: tuple[str, float]) -> None:
+        self.hits = hits
+        self.calls: list[tuple[object, ...]] = []
+
+    async def expand(
+        self,
+        seeds: Sequence[str],
+        *,
+        limit: int,
+        year_min: int | None = None,
+        year_max: int | None = None,
+    ) -> tuple[tuple[str, float], ...]:
+        self.calls.append((tuple(seeds), limit, year_min, year_max))
+        return self.hits
+
+
+async def test_semantic_expansion_adds_marked_papers() -> None:
+    # Out of order, with a repeat, a seed, a paper that citations found and one the store lacks.
+    expander = Expander(
+        ("30", 0.5), ("20", 0.9), ("20", 0.4), ("1", 1.0), ("2", 0.95), ("404", 0.6)
+    )
+    pipeline = GraphExplorePipeline(Loader(), expander=expander)
+    before = await pipeline.run(REQUEST)
+    assert not expander.calls and before.provenance.semantic_candidates_added == 0
+
+    response = await pipeline.run(
+        request(semantic_expansion_limit=10, expansion_year_min=2019, expansion_year_max=2024)
+    )
+    assert expander.calls == [(("1", "6"), 10, 2019, 2024)]
+    source = {node.id: node.discovery_source for node in response.nodes}
+    assert {i for i, name in source.items() if name == "seed"} == {"1", "6"}
+    assert {i for i, name in source.items() if name == "semantic_ann"} == {"20", "30"}
+    assert source["2"] == "citation" and len(source) == 13
+    assert {node.hop for node in response.nodes if node.id in ("20", "30")} == {1}
+    assert response.provenance.semantic_candidates_added == 2
+    assert not response.provenance.nodes_truncated and not response.provenance.edges_truncated
+    assert len(response.edges) == len(before.edges) + 4
+    assert GraphExploreResponse.model_validate_json(response.model_dump_json()) == response
+
+
+async def test_expansion_keeps_to_the_limits_and_reports_what_they_cut() -> None:
+    expander = Expander(("20", 0.9), ("30", 0.8), ("40", 0.7))
+    pipeline = GraphExplorePipeline(Loader(), expander=expander)
+
+    async def added(**limits: int) -> tuple[set[str], int, bool, bool]:
+        response = await pipeline.run(request(**limits))
+        made = response.provenance
+        found = {n.id for n in response.nodes if n.discovery_source == "semantic_ann"}
+        assert len(found) == made.semantic_candidates_added
+        return found, len(response.edges), made.nodes_truncated, made.edges_truncated
+
+    # The expansion limit is what was asked for, so it cuts nothing.
+    assert await added(semantic_expansion_limit=2) == ({"20", "30"}, 25, False, False)
+    assert await added(semantic_expansion_limit=9, max_nodes=12) == ({"20"}, 23, True, False)
+    assert await added(semantic_expansion_limit=9, max_nodes=11) == (set(), 21, True, False)
+    assert await added(semantic_expansion_limit=1, max_edges=22) == ({"20"}, 22, False, True)
+
+
+async def test_truncation_by_the_loader_is_reported() -> None:
+    cut = replace(SUBGRAPH, nodes_truncated=True, edges_truncated=True)
+    made = (await GraphExplorePipeline(Loader(cut)).run(REQUEST)).provenance
+    assert made.nodes_truncated and made.edges_truncated
+
+
+async def test_vectors_of_all_papers_reach_the_engine_and_scorer() -> None:
+    seen: list[Mapping[str, Sequence[float]]] = []
+
+    class Vectors:
+        async def get_vectors(self, corpusids: Sequence[str]) -> Mapping[str, Sequence[float]]:
+            assert len(corpusids) == 12
+            return {"1": (1.0, 0.0), "20": (0.6, 0.8)}
+
+    class Engine(LabelPropagationEngine):
+        async def cluster(
+            self, request: GraphExploreRequest, subgraph: Subgraph, intents: Intents
+        ) -> Clustering:
+            seen.append(subgraph.vectors)
+            return await super().cluster(request, subgraph, intents)
+
+    class Scorer(BaselineScorer):
+        async def score(
+            self, request: GraphExploreRequest, subgraph: Subgraph, archetypes: Archetypes
+        ) -> Mapping[str, NodeOKScore]:
+            seen.append(subgraph.vectors)
+            assert {p.id: p.similarity for p in subgraph.papers if p.similarity} == {"20": 0.9}
+            return await super().score(request, subgraph, archetypes)
+
+    pipeline = GraphExplorePipeline(
+        Loader(),
+        expander=Expander(("20", 0.9)),
+        vectors=Vectors(),
+        engine=Engine(),
+        scorer=Scorer(),
+    )
+    await pipeline.run(request(semantic_expansion_limit=1))
+    assert seen == [{"1": (1.0, 0.0), "20": (0.6, 0.8)}] * 2
+
+
 async def test_failing_optional_models_degrade_to_none() -> None:
     class FailingIntents:
         async def load(self, citations: Sequence[LoadedCitation]) -> Intents:
@@ -350,9 +477,22 @@ async def test_failing_optional_models_degrade_to_none() -> None:
         async def load(self, papers: Sequence[LoadedPaper]) -> Archetypes:
             raise ConnectionError
 
+    class FailingExpander(Expander):
+        async def expand(self, *args: object, **kwargs: object) -> tuple[tuple[str, float], ...]:
+            raise ConnectionError
+
+    class FailingVectors:
+        async def get_vectors(self, corpusids: Sequence[str]) -> Mapping[str, Sequence[float]]:
+            raise ConnectionError
+
     response = await GraphExplorePipeline(
-        Loader(), intents=FailingIntents(), archetypes=FailingArchetypes()
-    ).run(REQUEST)
+        Loader(),
+        expander=FailingExpander(),
+        vectors=FailingVectors(),
+        intents=FailingIntents(),
+        archetypes=FailingArchetypes(),
+    ).run(request(semantic_expansion_limit=5))
+    assert len(response.nodes) == 11 and response.provenance.semantic_candidates_added == 0
     assert response.provenance.intent_model is None
     assert response.provenance.archetype_model is None
     assert all(node.archetype is None for node in response.nodes)
