@@ -28,6 +28,7 @@ from openknowledge_contracts.api import (
     SearchMeta,
     SearchResponse,
 )
+from openknowledge_contracts.resolve import Resolution, ResolveResponse
 from services.app.limits import (
     DETAIL,
     LOGIN,
@@ -553,3 +554,60 @@ async def test_public_text_needs_its_own_switch(
         c.headers.update(sender("192.0.2.2"))
         opened = await c.get(PAPERS + "/42")
     assert opened.status_code == 200 and opened.json()["citation"] is None
+
+
+async def test_resolve_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    paper = Paper(
+        id="42",
+        ids=PaperIds(doi="10.1000/x", arxiv=None, pmid=None),
+        title="Title",
+        abstract="withheld",
+        abstract_source="s2",
+        tldr="withheld",
+        reference_count=1,
+        authors=["A. Doe"],
+        author_count=1,
+        venue="Venue",
+        year=2026,
+        citation_count=1,
+        open_access=True,
+        retracted=False,
+        source="s2",
+        release="2026-11-01",
+        licence="CC-BY",
+    )
+    answers = [Resolution(status="matched", by="doi", papers=[paper])]
+    entered, release = asyncio.Event(), asyncio.Event()
+    release.set()
+
+    async def upstream(request: httpx.Request, **_: object) -> bytes:
+        assert request.url.path.endswith("/papers/resolve")
+        entered.set()
+        await release.wait()
+        return ResolveResponse(data=answers, snapshot="papers-test").model_dump_json().encode()
+
+    monkeypatch.setattr("services.app.papers.fetch", upstream)
+    monkeypatch.setenv("OK_SEARCH_URL", "https://search.example")
+    monkeypatch.setenv("OK_SEARCH_TOKEN", secrets.token_urlsafe())
+    body = {"references": [{"doi": "10.1000/x"}]}
+    async with browser() as c:
+        c.headers.update(sender("192.0.2.1"))
+        found = (await c.post(PAPERS + "/resolve", json=body)).raise_for_status().json()
+        # Public mode hides the abstract and TLDR of candidates too.
+        candidate = found["data"][0]["papers"][0]
+        assert candidate["text_hidden"] and candidate["abstract"] is candidate["tldr"] is None
+        assert "withheld" not in json.dumps(found)
+        # An answer that does not fit the request is an upstream failure.
+        two = {"references": [{"doi": "10.1000/x"}, {"doi": "10.1000/y"}]}
+        assert (await c.post(PAPERS + "/resolve", json=two)).status_code == 503
+        # One list is matched at a time, of all clients; another is refused at once.
+        entered.clear()
+        release.clear()
+        first = asyncio.create_task(c.post(PAPERS + "/resolve", json=body))
+        await entered.wait()
+        other = await c.post(
+            PAPERS + "/resolve", json=body, headers=sender("192.0.2.2")
+        )
+        assert other.status_code == 429 and other.headers["retry-after"]
+        release.set()
+        assert (await first).status_code == 200
