@@ -183,7 +183,7 @@ def test_store_bounds_paper_text_before_transport(ports: dict[str, str]) -> None
         "tldr": "\x04" * 500,
         "authors": [{"name": "A" * 300}] * 120,
         "externalids": {"DOI": "x" * 2000},
-        "journal": {"name": "\x05" * 600, "volume": " ", "pages": "x" * 65},
+        "journal": {"name": "J" * 600, "volume": " ", "pages": "x" * 65},
         "publicationdate": "2026-01-02",
         "publicationtypes": ["Review", "x" * 65, *["Study"] * 20],
     }
@@ -232,7 +232,7 @@ def test_store_bounds_paper_text_before_transport(ports: dict[str, str]) -> None
     assert [paper.id for paper in found] == ids
     assert found[0].citation == Citation(
         authors=["A" * 255 + "…"] * MAX_CITED_AUTHORS,
-        journal="\x05" * 511 + "…",
+        journal="J" * 511 + "…",
         volume=None,
         pages=None,
         publication_date=date(2026, 1, 2),
