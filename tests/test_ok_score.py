@@ -1,0 +1,527 @@
+"""OK-Score weighting, graph signals and explanations, and the ranking ablation."""
+
+import math
+import random
+from collections.abc import Mapping, Sequence
+from itertools import pairwise
+
+import pytest
+from pydantic import ValidationError
+
+from services.graph.scoring import (
+    PRESETS,
+    CitationEdge,
+    NullSignalProvider,
+    OKScorer,
+    OKScoreResult,
+    PaperSignalInput,
+    PresetName,
+    ScoreWeights,
+    SignalName,
+    SignalReading,
+)
+from services.graph.scoring.ablation import (
+    AblationConfig,
+    default_ablations,
+    format_markdown,
+    rank_correlation,
+    ranking_metrics,
+    run_ablation,
+)
+from services.graph.scoring.models import SIGNALS
+from services.graph.scoring.signals import (
+    ArchetypeBoostSignalProvider,
+    GraphAuthoritySignalProvider,
+    RecencyVelocitySignalProvider,
+    RelevanceSignalProvider,
+    hits,
+    pagerank,
+)
+
+YEAR = 2026
+CYCLE: list[CitationEdge] = [("1", "2"), ("2", "3"), ("3", "1")]
+
+
+def paper(
+    corpusid: str,
+    *,
+    year: int | None = 2020,
+    citations: int | None = 10,
+    bm25: float | None = 5.0,
+    cosine: float | None = 0.5,
+    tags: tuple[str, ...] | None = ("empirical",),
+    unsure: bool = False,
+) -> PaperSignalInput:
+    return PaperSignalInput(
+        corpusid=corpusid,
+        year=year,
+        citation_count=citations,
+        bm25_score=bm25,
+        semantic_cosine=cosine,
+        archetype_main_tags=tags,
+        archetype_unsure=unsure,
+    )
+
+
+def random_graph(seed: int, n: int = 30) -> tuple[list[PaperSignalInput], list[CitationEdge]]:
+    """Papers with randomly missing signals and citations that may form cycles."""
+    rng = random.Random(seed)
+
+    def maybe[T](value: T) -> T | None:
+        return value if rng.random() < 0.7 else None
+
+    papers = [
+        PaperSignalInput(
+            corpusid=str(i),
+            year=maybe(rng.randint(1980, 2027)),
+            citation_count=maybe(rng.randint(0, 5000)),
+            bm25_score=maybe(rng.uniform(0, 30)),
+            semantic_cosine=maybe(rng.uniform(-1, 1)),
+            fwci=maybe(rng.uniform(0, 40)),
+            citation_percentile=maybe(rng.random()),
+            archetype_main_tags=maybe((rng.choice(["survey", "opinion", "unheard_of"]),)),
+            archetype_unsure=rng.random() < 0.2,
+        )
+        for i in range(1, n + 1)
+    ]
+    edges = [(str(rng.randint(1, n)), str(rng.randint(1, n))) for _ in range(n * 2)]
+    return papers, edges
+
+
+def check_invariants(result: OKScoreResult) -> None:
+    parts = result.breakdown
+    assert tuple(part.signal for part in parts) == SIGNALS
+    assert math.isfinite(result.total) and 0 <= result.total <= 1
+    assert result.display_score == pytest.approx(5 * result.total, abs=0.005)
+    assert sum(part.contribution for part in parts) == pytest.approx(result.total, abs=1e-9)
+    assert result.active_signals == tuple(part.signal for part in parts if part.available)
+    assert set(result.active_signals) | set(result.missing_signals) == set(SIGNALS)
+    if result.active_signals:
+        assert sum(part.effective_weight for part in parts) == pytest.approx(1, abs=1e-9)
+    for part in parts:
+        assert part.explanation
+        if not part.available:
+            assert part.normalized_value is None
+            assert part.effective_weight == part.contribution == 0
+
+
+# Weights
+
+
+def test_presets() -> None:
+    assert {name: tuple(w.requested().values()) for name, w in PRESETS.items()} == {
+        "balanced": (0.40, 0.25, 0.25, 0.10),
+        "foundational": (0.30, 0.10, 0.50, 0.10),
+        "recent_rising": (0.30, 0.50, 0.10, 0.10),
+    }
+
+
+def test_weights_are_shared_among_available_signals() -> None:
+    weights = ScoreWeights(relevance=8, recency_velocity=2, graph_authority=0, archetype_boost=10)
+    assert weights.normalized({"relevance", "recency_velocity"}) == pytest.approx(
+        {"relevance": 0.8, "recency_velocity": 0.2}
+    )
+    assert weights.normalized(set()) == {}
+    # Only a signal without weight is left.
+    assert weights.normalized({"graph_authority"}) == {"graph_authority": 1}
+    huge = ScoreWeights(relevance=1e308, recency_velocity=1e308, graph_authority=1e308)
+    assert sum(huge.normalized(set(SIGNALS)).values()) == pytest.approx(1)
+
+
+@pytest.mark.parametrize("bad", [0.0, -1.0, math.nan, math.inf])
+def test_invalid_weights_are_rejected(bad: float) -> None:
+    with pytest.raises(ValidationError):
+        ScoreWeights(relevance=bad)
+
+
+def test_inputs_are_validated() -> None:
+    # Float rounding may overshoot, but a dot product of raw vectors is an error.
+    assert paper("1", cosine=1.00001).semantic_cosine == 1
+    with pytest.raises(ValidationError):
+        paper("1", cosine=30.3)
+    # A percentile is a fraction here.
+    with pytest.raises(ValidationError):
+        PaperSignalInput(corpusid="1", citation_percentile=94.0)
+
+
+# Signals
+
+
+def test_relevance_uses_what_is_there() -> None:
+    papers = [
+        paper("1", bm25=10, cosine=None),
+        paper("2", bm25=30, cosine=0.0),
+        paper("3", bm25=15, cosine=None),
+        paper("4", bm25=None, cosine=1.0),
+        paper("5", bm25=None, cosine=None),
+    ]
+    readings = RelevanceSignalProvider().compute(papers, (), reference_year=YEAR)
+    assert {i: r.normalized for i, r in readings.items()} == {
+        "1": 0.0,
+        "2": pytest.approx(0.75),
+        "3": pytest.approx(0.25),
+        "4": 1.0,
+        "5": None,
+    }
+    assert (readings["3"].raw, readings["4"].raw) == (15, 1)
+    ranked = RelevanceSignalProvider(semantic_weight=0, bm25_scaling="rank")
+    readings = ranked.compute(papers, (), reference_year=YEAR)
+    assert [readings[i].normalized for i in "12345"] == [0, 1, 0.5, None, None]
+
+
+def test_velocity_is_age_normalized_and_blends_openalex() -> None:
+    provider = RecencyVelocitySignalProvider(recency_bonus=0)
+    papers = [
+        paper("1", year=2025, citations=85),  # 42.5 a year
+        paper("2", year=2007, citations=85),  # 4.25 a year
+        paper("3", year=2030, citations=0),  # dated ahead of the reference year
+        paper("4", year=None),
+        paper("5", citations=None),
+        PaperSignalInput(corpusid="6", year=2025, citation_count=85, citation_percentile=0.94),
+        PaperSignalInput(corpusid="7", fwci=1000.0),
+    ]
+    readings = provider.compute(papers, (), reference_year=YEAR)
+    assert readings["1"].raw == 42.5 and readings["1"].normalized == 1
+    assert readings["2"].normalized == pytest.approx(math.log1p(4.25) / math.log1p(42.5))
+    assert readings["3"].normalized == 0
+    assert not readings["4"].available and not readings["5"].available
+    assert readings["6"].normalized == pytest.approx((0.5 + 0.25 * 0.94) / 0.75)
+    assert readings["6"].explanation == "High citation velocity (42.5/yr, p94, published 2025)"
+    assert readings["7"].normalized == 1 and readings["7"].raw is None
+
+    uncited = [paper("1", year=2026, citations=0), paper("2", year=2023, citations=0)]
+    readings = RecencyVelocitySignalProvider().compute(uncited, (), reference_year=YEAR)
+    assert [readings[i].normalized for i in "12"] == pytest.approx([0.3, 0.15])
+
+
+def test_archetypes_prefer_the_best_known_tag_or_abstain() -> None:
+    papers = [
+        paper("1", tags=("opinion", "survey")),
+        paper("2", tags=("non_research", "from_a_later_taxonomy")),
+        paper("3", tags=("from_a_later_taxonomy",)),
+        paper("4", tags=()),
+        paper("5", tags=None),
+        paper("6", unsure=True),
+    ]
+    readings = ArchetypeBoostSignalProvider().compute(papers, (), reference_year=YEAR)
+    assert [readings[i].normalized for i in "123456"] == [1.0, 0.05, None, None, None, None]
+    # An override leaves the other preferences alone.
+    custom = ArchetypeBoostSignalProvider({"survey": 0.1})
+    assert custom.compute(papers, (), reference_year=YEAR)["1"].normalized == 0.35
+
+
+def test_pagerank_and_hits_on_a_star() -> None:
+    leaves = ["2", "3", "4", "5"]
+    edges = [(leaf, "1") for leaf in leaves]
+    ranks = pagerank(["1", *leaves], edges)
+    # The hub is dangling: hub = leaf * (1 + 4d) and hub + 4 * leaf = 1.
+    leaf = 1 / (5 + 4 * 0.85)
+    assert ranks == pytest.approx({"1": leaf * (1 + 4 * 0.85), **dict.fromkeys(leaves, leaf)})
+    hubs, authorities = hits(["1", *leaves], edges)
+    assert authorities == {"1": 1, **dict.fromkeys(leaves, 0)}
+    assert hubs == {"1": 0, **dict.fromkeys(leaves, 0.25)}
+
+
+def test_pagerank_and_hits_on_a_dag() -> None:
+    # 3 cites 1 and 2, and 4 cites 2.
+    edges = [("3", "1"), ("3", "2"), ("4", "2")]
+    d = 0.85
+    base = 1 / (4 + 2 * d)
+    expected = {"1": base * (1 + d / 2), "2": base * (1 + 3 * d / 2), "3": base, "4": base}
+    assert sum(expected.values()) == pytest.approx(1)
+    assert pagerank("1234", edges) == pytest.approx(expected)
+    # The authorities are the leading eigenvector (1, phi) of [[1, 1], [1, 2]].
+    phi = (1 + math.sqrt(5)) / 2
+    hubs, authorities = hits("1234", edges)
+    assert authorities == pytest.approx({"1": 1 / (1 + phi), "2": phi / (1 + phi), "3": 0, "4": 0})
+    assert hubs["3"] / hubs["4"] == pytest.approx(phi)
+
+
+def test_pagerank_and_hits_on_a_cycle_and_without_edges() -> None:
+    third = dict.fromkeys("123", 1 / 3)
+    assert pagerank("123", CYCLE) == pytest.approx(third)
+    assert hits("123", CYCLE) == (pytest.approx(third), pytest.approx(third))
+    assert pagerank("123", []) == pytest.approx(third)
+    assert hits("123", []) == (dict.fromkeys("123", 0), dict.fromkeys("123", 0))
+    assert pagerank([], []) == {} and hits([], []) == ({}, {})
+
+
+def test_graph_authority_sees_only_the_subgraph() -> None:
+    provider = GraphAuthoritySignalProvider()
+    papers = [paper(i) for i in "1234"]
+    outside: list[CitationEdge] = [("1", "1"), ("1", "99"), ("99", "2")]
+    readings = provider.compute(papers, outside, reference_year=YEAR)
+    assert not any(reading.available for reading in readings.values())
+
+    edges: list[CitationEdge] = [("2", "1"), ("3", "1"), ("3", "2")]
+    readings = provider.compute(papers, edges, reference_year=YEAR)
+    assert readings["1"].normalized == 1
+    assert "cited by 2 of 3 other papers" in readings["1"].explanation
+    # A repeated edge and the input order change nothing.
+    again = provider.compute(papers[::-1], [*edges[::-1], *outside, edges[0]], reference_year=YEAR)
+    assert again == readings
+
+    hubs = GraphAuthoritySignalProvider(pagerank_weight=0, authority_weight=0, hub_weight=1)
+    assert hubs.compute(papers, edges, reference_year=YEAR)["3"].normalized == 1
+
+
+# Scorer
+
+
+@pytest.mark.parametrize("preset", PRESETS)
+def test_invariants_hold_with_random_gaps(preset: PresetName) -> None:
+    for seed in range(20):
+        papers, edges = random_graph(seed)
+        results = OKScorer().score_subgraph(papers, edges, preset=preset, reference_year=YEAR)
+        assert len(results) == len(papers)
+        for result in results:
+            check_invariants(result)
+            assert result.preset == preset
+        keys = [(-result.total, result.corpusid) for result in results]
+        assert keys == sorted(keys)
+        shuffled = OKScorer().score_subgraph(
+            papers[::-1], edges[::-1], preset=preset, reference_year=YEAR
+        )
+        assert shuffled == results
+
+
+@pytest.mark.parametrize(("tags", "unsure"), [(None, False), (("non_research",), True)])
+def test_missing_archetypes_redistribute_their_weight(
+    tags: tuple[str, ...] | None, unsure: bool
+) -> None:
+    papers = [paper("1", tags=tags, unsure=unsure), paper("2")]
+    result = next(
+        r
+        for r in OKScorer().score_subgraph(papers, [("2", "1")], reference_year=YEAR)
+        if r.corpusid == "1"
+    )
+    check_invariants(result)
+    assert result.missing_signals == ("archetype_boost",)
+    assert [part.effective_weight for part in result.breakdown] == pytest.approx(
+        [0.4 / 0.9, 0.25 / 0.9, 0.25 / 0.9, 0]
+    )
+    explanation = result.breakdown[-1].explanation
+    assert explanation.endswith("; weight redistributed")
+    if tags is None:
+        assert explanation == "Archetype signal not loaded; weight redistributed"
+
+
+def test_absent_embeddings_leave_the_other_signals_alone() -> None:
+    papers = [paper("1", bm25=9, cosine=None), paper("2", bm25=1, cosine=None)]
+    first, second = OKScorer().score_subgraph(papers, CYCLE, reference_year=YEAR)
+    assert (first.corpusid, first.missing_signals, second.missing_signals) == ("1", (), ())
+
+
+def test_a_paper_without_signals_scores_zero() -> None:
+    papers = [PaperSignalInput(corpusid="1"), PaperSignalInput(corpusid="2")]
+    for result in OKScorer().score_subgraph(papers, [], reference_year=YEAR):
+        check_invariants(result)
+        assert result.total == result.display_score == 0
+        assert result.active_signals == () and result.missing_signals == SIGNALS
+        assert not any("redistributed" in part.explanation for part in result.breakdown)
+    assert OKScorer().score_subgraph([], []) == []
+
+
+def test_a_paper_without_any_weighted_signal_falls_back() -> None:
+    papers = [PaperSignalInput(corpusid="1", semantic_cosine=0.0)]
+    weights = ScoreWeights(archetype_boost=1)
+    (result,) = OKScorer().score_subgraph(papers, [], custom_weights=weights, reference_year=YEAR)
+    check_invariants(result)
+    assert (result.preset, result.total) == ("custom", 0.5)
+    assert result.breakdown[0].explanation.endswith("no weighted signal is available")
+
+
+def test_presets_and_sliders_move_the_expected_papers() -> None:
+    papers = [
+        paper("1", year=2025, citations=60),  # rising
+        paper("2", year=2005, citations=60),  # stagnant
+        paper("3", year=2005, citations=60),  # the foundation all others cite
+        paper("4", year=2015, citations=60),
+        paper("5", year=2015, citations=60),
+    ]
+    edges = [(str(i), "3") for i in (1, 2, 4, 5)]
+
+    def order(preset: PresetName) -> list[str]:
+        results = OKScorer().score_subgraph(papers, edges, preset=preset, reference_year=YEAR)
+        return [result.corpusid for result in results]
+
+    assert order("foundational")[0] == "3"
+    assert order("recent_rising")[0] == "1"
+    assert order("recent_rising").index("1") < order("recent_rising").index("2")
+
+
+@pytest.mark.parametrize("signal", SIGNALS)
+def test_raising_a_slider_never_reverses_a_lead_in_that_signal(signal: SignalName) -> None:
+    papers, edges = random_graph(7)
+    papers = [
+        paper(p.corpusid, year=p.year or 2000, citations=p.citation_count or 0, bm25=float(i))
+        for i, p in enumerate(papers)
+    ]
+    signal_values: dict[str, float] = {}
+    places: list[dict[str, int]] = []
+    for weight in (0.0, 0.1, 0.5, 2.0, 50.0):
+        weights = ScoreWeights(**{**PRESETS["balanced"].requested(), signal: weight})
+        results = OKScorer().score_subgraph(
+            papers, edges, custom_weights=weights, reference_year=YEAR
+        )
+        places.append({result.corpusid: i for i, result in enumerate(results)})
+        for result in results:
+            value = next(p.normalized_value for p in result.breakdown if p.signal == signal)
+            assert value is not None
+            signal_values[result.corpusid] = value
+    for before, after in pairwise(places):
+        for a, a_value in signal_values.items():
+            for b, b_value in signal_values.items():
+                if a_value > b_value and before[a] < before[b]:
+                    assert after[a] < after[b]
+
+
+def test_providers_can_be_swapped() -> None:
+    class Fixed:
+        def compute(
+            self,
+            papers: Sequence[PaperSignalInput],
+            edges: Sequence[CitationEdge],
+            *,
+            reference_year: int,
+        ) -> Mapping[str, SignalReading]:
+            reading = SignalReading(available=True, raw=7.0, normalized=1.0, explanation="Fixed")
+            return {p.corpusid: reading for p in papers if p.corpusid != "9"}
+
+    off = NullSignalProvider()
+    scorer = OKScorer(
+        {
+            "relevance": Fixed(),
+            "recency_velocity": off,
+            "graph_authority": off,
+            "archetype_boost": off,
+        }
+    )
+    (result,) = scorer.score_subgraph([paper("1")], [])
+    check_invariants(result)
+    assert (result.total, result.active_signals) == (1, ("relevance",))
+    with pytest.raises(ValueError, match="relevance provider skipped 1 papers"):
+        scorer.score_subgraph([paper("9")], [])
+
+
+def test_scorer_rejects_ambiguous_requests() -> None:
+    with pytest.raises(ValueError, match="duplicate paper"):
+        OKScorer().score_subgraph([paper("1"), paper("1")], [])
+    with pytest.raises(ValueError, match="custom_weights"):
+        OKScorer().score_subgraph([paper("1")], [], preset="custom")
+
+
+# Ablation
+
+
+def test_metrics_match_the_validation_script() -> None:
+    # The example of Validation/metrics.py: 4 relevant works, 2 of them found.
+    grades = {str(i): int(i < 4) for i in range(12)}
+    ideal = 1 + 1 / math.log2(3) + 1 / 2 + 1 / math.log2(5)
+    metrics = ranking_metrics(["0", "1", "4"], grades)
+    assert metrics.ndcg_at_10 == metrics.ndcg_at_20 == pytest.approx((1 + 1 / math.log2(3)) / ideal)
+    assert (metrics.precision_at_10, metrics.recall_at_50, metrics.mrr) == (0.2, 0.5, 1)
+    assert ranking_metrics([str(i) for i in range(10)], grades).ndcg_at_10 == 1
+
+
+def test_metrics_use_graded_gains_and_cutoffs() -> None:
+    # Gains 0, 7 and 1 at ranks 1 to 3, against the ideal 7, 1, 0.
+    metrics = ranking_metrics(["1", "2", "3"], {"1": 0, "2": 3, "3": 1})
+    assert metrics.ndcg_at_10 == pytest.approx((7 / math.log2(3) + 1 / 2) / (7 + 1 / math.log2(3)))
+    assert metrics.mrr == 0.5
+    # One relevant paper, at rank 11.
+    ranking = [str(i) for i in range(1, 61)]
+    metrics = ranking_metrics(ranking, {**dict.fromkeys(ranking, 0), "11": 2})
+    assert metrics.ndcg_at_10 == metrics.precision_at_10 == 0
+    assert metrics.ndcg_at_20 == pytest.approx(1 / math.log2(12))
+    assert (metrics.recall_at_50, metrics.mrr) == (1, 1 / 11)
+    # At rank 51 it is too late for recall.
+    metrics = ranking_metrics(ranking, {**dict.fromkeys(ranking, 0), "51": 2})
+    assert metrics.recall_at_50 == 0
+
+
+@pytest.mark.parametrize(
+    ("ordered", "grades"),
+    [(["1", "1"], {"1": 1}), (["2"], {"1": 1}), (["1"], {"1": 0}), (["1"], {"1": 4})],
+)
+def test_metrics_reject_unusable_judgments(ordered: list[str], grades: dict[str, int]) -> None:
+    with pytest.raises(ValueError):
+        ranking_metrics(ordered, grades)
+
+
+def test_rank_correlation() -> None:
+    assert rank_correlation("1234", "1234") == (1, 1)
+    assert rank_correlation("4321", "1234") == (-1, -1)
+    # One discordant pair of six, and two papers off by one.
+    assert rank_correlation("2134", "1234") == pytest.approx((1 - 2 / 6, 1 - 6 * 2 / 60))
+    assert rank_correlation("1", "1") == (None, None)
+    with pytest.raises(ValueError):
+        rank_correlation("12", "13")
+
+
+def test_default_ablation_covers_presets_signals_and_baselines() -> None:
+    papers, edges = random_graph(3)
+    judgments = {p.corpusid: i % 4 for i, p in enumerate(papers)}
+    report = run_ablation(papers, edges, judgments, reference_year=YEAR)
+    assert [row.name for row in report.rows] == [
+        *PRESETS,
+        *(f"balanced without {signal}" for signal in SIGNALS),
+        "citation count only",
+        "BM25 only",
+    ]
+    assert (report.baseline, report.rows[0].kendall_tau) == ("balanced", 1)
+    # Replayed readings give the ranking of a direct call.
+    for row, weights in zip(report.rows, PRESETS.values(), strict=False):
+        results = OKScorer().score_subgraph(
+            papers, edges, custom_weights=weights, reference_year=YEAR
+        )
+        assert row.top_10 == tuple(result.corpusid for result in results[:10])
+    assert type(report).model_validate_json(report.model_dump_json()) == report
+
+
+def test_ablation_exposes_popularity_bias() -> None:
+    papers = [
+        *(paper(str(i), year=1990, citations=1000 * i, bm25=1) for i in range(1, 11)),
+        *(paper(str(i), year=2025, citations=i, bm25=i) for i in range(11, 21)),
+    ]
+    judgments = {p.corpusid: 3 if p.year == 2025 else 0 for p in papers}
+    judgments["99"] = 0
+    configs = [
+        AblationConfig(name="cited | most", ranking="citation_count"),
+        AblationConfig(name="text", ranking="bm25_score"),
+    ]
+    report = run_ablation(papers, [], judgments, configs, reference_year=YEAR)
+    popular, text = report.rows
+    assert (popular.recent_share_at_10, popular.metrics.ndcg_at_10) == (0, 0)
+    assert (text.recent_share_at_10, text.metrics.ndcg_at_10) == (1, 1)
+    assert popular.metrics.mrr == pytest.approx(1 / 11)
+    table = format_markdown(report).splitlines()
+    assert table[2].startswith("| cited \\| most (baseline) | 0.000 |")
+    assert table[3].startswith("| text | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |")
+    assert {line.replace("\\|", "").count("|") for line in table[:4]} == {10}
+
+
+def test_an_excluded_signal_never_ranks_a_paper() -> None:
+    papers = [paper("1", bm25=None, cosine=None, citations=10**6), paper("2", bm25=1, cosine=None)]
+    config = AblationConfig(name="relevance", ranking=ScoreWeights(relevance=1))
+    report = run_ablation(papers, [], {"1": 0, "2": 1}, [config], reference_year=YEAR)
+    assert report.rows[0].top_10 == ("2", "1")
+
+
+def test_ablation_needs_judgments_only_for_the_top_50() -> None:
+    papers = [paper(str(i), bm25=100 - i) for i in range(1, 61)]
+    configs = [AblationConfig(name="text", ranking="bm25_score")]
+    judgments = {str(i): 1 for i in range(1, 51)}
+    report = run_ablation(papers, [], judgments, configs, reference_year=YEAR)
+    assert (report.papers, report.rows[0].metrics.recall_at_50) == (60, 1)
+    del judgments["50"]
+    with pytest.raises(ValueError, match="judge these ranked papers first: 50$"):
+        run_ablation(papers, [], judgments, configs, reference_year=YEAR)
+
+
+def test_ablation_rejects_unclear_configurations() -> None:
+    config = default_ablations()[0]
+    with pytest.raises(ValueError, match="distinct names"):
+        run_ablation([paper("1")], [], {"1": 1}, [config, config], reference_year=YEAR)
+    with pytest.raises(ValueError, match="no configuration is named"):
+        run_ablation([paper("1")], [], {"1": 1}, [config], reference_year=YEAR, baseline="x")
