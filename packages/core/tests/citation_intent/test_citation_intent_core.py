@@ -99,6 +99,19 @@ def test_calibrator_checksum_verification_and_tamper_rejection() -> None:
     with pytest.raises(PackageInvalid, match="checksum mismatch"):
         verify_calibrator_dict(tampered)
 
+    # Non-finite string ("NaN" / "Infinity") must fail validation even with a matching checksum.
+    for field_name, bad_val in [("a", "NaN"), ("b", "Infinity")]:
+        bad_payload = {**raw}
+        bad_payload.pop("sha256")
+        bad_payload[field_name] = [bad_val] + [1.0] * (len(ROLES_7) - 1)
+        bad_sha = hashlib.sha256(
+            json.dumps(bad_payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode(
+                "utf-8"
+            )
+        ).hexdigest()
+        with pytest.raises(ValidationError):
+            verify_calibrator_dict({**bad_payload, "sha256": bad_sha})
+
 
 def test_manifest_requires_background_first_and_ignores_extra_meta_keys() -> None:
     cal = verify_calibrator_dict(_make_calibrator_dict())
@@ -126,6 +139,21 @@ def test_manifest_requires_background_first_and_ignores_extra_meta_keys() -> Non
             arch="multi_target",
             taxonomy="7class",
             roles=("U", "B", "M", "E", "S", "D", "F"),
+            max_len=512,
+            dtype="float32",
+            deterministic=True,
+            decode_rule=DecodeRule(threshold=0.5),
+            calibrator=CalibratorMeta(kind="platt_per_class", sha256=cal.sha256),
+            files={},
+        )
+
+    with pytest.raises(ValidationError, match="unique"):
+        PackageManifest(
+            format=PACKAGE_FORMAT,
+            model_version="v-test",
+            arch="multi_target",
+            taxonomy="7class",
+            roles=("B", "U", "U", "E", "S", "D", "F"),
             max_len=512,
             dtype="float32",
             deterministic=True,
@@ -284,6 +312,52 @@ async def test_float_nan_overflow_and_mixed_ids_roundtrip(tmp_path: Path) -> Non
     assert rows[0]["citing_id"] == 12345678
     assert rows[1]["citing_id"] is None
     assert rows[1]["edge_id"] == str(2**65)
+
+
+async def test_missing_context_columns_and_large_integer_offsets(tmp_path: Path) -> None:
+    # Entire context field missing must yield context_unavailable, not raise ValueError.
+    no_text = records_to_mentions([{"citing_id": 1, "cited_id": 2, "char_start": 0, "char_end": 3}])
+    no_offsets = records_to_mentions([{"citing_id": 1, "cited_id": 3, "text": "Use [1]."}])
+    # Exact int64 offsets beyond float precision stay exact; >int64 offsets coerce to -1.
+    big_offsets = records_to_mentions(
+        [
+            {
+                "citing_id": 1,
+                "cited_id": 4,
+                "text": "Use [1].",
+                "char_start": 9007199254740993,
+                "char_end": 9223372036854775807,
+            },
+            {
+                "citing_id": 1,
+                "cited_id": 5,
+                "text": "Use [1].",
+                "char_start": 0,
+                "char_end": 10**400,
+            },
+        ]
+    )
+    assert big_offsets[0].char_start == 9007199254740993
+    assert big_offsets[0].char_end == 9223372036854775807
+    assert big_offsets[1].char_end == -1
+
+    service = CitationIntentScoringService(_FakeScorer(np.empty((0, 7), dtype=np.float32)))
+    scores, summary = await service.score_mentions(no_text + no_offsets + big_offsets)
+    assert [s.status for s in scores] == [
+        "context_unavailable",
+        "context_unavailable",
+        "invalid_span",
+        "invalid_span",
+    ]
+    assert all(s.edge_weight_hint == 1.0 for s in scores)
+    assert summary.status == {"context_unavailable": 2, "invalid_span": 2}
+
+    out_pq = tmp_path / "edge_cases.parquet"
+    write_scores_file(out_pq, scores, ROLES_7)
+    pq_rows = pq.read_table(out_pq).to_pylist()  # pyright: ignore[reportUnknownMemberType]
+    assert pq_rows[2]["char_start"] == 9007199254740993
+    assert pq_rows[2]["char_end"] == 9223372036854775807
+    assert pq_rows[3]["char_end"] == -1
 
 
 async def test_parquet_and_jsonl_io_roundtrip(tmp_path: Path) -> None:

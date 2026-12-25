@@ -28,7 +28,7 @@ type CalibratorKind = Literal["platt_per_class", "temperature_global", "temperat
 
 
 class DecodeRule(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="ignore")
+    model_config = ConfigDict(frozen=True, extra="ignore", allow_inf_nan=False)
 
     threshold: float = Field(gt=0.0, lt=1.0)
     applies_to: str = "calibrated probabilities"
@@ -62,7 +62,9 @@ class PackageManifest(BaseModel):
 
     @field_validator("roles")
     @classmethod
-    def _first_role_is_background(cls, roles: tuple[str, ...]) -> tuple[str, ...]:
+    def _valid_roles(cls, roles: tuple[str, ...]) -> tuple[str, ...]:
+        if len(set(roles)) != len(roles):
+            raise ValueError(f"roles must be unique, got duplicates in {roles!r}")
         if roles[0] not in ("B", "BG", "background"):
             raise ValueError(
                 f"roles[0] must be background ('B', 'BG' or 'background'), got {roles[0]!r}"
@@ -73,7 +75,7 @@ class PackageManifest(BaseModel):
 class CalibratorParams(BaseModel):
     """Post-hoc affine logit calibrator verified by its canonical JSON sha256."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     kind: CalibratorKind
     labels: tuple[str, ...] = Field(min_length=2)

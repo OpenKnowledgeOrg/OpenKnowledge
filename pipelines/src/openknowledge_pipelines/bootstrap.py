@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from importlib.metadata import version
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 from openknowledge_adapters import batch, clickhouse, gcs, openalex, opensearch, semantic_scholar
 from openknowledge_adapters.clickhouse.embedding_index import write_index
@@ -63,6 +63,7 @@ from openknowledge_core.search.commands import IndexPapersResult
 from openknowledge_pipelines.settings import (
     BatchJobSettings,
     BatchSettings,
+    CitationIntentSettings,
     ClickHouseSettings,
     CommonSettings,
     DetectBatchSettings,
@@ -780,18 +781,21 @@ async def open_input_cleanup(settings: CommonSettings) -> AsyncGenerator[InputCl
         yield InputCleanup(store)
 
 
+_ENCODER_MODULES: frozenset[str] = frozenset({"torch", "transformers", "safetensors", "tokenizers"})
+
+
 @asynccontextmanager
 async def open_citation_intent_scorer(
+    settings: CitationIntentSettings,
     package_dir: Path,
-    *,
-    device: Literal["auto", "cuda", "mps", "cpu"] = "auto",
-    batch_size: int = 32,
-    require_gpu: bool = False,
 ) -> AsyncGenerator[CitationIntentScoringService, None]:
     # Imported here: only the encoder extra installs torch, so the control VM never loads it.
     try:
         from openknowledge_adapters import citation_intent
     except ModuleNotFoundError as exc:
+        top_level = (exc.name or "").split(".", 1)[0]
+        if top_level not in _ENCODER_MODULES:
+            raise
         raise ScorerUnavailable(
             f"citation-intent scoring requires the openknowledge-adapters encoder extra "
             f"(missing {exc.name!r}; install encoder-cpu or encoder-gpu)"
@@ -799,9 +803,9 @@ async def open_citation_intent_scorer(
 
     config = citation_intent.CitationIntentAdapterConfig(
         package_dir=package_dir,
-        device=device,
-        batch_size=batch_size,
-        require_gpu=require_gpu,
+        device=settings.citation_intent_device,
+        batch_size=settings.citation_intent_batch_size,
+        require_gpu=settings.citation_intent_require_gpu,
     )
     async with citation_intent.connect(config) as scorer:
         yield CitationIntentScoringService(scorer)

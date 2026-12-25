@@ -27,6 +27,7 @@ from openknowledge_core.citation_intent import (
 )
 from openknowledge_core.citation_intent.models import CalibratorMeta
 from openknowledge_pipelines import bootstrap, cli
+from openknowledge_pipelines.settings import CitationIntentSettings
 
 
 def _fake_service() -> CitationIntentScoringService:
@@ -84,16 +85,13 @@ def test_cli_scores_flat_parquet_and_nested_jsonl(
 
     @asynccontextmanager
     async def _open_stub(
+        settings: CitationIntentSettings,
         package_dir: Path,
-        *,
-        device: str = "auto",
-        batch_size: int = 32,
-        require_gpu: bool = False,
     ) -> AsyncGenerator[CitationIntentScoringService, None]:
         assert package_dir == pkg
-        assert device == "cpu"
-        assert batch_size == 8
-        assert not require_gpu
+        assert settings.citation_intent_device == "cpu"
+        assert settings.citation_intent_batch_size == 8
+        assert not settings.citation_intent_require_gpu
         yield _fake_service()
 
     monkeypatch.setattr(bootstrap, "open_citation_intent_scorer", _open_stub)
@@ -227,3 +225,78 @@ def test_cli_reports_missing_encoder_extra_cleanly(
     assert res.exit_code != 0
     assert "encoder extra" in res.output
     assert "Traceback" not in res.output
+
+
+def test_cli_handles_missing_context_fields_and_output_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+
+    @asynccontextmanager
+    async def _open_stub(
+        settings: CitationIntentSettings,
+        package_dir: Path,
+    ) -> AsyncGenerator[CitationIntentScoringService, None]:
+        del settings, package_dir
+        yield _fake_service()
+
+    monkeypatch.setattr(bootstrap, "open_citation_intent_scorer", _open_stub)
+    runner = CliRunner()
+
+    no_ctx = tmp_path / "no_ctx.jsonl"
+    no_ctx.write_text(json.dumps({"citing_id": 1, "cited_id": 2}) + "\n", encoding="utf-8")
+    out_ok = tmp_path / "no_ctx_out.jsonl"
+    res = runner.invoke(
+        cli.main,
+        [
+            "citation-intent",
+            "score",
+            "--package",
+            str(pkg),
+            "--input",
+            str(no_ctx),
+            "--output",
+            str(out_ok),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert json.loads(res.output)["status"] == {"context_unavailable": 1}
+
+    # Output parent is an existing regular file -> OSError converted to ClickException.
+    blocking_file = tmp_path / "not_a_dir"
+    blocking_file.write_text("x", encoding="utf-8")
+    res_err = runner.invoke(
+        cli.main,
+        [
+            "citation-intent",
+            "score",
+            "--package",
+            str(pkg),
+            "--input",
+            str(no_ctx),
+            "--output",
+            str(blocking_file / "scores.jsonl"),
+        ],
+    )
+    assert res_err.exit_code != 0
+    assert "Traceback" not in res_err.output
+
+
+async def test_bootstrap_reraises_non_encoder_import_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_import = builtins.__import__
+
+    def _break_internal(name: str, *args: object, **kwargs: object) -> object:
+        if name == "openknowledge_adapters" and args and "citation_intent" in str(args):
+            raise ModuleNotFoundError(
+                "No module named 'openknowledge_adapters.citation_intent.arch'",
+                name="openknowledge_adapters.citation_intent.arch",
+            )
+        return real_import(name, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(builtins, "__import__", _break_internal)
+    with pytest.raises(ModuleNotFoundError, match="citation_intent.arch"):
+        async with bootstrap.open_citation_intent_scorer(CitationIntentSettings(), tmp_path):
+            pass

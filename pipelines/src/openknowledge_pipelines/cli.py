@@ -61,6 +61,7 @@ from openknowledge_pipelines import bootstrap
 from openknowledge_pipelines.settings import (
     BatchJobSettings,
     BatchSettings,
+    CitationIntentSettings,
     ClickHouseSettings,
     CommonSettings,
     DetectBatchSettings,
@@ -1668,30 +1669,39 @@ def score_citation_intent(
     batch_size: int,
 ) -> None:
     from openknowledge_core.citation_intent import (
+        ScoreCitationIntentFile,
+        ScoreCitationIntentResult,
         file_kind,
         read_mentions_file,
         write_scores_file,
     )
 
-    if input_path.resolve() == output_path.resolve():
-        raise click.ClickException("--output must not overwrite --input")
     try:
-        file_kind(output_path)
-        mentions = read_mentions_file(input_path)
-    except (ValueError, FileNotFoundError) as exc:
+        command = ScoreCitationIntentFile(
+            package_dir=package_dir,
+            input_path=input_path,
+            output_path=output_path,
+            device=device,
+            batch_size=batch_size,
+        )
+        settings = CitationIntentSettings(
+            citation_intent_device=command.device,
+            citation_intent_batch_size=command.batch_size,
+        )
+        file_kind(command.output_path)
+        mentions = read_mentions_file(command.input_path)
+    except (ValueError, OSError) as exc:
         raise click.ClickException(str(exc)) from None
 
-    async def run() -> dict[str, Any]:
-        async with bootstrap.open_citation_intent_scorer(
-            package_dir, device=device, batch_size=batch_size
-        ) as service:
+    async def run() -> ScoreCitationIntentResult:
+        async with bootstrap.open_citation_intent_scorer(settings, command.package_dir) as service:
             scores, summary = await service.score_mentions(mentions)
             roles = await service.package_roles()
-            write_scores_file(output_path, scores, roles)
-            return {"output": str(output_path), **summary.model_dump(mode="json")}
+            write_scores_file(command.output_path, scores, roles)
+            return ScoreCitationIntentResult.from_summary(command.output_path, summary)
 
     try:
-        payload = asyncio.run(run())
-    except (IngestionError, ValueError, FileNotFoundError) as exc:
+        result = asyncio.run(run())
+    except (IngestionError, ValueError, OSError) as exc:
         raise click.ClickException(str(exc)) from None
-    click.echo(json.dumps(payload))
+    click.echo(result.model_dump_json())

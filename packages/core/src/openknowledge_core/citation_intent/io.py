@@ -57,33 +57,43 @@ def _coerce_id(value: object) -> str | int | None:
 
 
 def _coerce_offset(value: object) -> int | None:
-    """Integer offset, None if missing/NaN, -1 if non-integer so validation marks invalid_span."""
-    if value is None or value != value:
+    """Integer offset, None if missing/NaN, -1 if non-integer or out of int64 range."""
+    if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool):
         return -1
-    fval = float(value)
-    if not fval.is_integer():
-        return -1
-    return int(fval)
+    if isinstance(value, int):
+        return value if INT64_MIN <= value <= INT64_MAX else -1
+    if isinstance(value, float):
+        if math.isnan(value):
+            return None
+        if not math.isfinite(value) or not value.is_integer():
+            return -1
+        ival = int(value)
+        return ival if INT64_MIN <= ival <= INT64_MAX else -1
+    return -1
 
 
 def records_to_mentions(records: Sequence[Mapping[str, Any]]) -> list[CitationMentionInput]:
-    """Convert nested or flat records into flat ``CitationMentionInput`` items."""
+    """Convert nested or flat records into flat ``CitationMentionInput`` items.
+
+    Records omitting text or offset fields are kept with ``None`` values so the scoring service
+    returns ``context_unavailable`` rows with ``edge_weight_hint=1.0`` rather than aborting.
+    """
     edges: list[tuple[int, Mapping[str, Any], Mapping[str, Any]]] = []
     for rec_idx, record in enumerate(records):
         if "citations" in record:
-            raw_cites = cast(Sequence[Mapping[str, Any]], record.get("citations") or [])
-            for cite in raw_cites:
-                edges.append((rec_idx, record, cite))
+            raw_cites: object = record.get("citations")
+            if raw_cites is None:
+                continue
+            if not isinstance(raw_cites, Sequence) or isinstance(raw_cites, (str, bytes)):
+                raise ValueError(f"Record {rec_idx} 'citations' must be a list of objects")
+            for cite in cast(Sequence[object], raw_cites):
+                if not isinstance(cite, Mapping):
+                    raise ValueError(f"Record {rec_idx} contains a non-object citation entry")
+                edges.append((rec_idx, record, cast(Mapping[str, Any], cite)))
         else:
             edges.append((rec_idx, record, record))
-
-    if records and not any(k in r for r in records for k in TEXT_FIELDS):
-        raise ValueError(f"No record has a {' or '.join(TEXT_FIELDS)} field")
-    for name in ("char_start", "char_end"):
-        if edges and not any(name in cite for _, _, cite in edges):
-            raise ValueError(f"No citation has a {name} field")
 
     mentions: list[CitationMentionInput] = []
     for rec_idx, record, cite in edges:
@@ -122,13 +132,17 @@ def read_mentions_file(path: Path) -> list[CitationMentionInput]:
             for line_no, line in enumerate(source, 1):
                 if line.strip():
                     try:
-                        records.append(json.loads(line))
+                        parsed: object = json.loads(line)
                     except json.JSONDecodeError as exc:
                         raise ValueError(f"{path}, line {line_no}: {exc}") from None
+                    if not isinstance(parsed, dict):
+                        raise ValueError(f"{path}, line {line_no}: expected a JSON object")
+                    records.append(cast(dict[str, Any], parsed))
     return records_to_mentions(records)
 
 
 def _id_array(values: Sequence[str | int | None]) -> pa.Array[Any]:
+    """Arrow ID column: int64 when all non-null values fit int64, else string (including mixed)."""
     non_null = [v for v in values if v is not None]
     if not non_null:
         return pa.array([None] * len(values), type=pa.string())

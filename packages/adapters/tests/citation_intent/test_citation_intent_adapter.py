@@ -12,6 +12,7 @@ from safetensors.torch import save_file  # pyright: ignore[reportUnknownVariable
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
+from tokenizers.processors import TemplateProcessing
 from transformers import AutoModel, BertConfig, PreTrainedTokenizerFast
 
 from openknowledge_adapters.citation_intent import (
@@ -51,7 +52,11 @@ def _sha256(path: Path) -> str:
 
 
 def _build_synthetic_package(
-    pkg_dir: Path, *, arch: ArchKind = "multi_target", max_len: int = 32
+    pkg_dir: Path,
+    *,
+    arch: ArchKind = "multi_target",
+    max_len: int = 32,
+    with_special_tokens: bool = False,
 ) -> Path:
     pkg_dir.mkdir(parents=True, exist_ok=True)
     vocab = {
@@ -73,6 +78,11 @@ def _build_synthetic_package(
     }
     tok_backend = Tokenizer(WordLevel(vocab=vocab, unk_token="[UNK]"))
     tok_backend.pre_tokenizer = Whitespace()
+    if with_special_tokens:
+        tok_backend.post_processor = TemplateProcessing(  # pyright: ignore[reportAttributeAccessIssue]
+            single="[CLS] $A [SEP]",
+            special_tokens=[("[CLS]", 2), ("[SEP]", 3)],
+        )
     fast_tok = PreTrainedTokenizerFast(
         tokenizer_object=tok_backend,
         unk_token="[UNK]",
@@ -212,6 +222,39 @@ async def test_overlong_context_is_isolated_by_bisection(tmp_path: Path) -> None
     assert summary.status == {"ok": 1, "context_too_long": 1}
 
 
+async def test_exact_fit_with_special_tokens_is_not_truncated(tmp_path: Path) -> None:
+    # 6 content tokens + [CLS] + [SEP] == max_len=8; trailing [SEP] has offset (0, 0).
+    pkg = _build_synthetic_package(
+        tmp_path / "pkg_special", arch="multi_target", max_len=8, with_special_tokens=True
+    )
+    exact_fit = "we use method and compare cite1"
+    overflow = "we use method and compare with cite2"
+    mentions = [
+        CitationMentionInput(
+            citing_id=1,
+            cited_id=10,
+            text=exact_fit,
+            char_start=exact_fit.index("cite1"),
+            char_end=exact_fit.index("cite1") + 5,
+        ),
+        CitationMentionInput(
+            citing_id=2,
+            cited_id=11,
+            text=overflow,
+            char_start=overflow.index("cite2"),
+            char_end=overflow.index("cite2") + 5,
+        ),
+    ]
+    async with connect(
+        CitationIntentAdapterConfig(package_dir=pkg, device="cpu", batch_size=4)
+    ) as scorer:
+        rows, summary = await CitationIntentScoringService(scorer).score_mentions(mentions)
+
+    assert rows[0].status == "ok"
+    assert rows[1].status == "context_too_long"
+    assert summary.status == {"ok": 1, "context_too_long": 1}
+
+
 def test_package_integrity_and_device_guards(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -279,7 +322,28 @@ def test_package_integrity_and_device_guards(
             CitationIntentAdapterConfig(package_dir=arch_pkg, device="cpu")
         )
 
-    # 7. Tampered weights fail checksum
+    # 7. Corrupt backbone_config.json or tokenizer.json with matching checksum raises PackageInvalid
+    bad_cfg_pkg = _build_synthetic_package(tmp_path / "pkg_bad_cfg")
+    (bad_cfg_pkg / "backbone_config.json").write_text("{not-json", encoding="utf-8")
+    m = json.loads((bad_cfg_pkg / "manifest.json").read_text(encoding="utf-8"))
+    m["files"]["backbone_config.json"] = _sha256(bad_cfg_pkg / "backbone_config.json")
+    (bad_cfg_pkg / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
+    with pytest.raises(PackageInvalid, match="backbone_config.json"):
+        PackagedCitationIntentScorer(
+            CitationIntentAdapterConfig(package_dir=bad_cfg_pkg, device="cpu")
+        )
+
+    bad_tok_pkg = _build_synthetic_package(tmp_path / "pkg_bad_tok")
+    (bad_tok_pkg / "tokenizer.json").write_text("{not-json", encoding="utf-8")
+    m = json.loads((bad_tok_pkg / "manifest.json").read_text(encoding="utf-8"))
+    m["files"]["tokenizer.json"] = _sha256(bad_tok_pkg / "tokenizer.json")
+    (bad_tok_pkg / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
+    with pytest.raises(PackageInvalid, match="tokenizer"):
+        PackagedCitationIntentScorer(
+            CitationIntentAdapterConfig(package_dir=bad_tok_pkg, device="cpu")
+        )
+
+    # 8. Tampered weights fail checksum
     weights_path = pkg / "model.safetensors"
     weights_path.write_bytes(weights_path.read_bytes() + b"\x00")
     with pytest.raises(PackageInvalid, match="does not match its checksum"):

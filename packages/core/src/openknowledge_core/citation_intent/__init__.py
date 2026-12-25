@@ -7,6 +7,10 @@ from openknowledge_core.citation_intent.calibration import (
     project_7_to_4,
     verify_calibrator_dict,
 )
+from openknowledge_core.citation_intent.commands import (
+    ScoreCitationIntentFile,
+    ScoreCitationIntentResult,
+)
 from openknowledge_core.citation_intent.errors import (
     CitationIntentError,
     PackageInvalid,
@@ -54,6 +58,8 @@ __all__ = [
     "ROLES_7",
     "Role4",
     "Role7",
+    "ScoreCitationIntentFile",
+    "ScoreCitationIntentResult",
     "ScoreStatus",
     "ScorerUnavailable",
     "ScoringSummary",

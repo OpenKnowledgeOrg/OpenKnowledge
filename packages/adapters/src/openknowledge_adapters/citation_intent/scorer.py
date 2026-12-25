@@ -145,18 +145,21 @@ class PackagedCitationIntentScorer:
         self._device = _resolve_device(config.device, require_gpu=config.require_gpu)
         self._manifest, self._calibrator = _load_and_verify_package(config.package_dir)
 
-        backbone_config = cast(
-            Any,
-            AutoConfig.from_pretrained(  # pyright: ignore[reportUnknownMemberType]
-                config.package_dir / "backbone_config.json", local_files_only=True
-            ),
-        )
-        backbone = cast(
-            Any,
-            AutoModel.from_config(  # pyright: ignore[reportUnknownMemberType]
-                backbone_config, dtype=torch.float32
-            ),
-        )
+        try:
+            backbone_config = cast(
+                Any,
+                AutoConfig.from_pretrained(  # pyright: ignore[reportUnknownMemberType]
+                    config.package_dir / "backbone_config.json", local_files_only=True
+                ),
+            )
+            backbone = cast(
+                Any,
+                AutoModel.from_config(  # pyright: ignore[reportUnknownMemberType]
+                    backbone_config, dtype=torch.float32
+                ),
+            )
+        except (OSError, ValueError, KeyError, RuntimeError) as exc:
+            raise PackageInvalid(f"could not load backbone_config.json: {exc}") from None
         model: CitationEncoder = build_architecture(
             self._manifest.arch, backbone, len(self._manifest.roles)
         )
@@ -175,9 +178,14 @@ class PackagedCitationIntentScorer:
                 f"model.safetensors does not match declared arch {self._manifest.arch!r}: {exc}"
             ) from None
         self._model = model.to(self._device).eval()
-        self._tokenizer: Any = AutoTokenizer.from_pretrained(  # pyright: ignore[reportUnknownMemberType]
-            config.package_dir, local_files_only=True
-        )
+        try:
+            self._tokenizer: Any = AutoTokenizer.from_pretrained(  # pyright: ignore[reportUnknownMemberType]
+                config.package_dir, local_files_only=True
+            )
+        except (OSError, ValueError, KeyError, RuntimeError) as exc:
+            raise PackageInvalid(
+                f"could not load tokenizer from {config.package_dir}: {exc}"
+            ) from None
         logging.getLogger("transformers.tokenization_utils_base").setLevel(logging.ERROR)
 
     async def package_info(self) -> tuple[PackageManifest, CalibratorParams]:
