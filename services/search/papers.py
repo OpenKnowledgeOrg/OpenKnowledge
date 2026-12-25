@@ -10,11 +10,12 @@ from typing import Any, Self
 import httpx
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.routing import APIRoute
-from pydantic import JsonValue, SecretStr, ValidationError, model_validator
+from pydantic import Field, JsonValue, SecretStr, ValidationError, model_validator
 
 from openknowledge_contracts.api import (
     CONCURRENT_READS,
     MAX_ABSTRACT,
+    MAX_CITED_AUTHORS,
     MAX_SEARCH_BODY,
     MAX_TLDR,
     READ_SECONDS,
@@ -48,6 +49,8 @@ class Settings(CallerSettings):
     opensearch_username: str | None = None
     opensearch_password: SecretStr | None = None
     opensearch_ca_pem: SecretStr | None = None
+    # Authors of a reference in a detail or batch lookup.
+    ok_cited_authors: int = Field(default=50, ge=1, le=MAX_CITED_AUTHORS)
 
     def store_tls(self) -> ssl.SSLContext | None:
         if self.opensearch_ca_pem is None:
@@ -140,7 +143,9 @@ def routes(config: Settings) -> APIRouter:
         detail: bool = False,
         fixes: dict[str, str] | None = None,
     ) -> tuple[Reply, SearchResponse]:
-        interpretation, body = build_query(query, detail=detail, fixes=fixes)
+        interpretation, body = build_query(
+            query, detail=detail, fixes=fixes, authors=config.ok_cited_authors
+        )
         reply = await send(body, auth, deadline)
         try:
             return reply, reply.page(query, interpretation)
@@ -218,7 +223,8 @@ def routes(config: Settings) -> APIRouter:
         lookup = await read_json(request, PaperBatchRequest, limit=MAX_SEARCH_BODY)
         auth = store_auth()
         async with connected(request), slot():
-            reply = await send(build_lookup(lookup.ids), auth, request.state.deadline)
+            body = build_lookup(lookup.ids, config.ok_cited_authors)
+            reply = await send(body, auth, request.state.deadline)
         try:
             return PaperBatch(data=reply.found(lookup.ids))
         except ValidationError:

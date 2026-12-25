@@ -4,7 +4,8 @@ Build from the repository root with `docker build -f services/alpha.Dockerfile -
 or use `--target app` for the web API.
 Only grant read access to the papers alias. Use `POST /v1/papers` with a JSON search request,
 `GET /v1/papers/{id}` for details and `POST /v1/papers/batch` with `{"ids": [...]}` for up to 10
-papers with what a reference needs. Requests require service authentication. Keep
+papers with what a reference needs. A reference keeps the first `OK_CITED_AUTHORS` authors, 50 by
+default and at most 100. Requests require service authentication. Keep
 credentials separate from user sessions and never enable URL or request-body logging.
 
 ## Private search

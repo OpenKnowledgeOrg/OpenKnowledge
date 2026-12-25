@@ -144,8 +144,9 @@ class Paper(BaseModel):
 
 MAX_ABSTRACT = 65_536
 MAX_TLDR = 8_192
-# Authors of a reference, in order. Of 2,000 sampled papers, none had more than 34.
-MAX_CITED_AUTHORS = 50
+# Authors of a reference, in order. The search service sends at most OK_CITED_AUTHORS (50) of them.
+# Of 2,000 sampled papers, none had more than 34.
+MAX_CITED_AUTHORS = 100
 # Papers in one batch lookup, so that its answer stays far below 2 MiB.
 MAX_LOOKUP = 10
 

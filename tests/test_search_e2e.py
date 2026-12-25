@@ -181,7 +181,7 @@ def test_store_bounds_paper_text_before_transport(ports: dict[str, str]) -> None
         "venue": "\x02" * 600,
         "abstract": "\x03" * 2000,
         "tldr": "\x04" * 500,
-        "authors": [{"name": "A" * 300}] * 70,
+        "authors": [{"name": "A" * 300}] * 120,
         "externalids": {"DOI": "x" * 2000},
         "journal": {"name": "\x05" * 600, "volume": " ", "pages": "x" * 65},
         "publicationdate": "2026-01-02",
@@ -222,7 +222,7 @@ def test_store_bounds_paper_text_before_transport(ports: dict[str, str]) -> None
         assert paper.abstract == abstract[:599] + "…"
         assert paper.title == "sample " + "\x01" * 2040 + "…"
         assert paper.venue == "\x02" * 511 + "…"
-        assert paper.author_count == 70 and paper.authors == ["A" * 255 + "…"] * 5
+        assert paper.author_count == 120 and paper.authors == ["A" * 255 + "…"] * 5
         assert paper.ids.doi is None
     ids = [str(cid) for cid in range(42, 42 + MAX_LOOKUP)]
     payload = httpx.post(f"{url}/_search", json=build_lookup(ids)).raise_for_status().content

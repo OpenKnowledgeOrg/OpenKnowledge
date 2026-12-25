@@ -208,12 +208,17 @@ def _rescore(mode: str, query: JsonValue, *, keep: int = 1) -> JsonValue:
 
 
 def build_query(
-    request: SearchRequest, *, detail: bool = False, fixes: Mapping[str, str] | None = None
+    request: SearchRequest,
+    *,
+    detail: bool = False,
+    fixes: Mapping[str, str] | None = None,
+    authors: int = MAX_CITED_AUTHORS,
 ) -> tuple[Flow | Identifier, dict[str, JsonValue]]:
     """Build the store's search.
 
     The second search for a request gets ``fixes``, misspelled words with their likely spelling.
-    Without any it looks for similar words, which is slow on common words.
+    Without any it looks for similar words, which is slow on common words. A detail carries at
+    most ``authors`` authors for its reference.
     """
     q = request.q
     fixed = _WORD.sub(lambda m: (fixes or {}).get(m[0].lower(), m[0]), q)
@@ -305,26 +310,26 @@ def build_query(
         "size": request.limit,
         **order,
         "track_total_hits": 1000,
-        **_projection(detail=detail, citation=detail),
+        **_projection(detail=detail, citation=detail, authors=authors),
     }
 
 
-def build_lookup(ids: list[str]) -> dict[str, JsonValue]:
+def build_lookup(ids: list[str], authors: int = MAX_CITED_AUTHORS) -> dict[str, JsonValue]:
     """Find papers by corpus ID, each with what a reference needs."""
     return {
         "query": {"bool": {"filter": [{"terms": {"corpusid": list[JsonValue](ids)}}]}},
         "size": len(ids),
         "track_total_hits": True,
-        **_projection(detail=False, citation=True),
+        **_projection(detail=False, citation=True, authors=authors),
     }
 
 
-def _projection(*, detail: bool, citation: bool) -> dict[str, JsonValue]:
+def _projection(*, detail: bool, citation: bool, authors: int) -> dict[str, JsonValue]:
     params: dict[str, JsonValue] = {
         "abstract_limit": (MAX_ABSTRACT if detail else 600) + 1,
         "tldr_limit": (MAX_TLDR if detail else 400) + 1,
         "citation": citation,
-        "authors_limit": MAX_CITED_AUTHORS,
+        "authors_limit": authors,
     }
     return {
         "_source": False,

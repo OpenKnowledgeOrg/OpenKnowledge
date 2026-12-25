@@ -118,6 +118,7 @@ async def test_batch_lookup() -> None:
         body = await request.json()
         asked.append(body["query"]["bool"]["filter"][0]["terms"]["corpusid"])
         assert body["size"] == len(asked[-1]) and not body.get("sort")
+        assert body["script_fields"]["paper"]["script"]["params"]["authors_limit"] == 50
         hits = [{"fields": {"paper": [s]}, "_index": "papers-v3-test"} for s in sources]
         return {
             "timed_out": False,
