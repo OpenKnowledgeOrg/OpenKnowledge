@@ -115,7 +115,8 @@ class PaperSignalInput(Record):
     year: int | None = None
     citation_count: NonNegativeInt | None = None
     bm25_score: NonNegative | None = None
-    # Similarity to the query or to the seeds, whichever the caller ranks by.
+    # Similarity to the query or to the seeds, whichever the caller ranks by. Leave it out for a
+    # paper without a vector: 0 is a real similarity, while a BM25 score of 0 means no match.
     semantic_cosine: Cosine | None = None
     fwci: NonNegative | None = None
     # OpenAlex citation_normalized_percentile.value, a fraction. 0.94 is the 94th percentile.

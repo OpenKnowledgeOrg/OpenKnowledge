@@ -1,6 +1,7 @@
 """The four OK-Score signals. Each rates every paper of a subgraph from 0 to 1, or abstains."""
 
 import math
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -9,6 +10,8 @@ from typing import Annotated, Final, Literal, Protocol, Self
 from pydantic import Field, model_validator
 
 from services.graph.scoring.models import CitationEdge, PaperSignalInput, Record, Unit
+
+type Scaling = Literal["min_max", "rank"]
 
 ARCHETYPE_PREFERENCES: Final[Mapping[str, float]] = MappingProxyType(
     {
@@ -104,17 +107,48 @@ def _rank(scores: Mapping[str, float]) -> dict[str, float]:
     return {paper: 1 - first[score] / last if score > 0 else 0.0 for paper, score in scores.items()}
 
 
+def _compare_cosines(
+    cosines: Mapping[str, float], scaling: Scaling
+) -> dict[str, tuple[float, int]]:
+    """Each paper's scaled cosine and the percentage of the other papers it is above.
+
+    Equal cosines share their average rank. The result is empty if no two cosines differ, because
+    nothing then tells whether they are high or low for the model that made them.
+    """
+    # The last digits of a float32 dot product are noise.
+    values = {paper: round(cosine, 6) for paper, cosine in cosines.items()}
+    ordered = sorted(values.values())
+    if not ordered or ordered[0] == ordered[-1]:
+        return {}
+    low, high, others = ordered[0], ordered[-1], len(ordered) - 1
+    result: dict[str, tuple[float, int]] = {}
+    for paper, value in values.items():
+        below, equal_or_below = bisect_left(ordered, value), bisect_right(ordered, value)
+        if scaling == "rank":
+            scaled = (below + equal_or_below - 1) / 2 / others
+        else:
+            scaled = (value - low) / (high - low)
+        result[paper] = scaled, 100 * below // others
+    return result
+
+
 @dataclass(frozen=True)
 class RelevanceSignalProvider:
-    """Blends BM25, scaled within the subgraph, with semantic similarity.
+    """Blends BM25 with semantic similarity, each scaled within the subgraph.
 
-    A paper with only one of the two is rated on that one. The raw value is the BM25 score or the
-    cosine if only one was used, else the blend.
+    Embedding models differ in the cosine they give unrelated papers, often far above 0, so only
+    the comparison with the other papers counts. Cosines are ranked by default: a seed is in its
+    own subgraph with a cosine of 1, and under ``min_max`` it would squash all others.
+
+    A paper with only one of the two is rated on that one. Cosines that do not differ, or a
+    single one, are not used. The raw value is the BM25 score or the cosine if only one was used,
+    else the blend.
     """
 
     bm25_weight: float = 0.5
     semantic_weight: float = 0.5
-    bm25_scaling: Literal["min_max", "rank"] = "min_max"
+    bm25_scaling: Scaling = "min_max"
+    semantic_scaling: Scaling = "rank"
 
     def __post_init__(self) -> None:
         _check_weights(bm25_weight=self.bm25_weight, semantic_weight=self.semantic_weight)
@@ -128,29 +162,52 @@ class RelevanceSignalProvider:
     ) -> dict[str, SignalReading]:
         scores = {p.corpusid: p.bm25_score for p in papers if p.bm25_score is not None}
         scale = _min_max if self.bm25_scaling == "min_max" else _rank
-        scaled = scale(scores) if scores else {}
-        return {paper.corpusid: self._read(paper, scaled.get(paper.corpusid)) for paper in papers}
+        matches = scale(scores) if scores else {}
+        cosines = {p.corpusid: p.semantic_cosine for p in papers if p.semantic_cosine is not None}
+        similar = _compare_cosines(cosines, self.semantic_scaling)
+        return {
+            paper.corpusid: self._read(
+                paper, matches.get(paper.corpusid), similar.get(paper.corpusid)
+            )
+            for paper in papers
+        }
 
-    def _read(self, paper: PaperSignalInput, scaled: float | None) -> SignalReading:
+    def _read(
+        self, paper: PaperSignalInput, match: float | None, similar: tuple[float, int] | None
+    ) -> SignalReading:
         bm25 = paper.bm25_score if self.bm25_weight > 0 else None
         cosine = paper.semantic_cosine if self.semantic_weight > 0 else None
-        value = _blend(
-            (self.bm25_weight, scaled),
-            (self.semantic_weight, None if cosine is None else (cosine + 1) / 2),
-        )
-        if value is None:
-            return _unavailable("No text match or semantic similarity")
         parts: list[str] = []
         if bm25 is not None:
             parts.append(f"text match {bm25:.1f} (BM25)")
         if cosine is not None:
-            parts.append(f"semantic similarity {cosine:.2f}")
-        raw = value if bm25 is not None and cosine is not None else bm25
+            standing = (
+                f"above {similar[1]}% of the others"
+                if similar
+                else "no different one here to compare with"
+            )
+            parts.append(f"cosine {cosine:.2f} ({standing})")
+        value = _blend(
+            (self.bm25_weight, match), (self.semantic_weight, similar[0] if similar else None)
+        )
+        if value is None:
+            if cosine is None:
+                return _unavailable("No text match or semantic similarity")
+            return SignalReading(
+                available=False,
+                raw=cosine,
+                normalized=None,
+                explanation=f"Relevance unknown: {parts[0]}",
+            )
+        if bm25 is None:
+            raw = cosine
+        else:
+            raw = value if cosine is not None and similar else bm25
         return SignalReading(
             available=True,
-            raw=cosine if raw is None else raw,
+            raw=raw,
             normalized=value,
-            explanation=f"{_level(value)} relevance: {', '.join(parts)}",
+            explanation=f"{_level(value)} relevance among these papers: {', '.join(parts)}",
         )
 
 

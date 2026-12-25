@@ -166,7 +166,7 @@ def test_relevance_uses_what_is_there() -> None:
     readings = RelevanceSignalProvider().compute(papers, (), reference_year=YEAR)
     assert {i: r.normalized for i, r in readings.items()} == {
         "1": 0.0,
-        "2": pytest.approx(0.75),
+        "2": pytest.approx(0.5),
         "3": pytest.approx(0.25),
         "4": 1.0,
         "5": None,
@@ -191,6 +191,73 @@ def test_a_text_score_of_zero_is_no_match(scaling: Literal["min_max", "rank"]) -
     assert values(0, 0, 0, 7) == [0, 0, 0, 1]
     assert values(7) == [1]
     assert values(7, 7) == [1, 1]
+
+
+def relevance(
+    papers: list[PaperSignalInput], scaling: Literal["min_max", "rank"] = "rank"
+) -> dict[str, SignalReading]:
+    provider = RelevanceSignalProvider(semantic_scaling=scaling)
+    return provider.compute(papers, (), reference_year=YEAR)
+
+
+def test_related_papers_stand_out_from_a_high_cosine_floor() -> None:
+    # Cosines as measured with a real model: even unrelated papers have 0.63 to 0.77.
+    seed = paper("1", bm25=None, cosine=1.0)
+    related = [paper(str(10 + i), bm25=20 + i, cosine=0.80 + i / 100) for i in range(8)]
+    unrelated = [paper(str(100 + i), bm25=i % 4, cosine=0.63 + i / 100) for i in range(15)]
+    middling = paper("50", bm25=14, cosine=0.79)
+    only_cosine = paper("60", bm25=None, cosine=0.70)
+    papers = [*unrelated, only_cosine, middling, *related, seed]
+
+    readings = relevance(papers)
+    values = {i: r.normalized for i, r in readings.items() if r.normalized is not None}
+    weakest = min(values[p.corpusid] for p in [seed, *related])
+    strongest = max(values[p.corpusid] for p in [*unrelated, only_cosine])
+    assert strongest < 0.5 < values["50"] < weakest
+    # The seed takes the top rank and leaves the other papers spread out.
+    cosine_only = [p.model_copy(update={"bm25_score": None}) for p in papers]
+    spread = [r.normalized for r in relevance(cosine_only).values()]
+    assert spread[-1] == 1 and spread[-2] == pytest.approx(24 / 25)
+
+    results = OKScorer().score_subgraph(papers, [], reference_year=YEAR)
+    order = [result.corpusid for result in results]
+    assert set(order[:9]) == {p.corpusid for p in [seed, *related]}
+    assert order.index("50") < order.index("60")
+
+    assert readings["60"].raw == 0.70
+    assert readings["60"].explanation == (
+        "Low relevance among these papers: cosine 0.70 (above 28% of the others)"
+    )
+
+
+@pytest.mark.parametrize("scaling", ["min_max", "rank"])
+@pytest.mark.parametrize("cosines", [(0.7,), (0.7, 0.7, 0.7), (0.7, 0.70000001), (-0.2, -0.2)])
+def test_cosines_that_do_not_differ_say_nothing(
+    cosines: tuple[float, ...], scaling: Literal["min_max", "rank"]
+) -> None:
+    papers = [paper(str(i), bm25=None, cosine=cosine) for i, cosine in enumerate(cosines)]
+    for reading, cosine in zip(relevance(papers, scaling).values(), cosines, strict=True):
+        assert not reading.available and reading.raw == cosine
+        assert f"cosine {cosine:.2f} (no different one here" in reading.explanation
+
+    # Text matches then count alone, and the cosine neither helps nor hurts.
+    matches = [paper("8", bm25=9, cosine=cosines[0]), paper("9", bm25=3, cosine=None)]
+    readings = relevance([*papers, *matches], scaling)
+    assert (readings["8"].normalized, readings["8"].raw) == (1, 9)
+    assert readings["9"].normalized == 0
+
+
+def test_cosines_are_compared_whatever_their_sign() -> None:
+    def values(scaling: Literal["min_max", "rank"], *cosines: float | None) -> list[float | None]:
+        papers = [paper(str(i), bm25=None, cosine=cosine) for i, cosine in enumerate(cosines)]
+        return [reading.normalized for reading in relevance(papers, scaling).values()]
+
+    # A cosine of 0 is above a negative one, and a missing one is not compared.
+    assert values("rank", -0.4, 0.0, None, 0.1) == [0, 0.5, None, 1]
+    assert values("min_max", -0.4, 0.0, None, 0.1) == pytest.approx([0, 0.8, None, 1])
+    assert values("min_max", -0.4, 0.0) == values("rank", -0.4, 0.0) == [0, 1]
+    # Ties share the average rank, so a large group of equals is not all at the top.
+    assert values("rank", 0.7, 0.7, 0.7, 0.6) == pytest.approx([2 / 3, 2 / 3, 2 / 3, 0])
 
 
 def test_velocity_is_age_normalized_and_blends_openalex() -> None:
