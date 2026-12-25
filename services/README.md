@@ -247,7 +247,8 @@ them after a `429` or a lost answer.
 | Sign-in callbacks | 4 | 4 | client address |
 
 One session can cause 20 renewals at once and then 10 a minute, and apart from these 5 calls that end
-it at WorkOS. Beyond these limits a check answers `503 accounts_unavailable` instead of `429`, a
+it at WorkOS. Beyond these limits a check answers `503 accounts_unavailable` instead of `429`, except in a
+library request, which gets `429` so that the web client sends it again later. A
 logout skips WorkOS but still ends the session here, and a callback ends in
 `/?sign_in=unavailable`. Many addresses together can still keep others from signing in, which only
 limits at the public edge can prevent.

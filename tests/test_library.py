@@ -289,7 +289,7 @@ async def test_limits_hold_in_parallel(hosted: Hosted) -> None:
         assert len(await library.folders(account)) == 3
         assert await hosted.database.run("SELECT count(*) FROM app.saved_papers") == [(3,)]
         # Saving a paper again is no new paper, also when the library is full.
-        [(kept, _), *_] = await library.references(account, None) or []
+        [(kept, _), *_] = await library.references(account, None, notes=False) or []
         assert (await library.save(account, kept)).paper == kept
 
         # The same new name at once: one folder, the others are told it exists.
@@ -441,6 +441,37 @@ async def test_one_save_at_a_time_per_account(
         assert (await a.put(f"{LIBRARY}/papers/3")).status_code == 200
 
 
+async def test_a_save_that_renews_the_session_keeps_it(
+    hosted: Hosted, search: list[list[str]]
+) -> None:
+    # Tokens run out at once, so both checks of a save renew. Each refresh token works once.
+    hosted.workos.lifetime = 0
+    hosted.workos.rotates = True
+    async with person(hosted, "user_A") as a:
+        assert (await a.put(f"{LIBRARY}/papers/7")).status_code == 200
+        assert (await a.get(f"{LIBRARY}/papers")).json()["meta"]["total"] == 1
+    assert hosted.workos.calls.count("authenticate") >= 3
+
+
+async def test_a_burst_past_the_account_places_is_told_to_come_back(
+    hosted: Hosted, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = asyncio.Event()
+
+    async def held(*_: object) -> None:
+        await gate.wait()
+
+    monkeypatch.setattr(Library, "remove", held)
+    async with person(hosted, "user_A") as a:
+        # Three run and seven wait for the places of account checks.
+        burst = [asyncio.create_task(a.delete(f"{LIBRARY}/papers/{i}")) for i in range(10)]
+        await asyncio.sleep(0.2)
+        refused = await a.delete(f"{LIBRARY}/papers/99")
+        assert (refused.status_code, refused.headers["Retry-After"]) == (429, "1")
+        gate.set()
+        assert {(await deletion).status_code for deletion in burst} == {204}
+
+
 async def test_outdated_rows_stay_visible_and_deletable(
     hosted: Hosted,
     search: list[list[str]],
@@ -455,7 +486,8 @@ async def test_outdated_rows_stay_visible_and_deletable(
         await a.post(f"{LIBRARY}/folders", json=folder)
         await a.post(f"{LIBRARY}/searches", json=query)
         for change in (
-            """UPDATE app.saved_papers SET citation = '{"title": "secret"}' WHERE paper_id = '7'""",
+            """UPDATE app.saved_papers SET citation = '{"title": "secret", "authors": null}'
+            WHERE paper_id = '7'""",
             "UPDATE app.library_folders SET colour = 'teal'",
             """UPDATE app.saved_searches SET request = '{"q": "secret", "limit": 100000}'""",
         ):
@@ -465,6 +497,8 @@ async def test_outdated_rows_stay_visible_and_deletable(
             "7": (True, None),
             "8": (False, "Paper 8"),
         }
+        filtered = await a.post(f"{LIBRARY}/papers/query", json={"q": "paper"})
+        assert filtered.json()["meta"]["total"] == 1
         assert (await a.get(f"{LIBRARY}/folders")).json()["data"][0]["colour"] == "accent"
         assert (await a.get(f"{LIBRARY}/searches")).json()["data"][0]["request"] is None
         exported = await a.get(f"{LIBRARY}/export", params={"format": "csl-json"})

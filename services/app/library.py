@@ -7,6 +7,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 from openknowledge_contracts.api import CorpusId, PaperBatch, PaperBatchRequest
 from openknowledge_contracts.library import (
@@ -69,21 +70,28 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
     async def checked(request: Request, grant: Grant) -> AsyncGenerator[Account]:
         """The account, with the library's own troubles named in the log.
 
-        A full library is a warning, with its kind and account.
+        A full library is a warning, with its kind and account. Full places are a 429, so that
+        the client comes back later, where the account routes answer 503.
         """
-        async with sessions.account(request, grant) as account:
-            try:
-                yield account
-            except LibraryFull as full:
-                request.state.outcome = f"{full.kind}_full"
-                request.state.account = account.id
-                request.state.warning = True
-                raise
-            except Exception as error:
-                # An app that runs before migration 00004. The check names this code in the log.
-                if unmigrated(error):
-                    raise Problem(503, "library_not_migrated") from None
-                raise
+        try:
+            async with sessions.account(request, grant) as account:
+                try:
+                    yield account
+                except LibraryFull as full:
+                    request.state.outcome = f"{full.kind}_full"
+                    request.state.account = account.id
+                    request.state.warning = True
+                    raise
+                except Exception as error:
+                    # An app that runs before migration 00004. The check names it in the log.
+                    if unmigrated(error):
+                        raise Problem(503, "library_not_migrated") from None
+                    raise
+        except Problem as problem:
+            busy = getattr(request.state, "trouble", None) == RateLimited().code
+            if problem.code == "accounts_unavailable" and busy:
+                raise RateLimited() from None
+            raise
 
     # Accounts that are saving a paper now. One save at a time each, so that nobody fills the
     # place of paper pages that everybody shares.
@@ -141,7 +149,8 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
                 found = await search(config, request, "papers/batch", PaperBatch, lookup)
             if [paper.id for paper in found.data] != [paper_id]:
                 raise Problem(404, "paper_not_found")
-            async with checked(request, grant) as account:
+            # The first check may have renewed the session.
+            async with checked(request, sessions.latest(request, grant)) as account:
                 return await store.save(account.id, Reference.of(found.data[0]))
         finally:
             saving.discard(grant.subject)
@@ -263,14 +272,15 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
         store = opened()
         limiter.spend(grant.subject, LIBRARY)
         async with checked(request, grant) as account:
-            references = await store.references(account.id, query.folder)
+            references = await store.references(account.id, query.folder, notes=query.notes)
         if references is None:
             raise Problem(404, "folder_not_found")
         write, media_type, extension = WRITERS[query.format]
         disposition = f'attachment; filename="openknowledge-library.{extension}"'
-        entries = [Entry(reference, note if query.notes else "") for reference, note in references]
-        return Response(
-            write(entries), media_type=media_type, headers={"Content-Disposition": disposition}
-        )
+        entries = [Entry(reference, note) for reference, note in references]
+        # Thousands of entries take a while, which other requests should not wait for.
+        content = await run_in_threadpool(write, entries)
+        headers = {"Content-Disposition": disposition}
+        return Response(content, media_type=media_type, headers=headers)
 
     return router

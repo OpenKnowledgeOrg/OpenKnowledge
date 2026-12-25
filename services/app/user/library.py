@@ -48,7 +48,10 @@ _WITHIN = """
         OR p.citation ->> 'title' ILIKE :pattern ESCAPE '\\'
         OR p.note ILIKE :pattern ESCAPE '\\'
         OR EXISTS (
-            SELECT 1 FROM jsonb_array_elements_text(p.citation -> 'authors') AS a (name)
+            -- An outdated row may hold something else than a list.
+            SELECT 1 FROM jsonb_array_elements_text(CASE
+                WHEN jsonb_typeof(p.citation -> 'authors') = 'array' THEN p.citation -> 'authors'
+            END) AS a (name)
             WHERE a.name ILIKE :pattern ESCAPE '\\'
         ))
 """
@@ -283,9 +286,9 @@ class Library:
         return [paper for paper in papers if paper in found]
 
     async def references(
-        self, account: UUID, folder: UUID | None
+        self, account: UUID, folder: UUID | None, *, notes: bool
     ) -> list[tuple[Reference, str]] | None:
-        """Every saved paper with its note, oldest first, or those of one folder.
+        """Every saved paper, oldest first, or those of one folder. Notes are read only if asked.
 
         None if the folder is missing.
         """
@@ -294,7 +297,7 @@ class Library:
                 return None
             rows = await c.execute(
                 text(f"""
-                    SELECT account_id, paper_id, citation, note
+                    SELECT account_id, paper_id, citation, {"note" if notes else "'' AS note"}
                     FROM app.saved_papers p WHERE account_id = :a {_WITHIN}
                     ORDER BY saved_at, paper_id
                 """),

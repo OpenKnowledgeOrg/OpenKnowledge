@@ -159,6 +159,10 @@ class Sessions:
         """The session of a request, read without a call. A change must come from our own page."""
         return self._grant_to_change(request) if change else self._grant(request)
 
+    def latest(self, request: Request, grant: Grant) -> Grant:
+        """The session after a renewal earlier in this request. A refresh token works once."""
+        return self.cookies.kept(request) or grant
+
     @asynccontextmanager
     async def account(self, request: Request, grant: Grant) -> AsyncGenerator[Account]:
         """The checked account. The block shares the check's place and time.
