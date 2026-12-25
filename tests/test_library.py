@@ -289,7 +289,9 @@ async def test_limits_hold_in_parallel(hosted: Hosted) -> None:
         assert len(await library.folders(account)) == 3
         assert await hosted.database.run("SELECT count(*) FROM app.saved_papers") == [(3,)]
         # Saving a paper again is no new paper, also when the library is full.
-        [(kept, _), *_] = await library.references(account, None, notes=False) or []
+        read = await library.references(account, None, notes=False, after=None, limit=1)
+        assert read is not None
+        [(kept, _)], _ = read
         assert (await library.save(account, kept)).paper == kept
 
         # The same new name at once: one folder, the others are told it exists.
@@ -470,6 +472,79 @@ async def test_a_burst_past_the_account_places_is_told_to_come_back(
         assert (refused.status_code, refused.headers["Retry-After"]) == (429, "1")
         gate.set()
         assert {(await deletion).status_code for deletion in burst} == {204}
+
+
+async def test_a_note_of_the_longest_characters_fits(
+    hosted: Hosted, search: list[list[str]]
+) -> None:
+    note = "\U0001f9ec" * MAX_NOTE
+    async with person(hosted, "user_A") as a:
+        await a.put(f"{LIBRARY}/papers/7")
+        # As a browser sends it, and with every character escaped as a surrogate pair.
+        for ascii in (False, True):
+            body = json.dumps({"note": note}, ensure_ascii=ascii)
+            headers = {"Content-Type": "application/json"}
+            changed = await a.put(f"{LIBRARY}/papers/7/note", content=body, headers=headers)
+            assert changed.status_code == 200 and changed.json()["note"] == note
+
+
+async def test_an_export_is_written_in_pages_and_refused_beyond_its_size(
+    hosted: Hosted,
+    search: list[list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
+    monkeypatch.setattr("services.app.library.EXPORT_PAGE", 2)
+    async with person(hosted, "user_A") as a:
+        for paper in ("3", "1", "2", "5", "4"):
+            await a.put(f"{LIBRARY}/papers/{paper}")
+            await a.put(f"{LIBRARY}/papers/{paper}/note", json={"note": PRIVATE[0]})
+        for kind, notes in (("bibtex", "false"), ("ris", "true"), ("csl-json", "true")):
+            exported = await a.get(f"{LIBRARY}/export", params={"format": kind, "notes": notes})
+            assert int(exported.headers["content-length"]) == len(exported.content)
+            if kind == "csl-json":
+                items = exported.json()
+                assert [i["DOI"] for i in items] == [f"10.1000/{p}" for p in "31254"]
+                # One key each, also across pages.
+                assert len({i["id"] for i in items}) == 5
+                assert {i["note"] for i in items} == {PRIVATE[0]}
+        assert exported.text.endswith("\n]\n")
+        monkeypatch.setattr("services.app.library.MAX_EXPORT_BYTES", len(exported.content) - 1)
+        refused = await a.get(f"{LIBRARY}/export", params={"format": "csl-json", "notes": "true"})
+        assert (refused.status_code, refused.json()["code"]) == (422, "export_too_large")
+        # Without notes it fits again.
+        assert (await a.get(f"{LIBRARY}/export", params={"format": "csl-json"})).is_success
+    warned = [json.loads(r.getMessage()) for r in caplog.records if r.levelname == "WARNING"]
+    assert [e["outcome"] for e in warned] == ["export_too_large"]
+    assert PRIVATE[0] not in caplog.text
+
+
+async def test_one_export_runs_at_a_time(
+    hosted: Hosted, search: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = asyncio.Event()
+    references = Library.references
+
+    async def held(*args: object, **kwargs: object) -> object:
+        await gate.wait()
+        return await references(*args, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(Library, "references", held)
+    params = {"format": "ris"}
+    async with (
+        person(hosted, "user_A") as a,
+        person(hosted, "user_B") as b,
+        person(hosted, "user_C") as c,
+    ):
+        running = asyncio.create_task(a.get(f"{LIBRARY}/export", params=params))
+        await asyncio.sleep(0.1)
+        waiting = asyncio.create_task(b.get(f"{LIBRARY}/export", params=params))
+        await asyncio.sleep(0.1)
+        refused = await c.get(f"{LIBRARY}/export", params=params)
+        assert (refused.status_code, refused.headers["Retry-After"]) == (429, "5")
+        gate.set()
+        assert [(await t).status_code for t in (running, waiting)] == [200, 200]
 
 
 async def test_outdated_rows_stay_visible_and_deletable(

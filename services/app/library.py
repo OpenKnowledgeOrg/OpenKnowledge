@@ -1,11 +1,13 @@
 """The library of the signed-in account, at /api/v1/library."""
 
+import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
@@ -29,15 +31,22 @@ from openknowledge_contracts.library import (
     SavedSearch,
     SavedSearches,
 )
-from services.app.export import WRITERS, Entry
-from services.app.limits import DETAIL, LIBRARY, LIBRARY_READS, Limiter, Work
+from services.app.export import FORMATS, Entry, Writing
+from services.app.limits import DETAIL, EXPORTS, LIBRARY, LIBRARY_READS, Limiter, Work
 from services.app.papers import search
 from services.app.settings import Settings
 from services.app.user.identity import Account, Grant
-from services.app.user.library import Library, LibraryFull, Maxima, unmigrated
+from services.app.user.library import Library, LibraryFull, Mark, Maxima, unmigrated
 from services.app.user.sessions import Sessions
 from services.http import Problem, connected, read_json
 from services.problem import RateLimited
+
+# Saved papers read at once, and the bytes of an export. Cloud Run sends at most 32 MiB in an answer
+# of known length, and the largest page of notes adds a few MiB to the limit while it is written.
+EXPORT_PAGE = 20
+MAX_EXPORT_BYTES = 24 * 2**20
+# Pages of a full library, even when Postgres is slow. The browser waits longer.
+EXPORT_SECONDS = 60
 
 
 def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
@@ -269,18 +278,60 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
         grant: Annotated[Grant, Depends(granted)],
         query: Annotated[ExportQuery, Query()],
     ) -> Response:
+        """The whole file, with its length, so that a download cut off shows in the browser.
+
+        Built off the event loop, a page at a time, and refused once it outgrows the limit.
+        """
         store = opened()
         limiter.spend(grant.subject, LIBRARY)
-        async with checked(request, grant) as account:
-            references = await store.references(account.id, query.folder, notes=query.notes)
-        if references is None:
-            raise Problem(404, "folder_not_found")
-        write, media_type, extension = WRITERS[query.format]
-        disposition = f'attachment; filename="openknowledge-library.{extension}"'
-        entries = [Entry(reference, note) for reference, note in references]
-        # Thousands of entries take a while, which other requests should not wait for.
-        content = await run_in_threadpool(write, entries)
-        headers = {"Content-Disposition": disposition}
-        return Response(content, media_type=media_type, headers=headers)
+        format = FORMATS[query.format]
+        writing = Writing(format)
+        chunks: list[bytes] = []
+        size = 0
+
+        async def page(account: UUID, after: Mark | None) -> Mark | None:
+            """Read and write one page. Return where the next begins, if there is one."""
+            nonlocal size
+            read = await store.references(
+                account, query.folder, notes=query.notes, after=after, limit=EXPORT_PAGE
+            )
+            if read is None:
+                raise Problem(404, "folder_not_found")
+            references, mark = read
+            entries = [Entry(reference, note) for reference, note in references]
+            chunk = await run_in_threadpool(_encoded, writing, entries, done=mark is None)
+            size += len(chunk)
+            if size > MAX_EXPORT_BYTES:
+                request.state.outcome = "export_too_large"
+                request.state.account = account
+                request.state.warning = True
+                raise Problem(422, "export_too_large")
+            chunks.append(chunk)
+            return mark
+
+        try:
+            async with (
+                asyncio.timeout(EXPORT_SECONDS),
+                connected(request),
+                limiter.hold(grant.subject, EXPORTS),
+            ):
+                # The first page in the place of the check. The others only need the account.
+                async with checked(request, grant) as account:
+                    mark = await page(account.id, None)
+                while mark:
+                    mark = await page(account.id, mark)
+        except TimeoutError:
+            raise Problem(503, "export_timeout") from None
+        name = f"openknowledge-library.{format.extension}"
+        headers = {
+            "Content-Disposition": f'attachment; filename="{name}"',
+            "Content-Length": str(size),
+        }
+        # The chunks as they are, without a copy of the whole file.
+        return StreamingResponse(iter(chunks), media_type=format.media_type, headers=headers)
 
     return router
+
+
+def _encoded(writing: Writing, entries: list[Entry], *, done: bool) -> bytes:
+    return (writing.write(entries) + (writing.end() if done else "")).encode()

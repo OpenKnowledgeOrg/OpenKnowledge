@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
@@ -25,6 +26,9 @@ from openknowledge_contracts.library import (
 )
 from services.http import Problem
 from services.observability import logger
+
+# Where a page of saved papers ended: when and which was saved last.
+type Mark = tuple[datetime, str]
 
 _PAPER = """
     p.account_id, p.paper_id, p.citation, p.note, p.saved_at, ARRAY(
@@ -286,24 +290,43 @@ class Library:
         return [paper for paper in papers if paper in found]
 
     async def references(
-        self, account: UUID, folder: UUID | None, *, notes: bool
-    ) -> list[tuple[Reference, str]] | None:
-        """Every saved paper, oldest first, or those of one folder. Notes are read only if asked.
+        self, account: UUID, folder: UUID | None, *, notes: bool, after: Mark | None, limit: int
+    ) -> tuple[list[tuple[Reference, str]], Mark | None] | None:
+        """Saved papers, oldest first, or those of one folder, and where the next page begins.
 
-        None if the folder is missing.
+        One short query each time, so that no connection waits while the caller writes them. Notes
+        are read only if asked. None if the folder is missing, also when it went away in between.
         """
         async with self._engine.begin() as c:
             if folder and not await self._has_folder(c, account, folder):
                 return None
-            rows = await c.execute(
-                text(f"""
-                    SELECT account_id, paper_id, citation, {"note" if notes else "'' AS note"}
-                    FROM app.saved_papers p WHERE account_id = :a {_WITHIN}
-                    ORDER BY saved_at, paper_id
-                """),
-                dict(a=account, folder=folder, pattern=None),
-            )
-            return [(_reference(row)[0], row.note) for row in rows]
+            # Backwards along the index of the newest.
+            rows = (
+                await c.execute(
+                    text(f"""
+                        SELECT account_id, paper_id, citation, saved_at,
+                            {"note" if notes else "'' AS note"}
+                        FROM app.saved_papers p WHERE account_id = :a {_WITHIN}
+                        AND (CAST(:at AS timestamptz) IS NULL OR saved_at > :at
+                            OR (saved_at = :at AND paper_id < :paper))
+                        ORDER BY saved_at, paper_id DESC LIMIT :limit
+                    """),
+                    dict(
+                        a=account,
+                        folder=folder,
+                        pattern=None,
+                        at=after[0] if after else None,
+                        paper=after[1] if after else None,
+                        limit=limit,
+                    ),
+                )
+            ).all()
+        mark = (rows[-1].saved_at, rows[-1].paper_id) if len(rows) == limit else None
+        return [(_reference(row)[0], row.note) for row in rows], mark
+
+    async def has_folder(self, account: UUID, folder: UUID) -> bool:
+        async with self._engine.begin() as c:
+            return await self._has_folder(c, account, folder)
 
     async def _has_folder(self, c: AsyncConnection, account: UUID, folder: UUID) -> bool:
         sql = "SELECT 1 FROM app.library_folders WHERE account_id = :a AND id = :folder"

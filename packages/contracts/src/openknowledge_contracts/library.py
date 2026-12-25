@@ -26,8 +26,9 @@ MAX_FILTER = 100
 MAX_LIBRARY_PAGE = 100
 # Paper IDs in one question about which of them are saved, as many as a page of search results.
 MAX_SAVED_LOOKUP = 100
-# Bytes of a request body: a note of escaped Unicode characters, or a saved search.
-MAX_LIBRARY_BODY = 65_536
+# Bytes of a request body. A note fits however it is written: a character outside the BMP that a
+# client escapes as a surrogate pair takes 12 bytes.
+MAX_LIBRARY_BODY = 262_144
 
 # "accent" is the colour of the web app's folders, the others are hues next to it.
 type Colour = Literal["accent", "grey", "red", "orange", "yellow", "green", "blue", "pink"]

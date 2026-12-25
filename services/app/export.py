@@ -81,11 +81,13 @@ def _ascii(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", folded.lower())
 
 
-def _keys(references: list[Reference]) -> list[str]:
+class _Keys:
     """Like doe2024attention, made unique with a letter or the paper ID."""
-    taken: set[str] = set()
-    keys: list[str] = []
-    for reference in references:
+
+    def __init__(self) -> None:
+        self._taken: set[str] = set()
+
+    def __call__(self, reference: Reference) -> str:
         authors = _authors(reference)
         words = (_ascii(word) for word in _plain(reference.title).split())
         base = "".join(
@@ -97,10 +99,9 @@ def _keys(references: list[Reference]) -> list[str]:
         )
         base = base if base[:1].isalpha() else f"paper{base}"
         candidates = (f"{base}{suffix}" for suffix in ("", *"abcdefghijklmnopqrstuvwxyz"))
-        key = next((k for k in candidates if k not in taken), f"{base}-{reference.id}")
-        taken.add(key)
-        keys.append(key)
-    return keys
+        key = next((k for k in candidates if k not in self._taken), f"{base}-{reference.id}")
+        self._taken.add(key)
+        return key
 
 
 def _bibtex_name(family: str, given: str) -> str:
@@ -112,57 +113,49 @@ def _bibtex_name(family: str, given: str) -> str:
     return f"{family}, {given}"
 
 
-def bibtex(entries: list[Entry]) -> str:
-    written = ["% Encoding: UTF-8\n"]
-    references = [entry.reference for entry in entries]
-    for key, (reference, note) in zip(_keys(references), entries, strict=True):
-        names = [_bibtex_name(*name) for name in _authors(reference)]
-        if names and (reference.author_count or 0) > len(reference.authors):
-            names.append("others")
-        doi = _plain(reference.ids.doi)
-        kind = _kind(reference)[0]
-        fields = {
-            "author": " and ".join(names),
-            "title": _latex(reference.title or ""),
-            _VENUE.get(kind, "howpublished"): _latex(reference.journal or reference.venue or ""),
-            "year": str(reference.year or ""),
-            "volume": _latex(reference.volume or ""),
-            "pages": _latex(_pages(reference, "--")),
-            # Read verbatim, so only left out when it could break the entry.
-            "doi": "" if re.search(r"[{}\\]", doi) else doi,
-            "eprint": _latex(reference.ids.arxiv or ""),
-            # Read as a note by Zotero, JabRef and BibDesk. One line, like every other field.
-            "annote": _latex(note),
-        }
-        if fields["eprint"]:
-            fields["archiveprefix"] = "arXiv"
-        lines = [f"  {name} = {{{value}}}," for name, value in fields.items() if value]
-        written.append(f"@{kind}{{{key},\n" + "\n".join(lines) + "\n}\n")
-    return "\n".join(written)
+def _bibtex(key: str, entry: Entry) -> str:
+    reference, note = entry
+    names = [_bibtex_name(*name) for name in _authors(reference)]
+    if names and (reference.author_count or 0) > len(reference.authors):
+        names.append("others")
+    doi = _plain(reference.ids.doi)
+    kind = _kind(reference)[0]
+    fields = {
+        "author": " and ".join(names),
+        "title": _latex(reference.title or ""),
+        _VENUE.get(kind, "howpublished"): _latex(reference.journal or reference.venue or ""),
+        "year": str(reference.year or ""),
+        "volume": _latex(reference.volume or ""),
+        "pages": _latex(_pages(reference, "--")),
+        # Read verbatim, so only left out when it could break the entry.
+        "doi": "" if re.search(r"[{}\\]", doi) else doi,
+        "eprint": _latex(reference.ids.arxiv or ""),
+        # Read as a note by Zotero, JabRef and BibDesk. One line, like every other field.
+        "annote": _latex(note),
+    }
+    if fields["eprint"]:
+        fields["archiveprefix"] = "arXiv"
+    lines = [f"  {name} = {{{value}}}," for name, value in fields.items() if value]
+    return f"@{kind}{{{key},\n" + "\n".join(lines) + "\n}\n"
 
 
-def ris(entries: list[Entry]) -> str:
-    records: list[str] = []
-    references = [entry.reference for entry in entries]
-    for key, (reference, note) in zip(_keys(references), entries, strict=True):
-        lines = [("TY", _kind(reference)[1]), ("ID", key)]
-        lines += [("AU", ", ".join(p for p in name if p)) for name in _authors(reference)]
-        start, _, end = _pages(reference, "-").partition("-")
-        lines += [
-            ("TI", _plain(reference.title)),
-            ("T2", _plain(reference.journal or reference.venue)),
-            ("PY", str(reference.year or "")),
-            ("DA", f"{published:%Y/%m/%d}" if (published := reference.publication_date) else ""),
-            ("VL", _plain(reference.volume)),
-            ("SP", start),
-            ("EP", end),
-            ("DO", _plain(reference.ids.doi)),
-            ("N1", _plain(note)),
-        ]
-        records.append(
-            "".join(f"{tag}  - {value}\r\n" for tag, value in lines if value) + "ER  - \r\n"
-        )
-    return "\r\n".join(records)
+def _ris(key: str, entry: Entry) -> str:
+    reference, note = entry
+    lines = [("TY", _kind(reference)[1]), ("ID", key)]
+    lines += [("AU", ", ".join(p for p in name if p)) for name in _authors(reference)]
+    start, _, end = _pages(reference, "-").partition("-")
+    lines += [
+        ("TI", _plain(reference.title)),
+        ("T2", _plain(reference.journal or reference.venue)),
+        ("PY", str(reference.year or "")),
+        ("DA", f"{published:%Y/%m/%d}" if (published := reference.publication_date) else ""),
+        ("VL", _plain(reference.volume)),
+        ("SP", start),
+        ("EP", end),
+        ("DO", _plain(reference.ids.doi)),
+        ("N1", _plain(note)),
+    ]
+    return "".join(f"{tag}  - {value}\r\n" for tag, value in lines if value) + "ER  - \r\n"
 
 
 def _csl(key: str, reference: Reference, note: str) -> dict[str, object]:
@@ -189,17 +182,81 @@ def _csl(key: str, reference: Reference, note: str) -> dict[str, object]:
     return item
 
 
-def csl_json(entries: list[Entry]) -> str:
-    keys = _keys([entry.reference for entry in entries])
-    items = [_csl(key, *entry) for key, entry in zip(keys, entries, strict=True)]
-    return json.dumps(items, ensure_ascii=False, indent=2) + "\n"
+def _csl_json(key: str, entry: Entry) -> str:
+    # As json.dumps writes an item of a list: every line indented once more.
+    item = json.dumps(_csl(key, *entry), ensure_ascii=False, indent=2)
+    return "  " + item.replace("\n", "\n  ")
 
 
-type Writer = Callable[[list[Entry]], str]
+class Format(NamedTuple):
+    entry: Callable[[str, Entry], str]
+    # Before the first entry, between two and after the last. Empty: the file without entries.
+    first: str
+    between: str
+    last: str
+    empty: str
+    media_type: str
+    extension: str
 
-# Writer, media type and file extension.
-WRITERS: dict[ExportFormat, tuple[Writer, str, str]] = {
-    "bibtex": (bibtex, "application/x-bibtex; charset=utf-8", "bib"),
-    "ris": (ris, "application/x-research-info-systems; charset=utf-8", "ris"),
-    "csl-json": (csl_json, "application/vnd.citationstyles.csl+json; charset=utf-8", "json"),
+
+FORMATS: dict[ExportFormat, Format] = {
+    "bibtex": Format(
+        _bibtex,
+        "% Encoding: UTF-8\n\n",
+        "\n",
+        "",
+        "% Encoding: UTF-8\n",
+        "application/x-bibtex; charset=utf-8",
+        "bib",
+    ),
+    "ris": Format(
+        _ris, "", "\r\n", "", "", "application/x-research-info-systems; charset=utf-8", "ris"
+    ),
+    "csl-json": Format(
+        _csl_json,
+        "[\n",
+        ",\n",
+        "\n]\n",
+        "[]\n",
+        "application/vnd.citationstyles.csl+json; charset=utf-8",
+        "json",
+    ),
 }
+
+
+class Writing:
+    """One file, written a few entries at a time. Keys stay unique in the whole file."""
+
+    def __init__(self, format: Format) -> None:
+        self._format = format
+        self._keys = _Keys()
+        self._started = False
+
+    def write(self, entries: Iterable[Entry]) -> str:
+        parts: list[str] = []
+        for entry in entries:
+            parts.append(self._format.between if self._started else self._format.first)
+            self._started = True
+            parts.append(self._format.entry(self._keys(entry.reference), entry))
+        return "".join(parts)
+
+    def end(self) -> str:
+        return self._format.last if self._started else self._format.empty
+
+
+def written(format: ExportFormat, entries: list[Entry]) -> str:
+    """The whole file at once."""
+    writing = Writing(FORMATS[format])
+    return writing.write(entries) + writing.end()
+
+
+def bibtex(entries: list[Entry]) -> str:
+    return written("bibtex", entries)
+
+
+def ris(entries: list[Entry]) -> str:
+    return written("ris", entries)
+
+
+def csl_json(entries: list[Entry]) -> str:
+    return written("csl-json", entries)

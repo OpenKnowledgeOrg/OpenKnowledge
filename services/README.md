@@ -221,9 +221,9 @@ queue, which only limits at the public edge can prevent.
 Receiving a search body has its own slots, so slow senders never take search slots. Cloudflare
 documents only the `Full` mode of [Request Body Buffering](https://developers.cloudflare.com/rules/configuration-rules/settings/#request-body-buffering)
 as holding a request back until its body is complete, and that is not the default. Searches and
-paper pages together run or wait with at most 25 requests per client, 48 for two clients and 64
-in total. With at most 30 account requests and 6 library bodies that makes 100, the Cloud Run
-concurrency. Not counted are the first part of a sign-out, which writes to Postgres, and a request
+paper pages together run or wait with at most 25 requests per client, 48 for two clients and 62
+in total. With at most 30 account requests, 6 library bodies and 2 exports that makes 100, the
+Cloud Run concurrency. Not counted are the first part of a sign-out, which writes to Postgres, and a request
 in the moment between two of its places, such as a library change whose body has arrived and that
 now asks for the place of its check. Requests beyond the places are answered at once.
 
@@ -258,6 +258,12 @@ folders and `OK_LIBRARY_SEARCHES` saved searches (100 each, up to 200). Beyond t
 `409 limit_reached`, and the log shows a warning with the kind that is full and the account ID. A
 filter of saved papers can hold words of a note, so it is sent in a request body: Cloud Run's request
 log keeps the whole URL.
+
+An export is built in memory, 20 saved papers at a time with a short query each, and sent whole with
+its length, so that a download cut off shows as failed. One export runs per instance and one more
+waits up to 5 seconds, then `429`. A file over 24 MiB answers `422 export_too_large` and a warning
+with the account ID: Cloud Run sends at most 32 MiB in an answer of known length. One folder at a
+time or no notes make it smaller. An export that takes over 60 seconds answers `503 export_timeout`.
 
 The limits also apply to signed-in and dev use. Every `429` carries `Retry-After` in
 seconds. A request keeps its slot until the search service has answered or timed out. That service

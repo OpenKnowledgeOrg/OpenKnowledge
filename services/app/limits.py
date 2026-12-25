@@ -62,6 +62,8 @@ SEARCH = Work(
     slots_per_client=2,
     # Outlasts most searches, so a short burst waits for its turn.
     wait_seconds=5,
+    # Two fewer than the others, which exports take.
+    waiting=14,
 )
 # Receiving a search. A slow sender holds one of these slots and never one for searching, and
 # broken bodies count too. One client gets few, but a few clients can take all of them.
@@ -100,6 +102,9 @@ LIBRARY_READS = Work(
     waiting=0,
     waiting_per_client=0,
 )
+# Exports, which build the whole file in memory before they answer. One at a time per instance,
+# so that the largest file fits in its memory. Another person waits for it a moment.
+EXPORTS = Places(slots=1, slots_per_client=1, wait_seconds=5, waiting=1, waiting_per_client=1)
 # Calls to WorkOS, whose limits all users share. A session needs one renewal in 5 minutes, but
 # every tab that is open then makes its own.
 RENEWAL = Rate(per_minute=10, burst=20)
@@ -107,8 +112,8 @@ RENEWAL = Rate(per_minute=10, burst=20)
 SIGN_OUT = Rate(per_minute=5, burst=5)
 
 # Places for account requests, by what they wait for. Each request uses one kind at a time. Running
-# and waiting they take at most 30 of the 100 requests of an instance, searches and paper pages 64
-# and library bodies 6.
+# and waiting they take at most 30 of the 100 requests of an instance, searches and paper pages 62,
+# library bodies 6 and exports 2.
 # Only the first part of a sign-out, which writes to Postgres, runs outside of them.
 # Checks of a valid token need only Postgres and take milliseconds. Per person, enough for ten tabs
 # at once, and one person never runs them all.
