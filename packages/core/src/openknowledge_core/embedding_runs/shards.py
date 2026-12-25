@@ -70,7 +70,15 @@ READ_ROWS = 10_000
 def _rows(
     file: Path, config: RunConfig, start: int, stop: int
 ) -> Iterator[tuple[int, TextSource, str] | None]:
-    """Each row of an exported shard as its ID, text source and text, or None without a title.
+    """Each row of an exported shard as its ID, text source and text, or None without a title."""
+    for row in cleaned_rows(file, start, stop):
+        yield None if row is None else (row[0], row[1], render(config, row[2], row[3]))
+
+
+def cleaned_rows(
+    file: Path, start: int, stop: int
+) -> Iterator[tuple[int, TextSource, str, str] | None]:
+    """Each row as its ID, text source, cleaned title and abstract, or None without a title.
 
     The shard is checked as it is read: IDs unique, ascending and inside ``[start, stop)``.
     """
@@ -92,7 +100,7 @@ def _rows(
                     continue
                 abstract = clean_text(cast(str | None, row["abstract"]))
                 source = text_source(abstract, cast(str | None, row["abstract_source"]))
-                yield corpusid, source, render(config, title, abstract)
+                yield corpusid, source, title, abstract
     except (OSError, ValueError, KeyError) as exc:
         raise ShardInvalid(f"{file.name} is not an {INPUT_COLUMNS} Parquet file: {exc}") from None
 

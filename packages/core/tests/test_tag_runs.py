@@ -1,0 +1,488 @@
+import json
+from collections.abc import AsyncGenerator, Sequence
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+
+import numpy as np
+import numpy.typing as npt
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from openknowledge_core.embedding_runs import (
+    ARCHETYPE_V05_R1,
+    GRANITE_R2_V1,
+    TAG_RUNS,
+    GpuStats,
+    JobLimits,
+    JobSummary,
+    ReportTags,
+    RunRefused,
+    ShardTagging,
+    TagJob,
+    TagReport,
+    TagShard,
+    TagShards,
+    TagSubmission,
+    TagValidation,
+    ValidateTags,
+)
+from openknowledge_core.embedding_runs.errors import EncoderUnavailable
+from openknowledge_core.embedding_runs.models import (
+    Calibration,
+    RunPaths,
+    TagReceipt,
+    TagRunLock,
+)
+from openknowledge_core.embedding_runs.tagging import merge_gpu
+from openknowledge_core.embedding_runs.tags import (
+    calibration,
+    calibration_sha256,
+    check_tags,
+    confidence,
+    decide,
+    read_pairs,
+    tag_table,
+    write_tags,
+)
+from openknowledge_core.ingestion.errors import ObjectChanged
+from tests.fakes.ports import PRODUCER, clock
+from tests.fakes.tag_runs import (
+    BUCKET,
+    IMAGE,
+    TA_ID,
+    TAG_RUN,
+    TITLE_ID,
+    WIDTH,
+    RunStore,
+    bundle_config,
+    calibration_meta,
+    upload_bundles,
+    write_input_run,
+)
+
+TAGS = ARCHETYPE_V05_R1.tags
+NR = TAGS.index("non_research")
+TA = {
+    "meta.json": json.dumps(calibration_meta(TAGS)).encode(),
+    "seed1.pt": b"weights",
+    "base/config.json": b"{}",
+}
+TITLE = {
+    "meta.json": json.dumps(calibration_meta(TAGS, "seed2.pt", 2.0)).encode(),
+    "seed2.pt": b"title weights",
+    "base/config.json": b"{}",
+}
+BUNDLES = {TA_ID: TA, TITLE_ID: TITLE}
+
+
+@pytest.fixture(autouse=True)
+def tag_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(TAG_RUNS, TAG_RUN, bundle_config(TA, TITLE))
+
+
+def paths() -> RunPaths:
+    return RunPaths(bucket=BUCKET, run=TAG_RUN)
+
+
+class Jobs:
+    def __init__(self) -> None:
+        self.submitted: list[TagJob] = []
+        self.active: list[str] = []
+
+    async def submit_tag(self, job: TagJob) -> str:
+        self.submitted.append(job)
+        return f"jobs/tag-{len(self.submitted)}"
+
+    async def active_tag_jobs(self, run: str) -> list[str]:
+        return list(self.active)
+
+    async def describe(self, name: str) -> JobSummary:
+        return JobSummary(
+            name=name, state="SUCCEEDED", tasks={"SUCCEEDED": 1}, run_seconds=9.0, labels={}
+        )
+
+
+def _texts(titles: Sequence[str], abstracts: Sequence[str] | None) -> list[str]:
+    if abstracts is None:
+        return list(titles)
+    return [f"{t} {a}" for t, a in zip(titles, abstracts, strict=True)]
+
+
+class Classifier:
+    """Logits from each text's characters, so a paper's tags never depend on its batch."""
+
+    opened: list[tuple[str, int]] = []
+
+    def __init__(self, salt: int) -> None:
+        self.salt = salt
+
+    async def count_tokens(
+        self, titles: Sequence[str], abstracts: Sequence[str] | None
+    ) -> list[int]:
+        return [len(text.split()) + 2 for text in _texts(titles, abstracts)]
+
+    async def logits(
+        self, titles: Sequence[str], abstracts: Sequence[str] | None
+    ) -> npt.NDArray[np.float32]:
+        rows = [
+            np.random.default_rng(sum(map(ord, text)) + self.salt).standard_normal((len(TAGS), 3))
+            for text in _texts(titles, abstracts)
+        ]
+        return np.asarray(rows, dtype=np.float32)
+
+    async def device(self) -> tuple[str, dict[str, str]]:
+        return "cpu", {"torch": "test"}
+
+    async def gpu_stats(self) -> GpuStats | None:
+        return None
+
+
+@asynccontextmanager
+async def open_classifier(bundle: Path, max_tokens: int) -> AsyncGenerator[Classifier, None]:
+    assert (bundle / "meta.json").exists() and (bundle / "base" / "config.json").exists()
+    Classifier.opened.append((bundle.name, max_tokens))
+    yield Classifier(salt=0 if bundle.name == TA_ID else 1000)
+
+
+def submission(store: RunStore, jobs: Jobs) -> TagSubmission:
+    return TagSubmission(store, jobs, JobLimits(max_run_seconds=1200, attempts=3), clock)
+
+
+def tag(
+    shards: str, *, digest: str | None = IMAGE, tasks: int = 13, hours: float = 1000
+) -> TagShards:
+    return TagShards(
+        bucket=BUCKET,
+        run=TAG_RUN,
+        shards=shards,
+        image_digest=digest,
+        max_tasks=tasks,
+        max_vm_hours=hours,
+    )
+
+
+def worker(store: RunStore, image: str = IMAGE, attempt: int = 0) -> ShardTagging:
+    return ShardTagging(
+        store=store,
+        classifier=open_classifier,
+        producer=PRODUCER.model_copy(update={"image_digest": image}),
+        clock=clock,
+        attempt=attempt,
+        retry_delays=(),
+    )
+
+
+async def run_tasks(store: RunStore, job: TagJob, *, attempt: int = 0) -> None:
+    for shard in job.shards:
+        await worker(store, job.image_digest, attempt).tag_shard(
+            TagShard(bucket=BUCKET, run=TAG_RUN, shard=shard)
+        )
+
+
+async def ready(exported: tuple[int, ...] = (1, 2, 3)) -> RunStore:
+    store = RunStore()
+    await write_input_run(store, 10, exported)
+    upload_bundles(store, TAG_RUN, BUNDLES)
+    return store
+
+
+def read(store: RunStore, shard: int) -> pa.Table:
+    return pq.read_table(pa.BufferReader(store.data(paths().tags(shard))))  # pyright: ignore[reportUnknownMemberType]
+
+
+def test_decisions_follow_the_benchmark_rules() -> None:
+    probs = np.full((4, len(TAGS), 3), [0.8, 0.1, 0.1], dtype=np.float32)
+    probs[0, 6] = [0.1, 0.2, 0.7]  # empirical main
+    probs[0, 5] = [0.3, 0.6, 0.1]  # methodological minor by argmax, any >= 0.5 by thresholds
+    probs[1, NR] = [0.1, 0.1, 0.8]  # non_research beats every research tag: alone
+    probs[1, 6] = [0.2, 0.2, 0.6]
+    probs[2, NR] = [0.2, 0.1, 0.7]  # non_research loses to empirical: dropped
+    probs[2, 6] = [0.1, 0.1, 0.8]
+    probs[3, 2] = [0.5, 0.2, 0.3]  # no main anywhere: artifact's main probability is highest
+    half = Calibration(temperature=1, thr_main=(0.5,) * 9, thr_any=(0.5,) * 9)
+    for pred in (decide(probs, NR), decide(probs, NR, half)):
+        assert pred[0, 6] == 2 and pred[0, 5] == 1
+        assert pred[1, NR] == 2 and (np.delete(pred[1], NR) == 0).all()
+        assert pred[2, NR] == 0 and pred[2, 6] == 2
+        assert pred[3, 2] == 2 and (pred[3] == 2).sum() == 1
+    # Confidence: the lowest p(main) among the argmax mains.
+    assert np.allclose(confidence(probs, decide(probs, NR)), [0.7, 0.8, 0.8, 0.3])
+
+
+def test_the_production_run_uses_one_classifier_per_input_kind() -> None:
+    config = ARCHETYPE_V05_R1
+    assert (config.run, config.corpus_release) == ("archetype-v05-r1", "ok-corpus-2026-12-08")
+    assert config.input_run == GRANITE_R2_V1.run
+    assert config.input_config_sha256 == GRANITE_R2_V1.sha256
+    ta, title = config.classifier_for("title_abstract"), config.classifier_for("title_only")
+    assert (ta.classifier_id, ta.max_tokens) == ("v05_production_seed20261120", 512)
+    assert (title.classifier_id, title.max_tokens) == ("v05_title_production_seed20261119", 64)
+    assert ta.weights_sha256 != title.weights_sha256
+    assert (config.unsure_below, config.unsure_input_kinds) == (0.9, ("title_only",))
+    assert config.sha256 != config.model_copy(update={"unsure_below": 0.8}).sha256
+
+
+def test_calibration_is_held_to_its_hash() -> None:
+    config = TAG_RUNS[TAG_RUN]
+    title = config.classifier_for("title_only")
+    assert calibration(TITLE["meta.json"], title, config).temperature == 2.0
+    assert (
+        calibration(TA["meta.json"], config.classifier_for("title_abstract"), config).temperature
+        == 1.0
+    )
+    other = calibration_meta(TAGS, "seed2.pt", 2.0)
+    other["thr_main_title"] = [0.4] * 9
+    with pytest.raises(EncoderUnavailable, match="calibration"):
+        calibration(json.dumps(other).encode(), title, config)
+    assert calibration_sha256(other) != title.calibration_sha256
+    with pytest.raises(EncoderUnavailable, match="weights differ"):
+        calibration(
+            TA["meta.json"],
+            title.model_copy(
+                update={"calibration_sha256": calibration_sha256(calibration_meta(TAGS))}
+            ),
+            config,
+        )
+
+
+async def test_every_row_names_its_classifier_corpus_and_run() -> None:
+    store, jobs = await ready(), Jobs()
+    result = await submission(store, jobs).tag(tag("1-3"))
+    assert result.submitted == (1, 2, 3)
+    assert result.worst_vm_hours == round(3 * 3 * (1200 / 3600 + 0.1), 2)
+    lock = TagRunLock.model_validate_json(store.data(paths().lock))
+    assert lock.model_generations == {
+        f"{cid}/{name}": store.generation(paths().model(cid, name))
+        for cid, files in BUNDLES.items()
+        for name in files
+    }
+    Classifier.opened.clear()
+    await run_tasks(store, jobs.submitted[0], attempt=1)
+    # Per shard, each classifier is loaded once, with its own token limit.
+    assert Classifier.opened[:2] == [(TA_ID, 512), (TITLE_ID, 64)]
+    rows = read(store, 2).to_pylist()
+    config = TAG_RUNS[TAG_RUN]
+    assert [row["corpusid"] - 2 * WIDTH for row in rows] == [1, 2, 3, 5]
+    assert [row["classifier_id"] for row in rows] == [TA_ID, TA_ID, TITLE_ID, TITLE_ID]
+    for row in rows:
+        spec = config.classifier_for(row["input_kind"])
+        assert row["tag_run"] == TAG_RUN and row["corpus_release"] == "ok-corpus-2026-12-08"
+        assert row["weights_sha256"] == spec.weights_sha256
+        assert row["calibration_sha256"] == spec.calibration_sha256
+        assert row["created_at"] == clock()
+        assert row["main_tags"] == [TAGS[j] for j, v in enumerate(row["tags_argmax"]) if v == 2]
+        p_main = [row["probs"][3 * j + 2] for j, v in enumerate(row["tags_argmax"]) if v == 2]
+        assert row["confidence"] == pytest.approx(min(p_main))
+        assert row["unsure"] == (row["input_kind"] == "title_only" and row["confidence"] < 0.9)
+    metadata = read(store, 2).schema.metadata or {}
+    assert metadata[b"tag_run"] == TAG_RUN.encode()
+    assert {c["classifier_id"] for c in json.loads(metadata[b"classifiers"])} == {TA_ID, TITLE_ID}
+    receipt = TagReceipt.model_validate_json(store.data(paths().tag_receipt(2)))
+    assert receipt.metrics.attempt == 1 and receipt.rows == 4
+    assert receipt.corpus_release == "ok-corpus-2026-12-08"
+    assert receipt.input_releases["papers"] == "2026-12-08"
+    assert receipt.check.classifiers[TA_ID].rows == 2
+    assert receipt.check.classifiers[TITLE_ID].rows == 2
+    assert receipt.check.classifiers[TITLE_ID].unsure == sum(
+        row["unsure"] for row in rows if row["classifier_id"] == TITLE_ID
+    )
+    # Rerunning the range submits nothing and a retried task computes nothing.
+    again = await submission(store, jobs).tag(tag("1-3", digest=None))
+    assert (again.job, again.done) == (None, 3)
+    opened = len(Classifier.opened)
+    await run_tasks(store, jobs.submitted[0])
+    assert len(Classifier.opened) == opened
+
+
+async def test_title_only_papers_use_the_title_classifier_and_its_calibration() -> None:
+    store, jobs = await ready(), Jobs()
+    await submission(store, jobs).tag(tag("1"))
+    await run_tasks(store, jobs.submitted[0])
+    probs = np.asarray(read(store, 1).column("probs").to_pylist(), dtype=np.float32)
+    raw = await Classifier(salt=1000).logits(["Title only."], None)
+    expected = np.exp(raw / 2.0) / np.exp(raw / 2.0).sum(-1, keepdims=True)
+    assert np.allclose(probs[2].reshape(9, 3), expected[0], atol=1e-6)
+
+
+async def test_a_finished_shard_is_never_written_again() -> None:
+    store, jobs = await ready(), Jobs()
+    await submission(store, jobs).tag(tag("1-2"))
+    await run_tasks(store, jobs.submitted[0])
+    receipt = store.data(paths().tag_receipt(1))
+    # Someone replaces the tags object: the shard is stale, never redone under this run.
+    store.put(paths().tags(1), b"other")
+    with pytest.raises(RunRefused, match="start a new tag run"):
+        await submission(store, jobs).tag(tag("1-2", digest=None))
+    with pytest.raises(RunRefused, match="never overwrites"):
+        await worker(store).tag_shard(TagShard(bucket=BUCKET, run=TAG_RUN, shard=1))
+    assert store.data(paths().tag_receipt(1)) == receipt
+    summary = await TagValidation(store, clock).validate(
+        ValidateTags(bucket=BUCKET, run=TAG_RUN, shards="1-2", name="t")
+    )
+    assert not summary.passed and "stale" in summary.failures[0]
+
+
+async def test_text_from_outside_the_frozen_corpus_is_refused() -> None:
+    store, jobs = RunStore(), Jobs()
+    await write_input_run(store, 10, (1,), releases={"papers": "2026-12-15"})
+    upload_bundles(store, TAG_RUN, BUNDLES)
+    with pytest.raises(RunRefused, match="outside the frozen corpus ok-corpus-2026-12-08"):
+        await submission(store, jobs).tag(tag("1"))
+    assert not jobs.submitted
+
+
+async def test_submission_refuses_missing_text_bundles_images_and_caps() -> None:
+    store, jobs = await ready(exported=(1, 2)), Jobs()
+    with pytest.raises(RunRefused, match="no exported text"):
+        await submission(store, jobs).tag(tag("1-3"))
+    with pytest.raises(RunRefused, match="exceed --max-tasks"):
+        await submission(store, jobs).tag(tag("1-2", tasks=1))
+    with pytest.raises(RunRefused, match="VM-hours"):
+        await submission(store, jobs).tag(tag("1-2", hours=1))
+    with pytest.raises(RunRefused, match="--image-digest"):
+        await submission(store, jobs).tag(tag("1", digest=None))
+    store.remove(paths().model(TITLE_ID, "seed2.pt"))
+    with pytest.raises(RunRefused, match="upload the bundles first"):
+        await submission(store, jobs).tag(tag("1"))
+    assert await store.stat(paths().lock) is None and not jobs.submitted
+    upload_bundles(store, TAG_RUN, BUNDLES)
+    jobs.active = ["jobs/tag-0"]
+    with pytest.raises(RunRefused, match="still active"):
+        await submission(store, jobs).tag(tag("1"))
+    jobs.active = []
+    await submission(store, jobs).tag(tag("1"))
+    with pytest.raises(RunRefused, match="locked to"):
+        await submission(store, jobs).tag(tag("2", digest="sha256:" + "b" * 64))
+
+
+async def test_cleaned_up_inputs_block_new_tags_but_keep_done_shards() -> None:
+    store, jobs = await ready(exported=(1, 2)), Jobs()
+    await submission(store, jobs).tag(tag("1"))
+    await run_tasks(store, jobs.submitted[0])
+    inputs = RunPaths(bucket=BUCKET, run=GRANITE_R2_V1.run)
+    store.remove(inputs.input(1))
+    store.remove(inputs.input(2))
+    result = await submission(store, jobs).tag(tag("1", digest=None))
+    assert result.done == 1 and result.job is None
+    with pytest.raises(RunRefused, match="cleanup-inputs only after"):
+        await submission(store, jobs).tag(tag("2", digest=None))
+
+
+async def test_a_task_refuses_a_bundle_file_that_changed() -> None:
+    store, jobs = await ready(), Jobs()
+    await submission(store, jobs).tag(tag("1"))
+    upload_bundles(store, TAG_RUN, {TITLE_ID: {"seed2.pt": b"other weights"}})
+    with pytest.raises(ObjectChanged):
+        # The lock pins the generation the first job saw, not the replacement.
+        await run_tasks(store, jobs.submitted[0])
+    assert await store.stat(paths().tag_receipt(1)) is None
+
+
+async def test_a_task_refuses_a_bundle_unlike_its_pinned_sha256(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, jobs = await ready(), Jobs()
+    config = TAG_RUNS[TAG_RUN]
+    title = config.classifier_for("title_only")
+    files = tuple(
+        item.model_copy(update={"sha256": "f" * 64}) if item.name == "seed2.pt" else item
+        for item in title.files
+    )
+    pinned = config.model_copy(
+        update={"classifiers": (config.classifiers[0], title.model_copy(update={"files": files}))}
+    )
+    monkeypatch.setitem(TAG_RUNS, TAG_RUN, pinned)
+    await submission(store, jobs).tag(tag("1"))
+    with pytest.raises(EncoderUnavailable, match="sha256"):
+        await run_tasks(store, jobs.submitted[0])
+
+
+async def test_a_task_on_another_image_or_without_lock_refuses() -> None:
+    store, jobs = await ready(), Jobs()
+    other = ShardTagging(
+        store=store, classifier=open_classifier, producer=PRODUCER, clock=clock, retry_delays=()
+    )
+    with pytest.raises(RunRefused, match="missing"):
+        await other.tag_shard(TagShard(bucket=BUCKET, run=TAG_RUN, shard=1))
+    await submission(store, jobs).tag(tag("1"))
+    with pytest.raises(RunRefused, match="locked to"):
+        await other.tag_shard(TagShard(bucket=BUCKET, run=TAG_RUN, shard=1))
+
+
+async def test_report_and_validation_from_receipts() -> None:
+    store, jobs = await ready(exported=(1, 2, 3)), Jobs()
+    await submission(store, jobs).tag(tag("1-2"))
+    await run_tasks(store, jobs.submitted[0])
+    failed = await TagValidation(store, clock).validate(
+        ValidateTags(bucket=BUCKET, run=TAG_RUN, shards="1-3", name="t")
+    )
+    assert not failed.passed and "shard 3: ready" in failed.failures[0]
+    passed = await TagValidation(store, clock).validate(
+        ValidateTags(bucket=BUCKET, run=TAG_RUN, shards="1-2", name="t")
+    )
+    assert passed.passed
+    report = await TagReport(store, jobs, clock).report(
+        ReportTags(bucket=BUCKET, run=TAG_RUN, shards="1-3", name="pilot", jobs=("jobs/tag-1",))
+    )
+    assert (report.shards_done, report.papers) == (2, 8)
+    summary = json.loads(store.data(report.json_path))
+    assert summary["corpus_release"] == "ok-corpus-2026-12-08"
+    assert summary["classifiers"][TITLE_ID]["papers"] == 4
+    assert summary["classifiers"][TA_ID]["papers"] == 4
+
+
+def test_gpu_readings_of_two_classifiers_merge() -> None:
+    def stats(samples: int, mean: float, memory: float) -> GpuStats:
+        return GpuStats(
+            name="L4",
+            driver="1",
+            samples=samples,
+            utilisation_mean=mean,
+            utilisation_p50=mean,
+            utilisation_p95=mean,
+            memory_max_mib=memory,
+            power_mean_watts=60,
+        )
+
+    merged = merge_gpu([stats(3, 90, 1000), stats(1, 50, 2000)])
+    assert merged is not None
+    assert (merged.samples, merged.utilisation_mean, merged.memory_max_mib) == (4, 80.0, 2000)
+    assert merge_gpu([]) is None
+
+
+def test_the_check_finds_broken_rules(tmp_path: Path) -> None:
+    config = TAG_RUNS[TAG_RUN]
+    source = tmp_path / "input.parquet"
+    pq.write_table(  # pyright: ignore[reportUnknownMemberType]
+        pa.Table.from_pylist(
+            [
+                {"corpusid": 7, "title": "A", "abstract": "B", "abstract_source": "s2"},
+                {"corpusid": 8, "title": "C", "abstract": None, "abstract_source": None},
+            ]
+        ),
+        source,
+    )
+    pairs = read_pairs(source, 0, WIDTH)
+    created = datetime(2026, 12, 24, 12, tzinfo=UTC)
+    probs = np.full((2, 9, 3), 1 / 3, dtype=np.float32)
+    decided = np.zeros((2, 9), dtype=np.int8)
+    decided[:, 6] = 2
+    decided[1, NR] = 2  # non_research beside empirical
+    out = tmp_path / "tags.parquet"
+
+    def written() -> list[str]:
+        table = tag_table(
+            config, pairs, [3, 2], probs, decided, decided.copy(), created_at=created, input_sha="x"
+        )
+        write_tags(table, out)
+        check, problems = check_tags(out, config, 0, WIDTH, pairs.counts(), created)
+        assert check.classifiers[TITLE_ID].rows == 1
+        return problems
+
+    assert any("non_research beside" in problem for problem in written())
+    decided[1, NR] = 0
+    assert written() == []
+    probs[0, 0] = [0.5, 0.5, 0.5]
+    assert any("sum to 1" in problem for problem in written())

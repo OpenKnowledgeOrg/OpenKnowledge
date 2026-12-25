@@ -26,6 +26,7 @@ from openknowledge_core.duplicates import (
 )
 from openknowledge_core.embedding_runs import (
     RUNS,
+    TAG_RUNS,
     EmbedSubmission,
     InputCleanup,
     InputExport,
@@ -34,6 +35,10 @@ from openknowledge_core.embedding_runs import (
     RunReport,
     RunValidation,
     ShardEmbedding,
+    ShardTagging,
+    TagReport,
+    TagSubmission,
+    TagValidation,
 )
 from openknowledge_core.embeddings import (
     ConvertJobs,
@@ -776,3 +781,55 @@ async def open_run_validation(settings: CommonSettings) -> AsyncGenerator[RunVal
 async def open_input_cleanup(settings: CommonSettings) -> AsyncGenerator[InputCleanup, None]:
     async with gcs.connect(_gcs(settings)) as store:
         yield InputCleanup(store)
+
+
+@asynccontextmanager
+async def open_tag_submission(
+    settings: EmbedBatchSettings, parallelism: int | None = None
+) -> AsyncGenerator[TagSubmission, None]:
+    """Tag jobs run on the same GPU machines, account and caps as embedding jobs."""
+    limits = JobLimits(
+        max_run_seconds=settings.embed_batch_max_run_seconds,
+        attempts=settings.embed_batch_max_retries + 1,
+    )
+    async with (
+        gcs.connect(_gcs(settings)) as store,
+        batch.connect_embed(_embed_batch(settings, parallelism)) as jobs,
+    ):
+        yield TagSubmission(store, jobs, limits, lambda: datetime.now(UTC))
+
+
+@asynccontextmanager
+async def open_shard_tagging(
+    settings: CommonSettings, run: str, attempt: int
+) -> AsyncGenerator[ShardTagging, None]:
+    # Imported here: only the GPU image has torch, so the control VM never loads it.
+    from openknowledge_adapters import encoders
+
+    if run not in TAG_RUNS:
+        raise ValueError(f"no tag run {run!r}")
+    async with gcs.connect(_gcs(settings)) as store:
+        yield ShardTagging(
+            store=store,
+            classifier=lambda bundle, max_tokens: encoders.connect_archetype(
+                bundle, max_tokens=max_tokens
+            ),
+            producer=producer(settings),
+            clock=lambda: datetime.now(UTC),
+            attempt=attempt,
+        )
+
+
+@asynccontextmanager
+async def open_tag_report(settings: EmbedBatchSettings) -> AsyncGenerator[TagReport, None]:
+    async with (
+        gcs.connect(_gcs(settings)) as store,
+        batch.connect_embed(_embed_batch(settings, None)) as jobs,
+    ):
+        yield TagReport(store, jobs, lambda: datetime.now(UTC))
+
+
+@asynccontextmanager
+async def open_tag_validation(settings: CommonSettings) -> AsyncGenerator[TagValidation, None]:
+    async with gcs.connect(_gcs(settings)) as store:
+        yield TagValidation(store, lambda: datetime.now(UTC))

@@ -1,4 +1,4 @@
-"""Embedding runs: Granite and later models over the whole corpus, shard by shard."""
+"""Embedding runs over the whole corpus, shard by shard, and tag runs on their exported text."""
 
 from openknowledge_core.embedding_runs.commands import (
     CleanupInputs,
@@ -7,21 +7,37 @@ from openknowledge_core.embedding_runs.commands import (
     ExportInputs,
     PlanRun,
     ReportRun,
+    ReportTags,
+    TagShard,
+    TagShards,
     ValidateRun,
+    ValidateTags,
 )
 from openknowledge_core.embedding_runs.errors import EncoderUnavailable, RunRefused, ShardInvalid
 from openknowledge_core.embedding_runs.models import (
+    ARCHETYPE_V05_R1,
     FAMILY,
     GRANITE_R2_V1,
     RUNS,
+    TAG_RUNS,
+    ClassifierSpec,
     EmbedJob,
     GpuStats,
     JobSummary,
     RunConfig,
+    TagJob,
+    TagRunConfig,
     compact,
     expand,
 )
-from openknowledge_core.embedding_runs.ports import EmbedJobs, InputSource, RunStore, TextEncoder
+from openknowledge_core.embedding_runs.ports import (
+    ArchetypeClassifier,
+    EmbedJobs,
+    InputSource,
+    RunStore,
+    TagJobs,
+    TextEncoder,
+)
 from openknowledge_core.embedding_runs.service import (
     EmbedSubmission,
     InputCleanup,
@@ -32,11 +48,21 @@ from openknowledge_core.embedding_runs.service import (
     RunValidation,
     ShardEmbedding,
 )
+from openknowledge_core.embedding_runs.tagging import (
+    ShardTagging,
+    TagReport,
+    TagSubmission,
+    TagValidation,
+)
 
 __all__ = [
+    "ARCHETYPE_V05_R1",
     "FAMILY",
     "GRANITE_R2_V1",
     "RUNS",
+    "TAG_RUNS",
+    "ArchetypeClassifier",
+    "ClassifierSpec",
     "CleanupInputs",
     "EmbedJob",
     "EmbedJobs",
@@ -63,6 +89,17 @@ __all__ = [
     "ShardInvalid",
     "TextEncoder",
     "ValidateRun",
+    "ReportTags",
+    "ShardTagging",
+    "TagJob",
+    "TagJobs",
+    "TagReport",
+    "TagRunConfig",
+    "TagShard",
+    "TagShards",
+    "TagSubmission",
+    "TagValidation",
+    "ValidateTags",
     "compact",
     "expand",
 ]

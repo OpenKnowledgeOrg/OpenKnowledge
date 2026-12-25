@@ -75,7 +75,7 @@ uv run lint-imports
 
 - [Semantic Scholar archives](docs/semantic-scholar.md)
 - [Loading into ClickHouse](docs/clickhouse.md)
-- [SPECTER2 vector lookup and embedding runs](docs/embeddings.md)
+- [SPECTER2 vector lookup, embedding runs and tag runs](docs/embeddings.md)
 - [Indexing papers into OpenSearch](docs/search-indexing.md)
 - [Deployment](docs/deployment.md)
 

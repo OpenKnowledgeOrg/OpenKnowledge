@@ -16,7 +16,14 @@ from pydantic import (
 )
 
 from openknowledge_contracts.manifests import BucketName, ImageDigest, ObjectPath
-from openknowledge_core.embedding_runs.models import RunConfig, RunId, RunPaths, run_config
+from openknowledge_core.embedding_runs.models import (
+    RunConfig,
+    RunId,
+    RunPaths,
+    TagRunConfig,
+    run_config,
+    tag_run_config,
+)
 
 Selector = Annotated[str, StringConstraints(min_length=1, max_length=4096)]
 ReportName = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")]
@@ -83,6 +90,73 @@ class CleanupInputs(RunCommand):
     """Delete the exported text once a validation of every shard has passed."""
 
     validation: ReportName = "all"
+
+
+class TagCommand(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    bucket: BucketName
+    run: RunId
+
+    @model_validator(mode="after")
+    def _known(self) -> Self:
+        tag_run_config(self.run)
+        return self
+
+    @property
+    def config(self) -> TagRunConfig:
+        return tag_run_config(self.run)
+
+    @property
+    def paths(self) -> RunPaths:
+        return RunPaths(bucket=self.bucket, run=self.run)
+
+    @property
+    def inputs(self) -> RunCommand:
+        """The embedding run whose plan and exported text this tag run reads."""
+        return RunCommand(bucket=self.bucket, run=self.config.input_run)
+
+
+class TagShards(TagCommand):
+    """Submit one Batch job for the selected shards that have inputs but no tags yet."""
+
+    shards: Selector
+    image_digest: ImageDigest | None = None
+    """Needed for the run's first job; later jobs take the digest it recorded."""
+    max_tasks: PositiveInt
+    max_vm_hours: PositiveFloat
+
+
+class TagShard(TagCommand):
+    shard: NonNegativeInt
+
+
+class ReportTags(TagCommand):
+    shards: Selector
+    name: ReportName
+    jobs: tuple[str, ...] = Field(default=(), max_length=50)
+
+
+class ValidateTags(TagCommand):
+    shards: Selector
+    name: ReportName
+
+
+class TagResult(BaseModel):
+    job: str | None
+    submitted: tuple[int, ...]
+    done: int
+    """Selected shards that already have valid tags."""
+    empty: int
+    """Selected shards with no text to tag, which get no task."""
+    worst_vm_hours: float
+
+
+class TagShardResult(BaseModel):
+    shard: int
+    tags: ObjectPath
+    rows: int
+    skipped: bool
 
 
 class PlanResult(BaseModel):

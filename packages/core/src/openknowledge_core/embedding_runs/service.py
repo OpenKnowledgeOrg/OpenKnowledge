@@ -210,11 +210,17 @@ class RunDocuments:
     async def lock(self) -> RunLock | None:
         return await self._read(self.paths.lock, RunLock)
 
-    async def state(self, shard: int, image: ImageDigest | None) -> ShardState:
+    async def input(self, shard: int) -> tuple[InputReceipt | None, bool]:
+        """The shard's input receipt, and whether the input object it names is still there."""
         source = await self._read(self.paths.input_receipt(shard), InputReceipt)
         if source is None:
+            return None, False
+        return source, _same(await self._stat(self.paths.input(shard)), source.input)
+
+    async def state(self, shard: int, image: ImageDigest | None) -> ShardState:
+        source, present = await self.input(shard)
+        if source is None:
             return ShardState(shard, None, None, present=False)
-        present = _same(await self._stat(self.paths.input(shard)), source.input)
         vectors = await self._read(self.paths.vector_receipt(shard), VectorReceipt)
         if vectors is not None:
             if image is not None and vectors.image_digest != image:

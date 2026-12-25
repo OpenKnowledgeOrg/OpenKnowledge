@@ -93,8 +93,9 @@ Its sha256 is in every document the run writes, and a changed config needs a new
     `run.json`. Later jobs use that digest and refuse another one.
   - **Caps:** it refuses more tasks than `--max-tasks`, a worst case above `--max-vm-hours`,
     and a second active job of the run.
-  - **Tasks:** Spot `g2-standard-4` (one L4), `maxRunDuration` 2,700 s, two retries after a
-    preemption only (exit code 50001), no external IP. The job and its VMs are labelled
+  - **Tasks:** Spot `g2-standard-4` (one L4), one task per VM (`taskCountPerNode` 1 and a
+    `computeResource` of 3 vCPU and 10 GiB, so two never share the GPU), `maxRunDuration`
+    2,700 s, two retries after a preemption only (exit code 50001), no external IP. The job and its VMs are labelled
     `okp-run` and `okp-phase`.
   - **Output:** each task checks a shard's own vectors before it writes anything:
     - corpus IDs are in order inside the shard;
@@ -195,3 +196,127 @@ Prerequisites outside the code (Infra `docs/operations.md`, "Embeddings"):
   there first,** or its tasks spend their GPU time and then fail with a 403 on upload.
 - **The control VM:** it has `objectUser` on `curated/embeddings/`.
 - **By hand:** the manual grants and the europe-west4 L4 quota.
+
+# Tag runs
+
+`okp embeddings tag | tag-shard | tag-report | tag-validate` give every paper archetype tags
+with our fine-tuned classifiers, on the same Cloud Batch GPUs, from the text an embedding run
+already exported. The first is `archetype-v05-r1`, over `granite-r2-v1`'s inputs of the frozen
+corpus `ok-corpus-2026-12-08`, with the v0.5 classifiers (Ettin-68M, 9 tags of a0.4), one per
+input kind:
+
+| Input kind | Classifier | Trained on | Calibration | Tokens |
+|---|---|---|---|---|
+| `title_abstract` (S2 or OpenAlex abstract) | `v05_production_seed20261120` | title + abstract | its own, on 453 validation papers | 512 |
+| `title_only` | `v05_title_production_seed20261119` | titles only | its own, on the same papers' titles | 64 |
+
+Each is one seed of a two-seed refit, the one with the higher validation macro-F1. The config
+lives in the code (`openknowledge_core.embedding_runs.models`); its sha256 is in every
+document the run writes.
+
+**Nothing is ever overwritten.**
+- A tag run writes only under `embeddings/<tag run>/`. It never writes under the input run.
+- A shard's receipt is created once and never replaced. A shard whose receipt no longer
+  matches its input or tags object is `stale`: `tag` and `tag-shard` refuse it, and
+  `tag-validate` fails it.
+- A changed classifier, calibration or rule is a new tag run with a new id, such as
+  `archetype-v05-r2`, beside the old one.
+
+**Steps and checks.**
+- **Inputs:** `embeddings/<input run>/plan.json` and `inputs/`, held to the input run's
+  config. The shards, the pilot and `--shards` are the input run's.
+  - Every input receipt must name only the frozen corpus's releases (`input_releases` in the
+    config), or the shard is refused before any GPU time.
+  - Run the input run's `cleanup-inputs` only after `tag-validate --shards all --name all` has
+    passed here: a shard whose text is gone cannot be tagged.
+- **Bundles:** one per classifier (`ok-archetype-model-v1`), under
+  `embeddings/<run>/model/<classifier id>/`, uploaded once by hand. Each holds:
+  - `meta.json`, the temperatures and thresholds;
+  - one state dict;
+  - the base encoder's config and tokenizer files under `base/`.
+
+  The config pins each file's sha256 and size and each calibration's sha256. The first `tag`
+  job records each file's generation in `run.json`. A task reads exactly those generations
+  and checks their sha256, and loads one classifier at a time, only for a shard that has
+  papers of its kind.
+- **Text:** the input's cleaned title and abstract as a tokenizer pair, the abstract
+  truncated (both, for the rare title too long alone), as the model was trained. A title-only
+  paper is its title alone.
+- **Caps and machines** are as for embedding: `--max-tasks`, `--max-vm-hours`, one active job
+  per run, the image lock, retries after preemption only, and the `OKP_EMBED_*` settings.
+- **Checks before any write:** each task checks its written file before uploading it.
+  - **Order:** corpus IDs in order and inside the shard.
+  - **Provenance:** on every row, with the classifier, weights and calibration that its input
+    kind maps to.
+  - **Probabilities:** in [0, 1] and summing to 1 per tag.
+  - **Decisions:** both rules give 0 to 2, at least one main and `non_research` alone.
+  - **Derived columns:** `main_tags`, `minor_tags`, `confidence` and `unsure` as derived from
+    the probabilities.
+  - **Counts:** those of the input receipt.
+
+  A failed check writes neither the tags nor the receipt.
+- **Receipt:**
+  - the corpus release and the input receipt's releases, and the bundle generations;
+  - `created_at`;
+  - per classifier: rows, unsure rows, and main tags by both rules;
+  - timings with the bundle downloads and model loads, papers per second per text source, GPU
+    use and the retry attempt.
+
+## Output: `ok-arch-v2`
+
+`embeddings/<run>/tags/shard-NNNNNN.parquet`, one row per paper with a title, in corpus ID
+order:
+
+| Column | Type | Content |
+|---|---|---|
+| `corpusid` | uint64 | |
+| `tag_run` | string | `archetype-v05-r1` |
+| `corpus_release` | string | `ok-corpus-2026-12-08` |
+| `text_source` | string | `s2_abstract`, `openalex_abstract` or `title_only` |
+| `input_kind` | string | `title_abstract` or `title_only` |
+| `abstract_source` | string, null | `s2`, `openalex` or null |
+| `classifier_id` | string | the classifier that tagged this row |
+| `weights_sha256` | string | sha256 of its weights file |
+| `calibration_sha256` | string | sha256 of its calibration fields |
+| `n_tokens`, `truncated` | int32, bool | at most the classifier's token limit |
+| `probs` | 27 × float32 | p(none), p(minor), p(main) per tag, in the metadata's `tags` order, calibrated |
+| `tags_argmax` | 9 × int8 | 0 none, 1 minor, 2 main by argmax, `non_research` alone, at least one main |
+| `tags_tuned` | 9 × int8 | the same by the per-tag thresholds |
+| `main_tags`, `minor_tags` | list of string | tag names from `tags_argmax` |
+| `confidence` | float32 | the lowest p(main) among the `tags_argmax` main tags |
+| `unsure` | bool | `input_kind = title_only` and `confidence < 0.9` |
+| `created_at` | timestamp (ms, UTC) | when the shard was tagged; the same for the whole shard |
+
+- **Unsure cut-off:** 0.9 for now. `confidence` and all 27 probabilities are on every row, so
+  another cut-off is a filter on `confidence` and needs no classifier rerun.
+- **Decision rule:** the v0.5 reports recommend `tags_argmax`. `tags_tuned` is kept beside
+  it, so either rule works without a rerun.
+- **Metadata:** the Parquet key-value metadata repeats the run, config sha256, corpus release,
+  input run and created time. It also gives the classifiers as JSON (id, input kind, weights
+  and calibration sha256), the base model and revision, the tags and classes, and both rules.
+- **Loading into ClickHouse:** this is a separate, proposed step. It goes to a new
+  append-only table `paper_archetypes`, ordered by `(tag_run, corpusid)`, and no existing table
+  changes.
+
+## Running a tag run
+
+Prerequisites outside the code:
+
+- **Write grant:** `openknowledge-embed` needs `objectUser` on `embeddings/<run>/tags/`.
+  - Infra's `embed.tf` grants only `embeddings/<run>/vectors/` of embedding runs today, so a
+    tag run needs an entry there first. Without it, tasks spend their GPU time and fail with a
+    403 on upload.
+  - Reads of the inputs and the bundles are covered by the existing `objectViewer` on
+    `embeddings/`.
+- **Bundles:** uploaded to `embeddings/<run>/model/<classifier id>/` with the file names the
+  config pins.
+- **Images:** `tag` runs on the control VM, so its `pipelines` pin must include these
+  commands. Tasks run the `pipelines-gpu` digest given once with `--image-digest`.
+
+```sh
+okp embeddings tag --run archetype-v05-r1 --shards 15 --image-digest sha256:<pipelines-gpu> --max-tasks 1 --max-vm-hours 1.3
+okp embeddings tag-report --run archetype-v05-r1 --shards 15 --name l4-test --job <job name>
+okp embeddings tag-validate --run archetype-v05-r1 --shards 15 --name l4-test
+okp embeddings tag --run archetype-v05-r1 --shards <range> --parallelism 8 --max-tasks 330 --max-vm-hours 430
+okp embeddings tag-validate --run archetype-v05-r1 --shards all --name all
+```
