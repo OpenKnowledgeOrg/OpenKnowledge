@@ -93,8 +93,9 @@ Its sha256 is in every document the run writes, and a changed config needs a new
     `run.json`. Later jobs use that digest and refuse another one.
   - **Caps:** it refuses more tasks than `--max-tasks`, a worst case above `--max-vm-hours`,
     and a second active job of the run.
-  - **Tasks:** Spot `g2-standard-4` (one L4), `maxRunDuration` 2,700 s, two retries after a
-    preemption only (exit code 50001), no external IP. The job and its VMs are labelled
+  - **Tasks:** Spot `g2-standard-4` (one L4), one task per VM (`taskCountPerNode` 1 and a
+    `computeResource` of 3 vCPU and 10 GiB, so two never share the GPU), `maxRunDuration`
+    2,700 s, two retries after a preemption only (exit code 50001), no external IP. The job and its VMs are labelled
     `okp-run` and `okp-phase`.
   - **Output:** each task checks a shard's own vectors before it writes anything:
     - corpus IDs are in order inside the shard;

@@ -35,6 +35,14 @@ class EmbedBatchConfig(BaseModel):
     max_run_seconds: PositiveInt = 2700
     max_retries: Annotated[int, Field(ge=0, le=10)] = 2
     """Retries after a preemption only; any other failure ends the task."""
+    tasks_per_vm: Literal[1] = 1
+    """Each task gets a VM and its one GPU to itself. Without it, Batch packs tasks by its default
+    computeResource (2 vCPU, 2 GiB), and the Granite run had two tasks sharing each L4."""
+    task_cpu_milli: PositiveInt = 3000
+    task_memory_mib: PositiveInt = 10240
+    """What one task asks for: more than half of a g2-standard-4 (4 vCPU, 16 GB), so a second
+    task never fits beside it even without ``taskCountPerNode``, and within what the VM leaves
+    to tasks."""
     boot_disk_gb: PositiveInt = 64
     container_options: str = ""
     """Extra ``docker run`` options, should a GPU need one."""
@@ -86,7 +94,12 @@ def _gpu_spec(config: EmbedBatchConfig, job: EmbedJob | TagJob, step: str) -> di
                 # at most 200 taskEnvironments and a run has thousands of shards.
                 "taskCount": str(len(job.shards)),
                 "parallelism": str(min(config.parallelism, len(job.shards))),
+                "taskCountPerNode": str(config.tasks_per_vm),
                 "taskSpec": {
+                    "computeResource": {
+                        "cpuMilli": str(config.task_cpu_milli),
+                        "memoryMib": str(config.task_memory_mib),
+                    },
                     "runnables": [{"container": container}],
                     "environment": {
                         "variables": {

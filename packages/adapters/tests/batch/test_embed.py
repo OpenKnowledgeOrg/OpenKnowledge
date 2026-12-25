@@ -32,6 +32,16 @@ JOB = EmbedJob(
 )
 
 
+TAG_JOB = TagJob(
+    run="archetype-v05-r1",
+    bucket="curated",
+    shards=(15, 255),
+    image_digest="sha256:" + "a" * 64,
+    phase="pilot",
+    operation_id=UUID(int=8),
+)
+
+
 def test_one_spot_l4_task_per_shard_retried_only_after_preemption() -> None:
     spec = embed_spec(CONFIG, JOB)
     group = spec["taskGroups"][0]
@@ -134,3 +144,40 @@ def test_tag_jobs_run_tag_shard_on_the_same_gpu_task() -> None:
     assert spec["labels"]["source"] == "embedding-run"
     name = tag_job_id(job)
     assert name.startswith("tag-archetype-v05-r1") and len(name) <= 63
+
+
+def test_every_gpu_task_has_a_vm_to_itself() -> None:
+    for spec in (embed_spec(CONFIG, JOB), tag_spec(CONFIG, TAG_JOB)):
+        group = spec["taskGroups"][0]
+        assert group["taskCountPerNode"] == "1"
+        resources = group["taskSpec"]["computeResource"]
+        assert resources == {"cpuMilli": "3000", "memoryMib": "10240"}
+        # A g2-standard-4 has 4 vCPU and 16 GB: two such tasks cannot share it.
+        assert 2 * int(resources["cpuMilli"]) > 4000 and 2 * int(resources["memoryMib"]) > 16384
+
+
+class SubmittedJobs(CloudEmbedJobs):
+    """Records the JSON body each submission sends to Batch."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            cast(aiohttp.ClientSession, None), cast(Token, None), CONFIG, api_root="https://x"
+        )
+        self.bodies: list[dict[str, Any]] = []
+
+    async def _call(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:  # noqa: ANN401
+        if method == "POST":
+            self.bodies.append(cast(dict[str, Any], kwargs["json"]))
+        return {}
+
+
+async def test_submitted_jobs_carry_one_task_per_vm() -> None:
+    jobs = SubmittedJobs()
+    await jobs.submit_embed(JOB)
+    await jobs.submit_tag(TAG_JOB)
+    assert len(jobs.bodies) == 2
+    for body in jobs.bodies:
+        group = body["taskGroups"][0]
+        assert group["taskCountPerNode"] == "1"
+        assert group["taskSpec"]["computeResource"]["cpuMilli"] == "3000"
+        assert body["allocationPolicy"]["instances"][0]["policy"]["machineType"] == "g2-standard-4"
