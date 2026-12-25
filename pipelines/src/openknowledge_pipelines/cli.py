@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import struct
 from collections.abc import Callable, Coroutine, Mapping
@@ -1008,6 +1009,7 @@ DETECT_RULES = {
     "manifest_sha256": "--manifest-sha256 must be 64 hexadecimal digits",
     "rule_version": "--rule-version must be letters, digits, dots, hyphens or underscores",
     "output_tag": "--output-tag must be lowercase letters, digits and hyphens",
+    "checkpoint_sha256": "--checkpoint-sha256 must be 64 hex digits",
     "max_papers_parts": "--max-papers-parts must be a whole number above 0",
     "threads": "--threads must be a whole number above 0",
     "stage_workers": "--stage-workers must be a whole number above 0",
@@ -1112,7 +1114,17 @@ DETECT_RULES = {
     default=None,
     help="Subset test mode: read only the first N paper parts and overlapping companion parts.",
 )
+@click.option(
+    "--checkpoint-dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    help="Save full-run review inputs in a new private directory. Requires a manifest pin.",
+)
+@click.option(
+    "--checkpoint-sha256", help="Replay from --checkpoint-dir with this trusted receipt SHA-256."
+)
 def duplicates_detect(
+    checkpoint_dir: Path | None,
+    checkpoint_sha256: str | None,
     input_dir: Path,
     output_dir: Path | None,
     check_sample: bool,
@@ -1135,6 +1147,8 @@ def duplicates_detect(
     command = _command(
         DetectDuplicates,
         DETECT_RULES,
+        checkpoint_dir=checkpoint_dir,
+        checkpoint_sha256=checkpoint_sha256,
         input_dir=input_dir,
         output_dir=output_dir,
         check_sample=check_sample,
@@ -1263,6 +1277,9 @@ def duplicates_detect_batch(
         temp_dir=temp_dir,
     )
     settings = _settings(CommonSettings)
+    # Batch sends stderr to Cloud Logging, a second record beside progress.json in the bucket.
+    logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    logging.getLogger("openknowledge_core.duplicates").setLevel(logging.INFO)
 
     async def run() -> BaseModel:
         async with bootstrap.open_duplicate_batch_detection(settings) as service:

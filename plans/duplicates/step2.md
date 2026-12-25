@@ -89,10 +89,19 @@ pipelines, with DuckDB added as a new adapter extra (`duckdb`) and the job submi
 existing Batch adapter (stable job id per export id). The SQL lives in that adapter, tested with
 small Parquet fixtures.
 
-**Spot handling:** the existing Batch code has no on-demand fallback; it resubmits what is
-missing in rounds. Detection does the same: a preempted task is resubmitted on Spot, up to the
-configured rounds. `OKP_BATCH_PROVISIONING_MODEL=STANDARD` remains the manual switch. Detection
-writes each pass's output before the next, so a resubmit skips finished passes.
+**Spot handling.** A retry starts detection again. Use a fresh output tag for every submission.
+Under that tag, `partial/<attempt>/progress.json` records worker completions, phase times, sampled
+scratch use, cgroup memory where available and checksums for diagnostic Parquet files. The five
+passes contain raw hits before filtering. The candidate and scored files follow filtering and
+precede review. Only `counts.json` marks a complete build. If upload stops after `attempt.json`,
+inspect that attempt and choose a new tag before rerunning.
+
+**Local review replay.** For a full, pinned `okp duplicates detect` run, freeze exclusions and
+prior items first. Add `--checkpoint-dir` pointing to a new private directory outside the input
+and output trees. It contains paper metadata. Keep the returned `checkpoint_sha256` separately.
+To rerun review and grouping, use the same command with a fresh output directory, the review
+answers and `--checkpoint-sha256` set to that trusted value. Input verification still runs.
+Batch diagnostic files alone cannot restore this checkpoint.
 
 Passes and the five v1 fixes (report §7):
 

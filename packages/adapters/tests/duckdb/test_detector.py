@@ -37,7 +37,7 @@ from openknowledge_adapters.duckdb import (
     verify_export,
 )
 from openknowledge_adapters.duckdb import detector as duckdb_detector
-from openknowledge_core.duplicates import publish_service
+from openknowledge_core.duplicates import publish_service, rules
 from openknowledge_core.duplicates.errors import DetectionMemoryError, DetectionRefused
 from openknowledge_core.duplicates.models import DetectOptions
 from openknowledge_core.duplicates.quality_gate import final_sample
@@ -719,6 +719,59 @@ def test_batched_load_and_memory_guard_helpers(
             stage_papers(db, tmp_path, MemoryGuard(10))
 
 
+def test_p5_title_gate_matches_multiset_distance() -> None:
+    for left, right in [
+        ("", ""),
+        ("字", "字a"),
+        ("a" * 21, "a" * 25),  # length gap exactly 10%
+        ("a" * 22, "a" * 26),
+        ("a" * 42 + "b", "a" * 38 + "b" * 5),  # equal lengths, exactly 10%
+        ("文" * 43 + "本", "文" * 39 + "本" * 5),
+        ("abab" * 10, "baba" * 10),
+        ("a" * 36 + "b" * 3, "a" * 41),  # length gap and unmatched grams only fail together
+    ]:
+        expected = rules.ngram_distance(left, right) < 0.10
+        for a, b in [(left, right), (right, left)]:
+            assert duckdb_detector.p5_title_match(a, b, a, b, False, False) == expected
+
+
+def test_p5_arrow_filter_preserves_notices_and_other_passes() -> None:
+    with duckdb.connect() as con:
+        con.execute("""
+            CREATE TABLE papers_norm AS SELECT * FROM (VALUES
+                (1, 'erratum to a sufficiently long article', 'a sufficiently long article', true),
+                (2, 'a sufficiently long article', 'a sufficiently long article', false),
+                (3, 'a completely unrelated title', 'a completely unrelated title', false)
+            ) p(corpusid, tn, tn_base, is_notice);
+            CREATE TEMP TABLE candidates AS SELECT * FROM (VALUES
+                (1, 2, 16), (1, 3, 16), (2, 3, 17)
+            ) c(cid_a, cid_b, mask)
+        """)
+        assert duckdb_detector._drop_p5_title_misses(con) == 1  # pyright: ignore[reportPrivateUsage]
+        assert con.execute("FROM candidates ORDER BY cid_a").fetchall() == [(1, 2, 16), (2, 3, 17)]
+
+
+def test_shared_work_metadata_uses_hashable_owner_lookup(tmp_path: Path) -> None:
+    papers = [{"corpusid": cid, "title": TITLE} for cid in range(1, 5)]
+    _write_pr125_parquet(
+        tmp_path,
+        papers,
+        [
+            {"corpusid": 1, "work_id": 9},
+            {"corpusid": 2, "work_id": 9, "match_key": "pmid"},
+            {"corpusid": 3, "work_id": 10, "shared_work": False},
+        ],
+        [],
+        [{"work_id": 9, "type": "patent"}, {"work_id": 10, "type": "dataset"}, {"work_id": 11}],
+    )
+    with duckdb.connect() as db:
+        records, counts = load_enriched_papers(db, tmp_path)
+        assert [records[i]["oa_type"] for i in range(1, 5)] == ["patent", "", "dataset", ""]
+        assert counts["openalex_works"] == 2
+        plan = db.execute("EXPLAIN SELECT corpusid, oa_type FROM enriched").fetchone()
+        assert plan and "BLOCKWISE_NL_JOIN" not in plan[1]
+
+
 def test_letters_under_one_doi_and_closure_without_chaining(tmp_path: Path) -> None:
     nejm = {"name": "The New England journal of medicine", "volume": "371", "pages": ""}
     landray, hu = ["M. Landray", "R. Haynes"], ["Miao Hu", "B. Tomlinson"]
@@ -1010,6 +1063,7 @@ def test_parallel_staging_and_streaming_closure_parity(tmp_path: Path) -> None:
         DetectOptions(
             input_dir=in_multi,
             output_dir=out_w1,
+            checkpoint_dir=tmp_path / "review",
             manifest_sha256=pin_multi,
             threads=2,
             stage_workers=1,
@@ -1084,6 +1138,8 @@ def test_parallel_staging_and_streaming_closure_parity(tmp_path: Path) -> None:
         DetectOptions(
             input_dir=in_multi,
             output_dir=out_app_w1,
+            checkpoint_dir=tmp_path / "review",
+            checkpoint_sha256=res_w1.checkpoint_sha256,
             manifest_sha256=pin_multi,
             judgments=(j1, j2),
             human_answers=hum,
@@ -1102,6 +1158,8 @@ def test_parallel_staging_and_streaming_closure_parity(tmp_path: Path) -> None:
             stage_workers=3,
         )
     )
+    assert res_w1.checkpoint_sha256 and "restore_checkpoint" in app_w1.telemetry.phases_seconds
+    assert "score_candidates" not in app_w1.telemetry.phases_seconds
     assert app_w1.paper_groups_rows >= 602
     assert app_w1.hidden_records >= 301
     assert app_w3.paper_groups_rows == app_w1.paper_groups_rows
@@ -1118,6 +1176,18 @@ def test_parallel_staging_and_streaming_closure_parity(tmp_path: Path) -> None:
     assert _logical_counts(out_app_w1 / "counts.json") == _logical_counts(
         out_app_w3 / "counts.json"
     )
+
+    (tmp_path / "review" / "scored_pairs.parquet").write_bytes(b"corrupt")
+    with pytest.raises(DetectionRefused, match="SHA-256 mismatch for scored_pairs"):
+        run_detection(
+            DetectOptions(
+                input_dir=in_multi,
+                output_dir=tmp_path / "out_corrupt",
+                manifest_sha256=pin_multi,
+                checkpoint_dir=tmp_path / "review",
+                checkpoint_sha256=res_w1.checkpoint_sha256,
+            )
+        )
 
 
 def test_worker_duckdb_memory_limit_temp_directory_and_rusage_children(

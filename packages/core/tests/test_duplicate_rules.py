@@ -196,6 +196,38 @@ class TestFix2PubMedSurnames:
         assert rules.extract_surname_keys("J. Li") == {"li"}
 
 
+def test_hiding_requires_nonempty_titles_and_corroboration() -> None:
+    def supported(a: str, b: str, gap: int | None = None, shared: bool = False) -> bool:
+        return rules.has_hide_support(
+            title_a=a, title_b=b, authors_a=[], authors_b=[], year_gap=gap, independent_id=shared
+        )
+
+    title = "an analysis of brca1 gene expression"
+    assert not supported("", "", 0, shared=True)
+    assert not supported(title, title)
+    assert supported(title, title, 1)
+    assert supported(title, title, shared=True)
+    assert not supported(title, title.replace("brca1", "brca2"), 0, shared=True)
+    assert not supported(title + " 1a", title + " 1b", 0)
+    assert not supported(title + " ii", title + " iii", 0)
+
+
+def test_hiding_requires_more_than_shared_ambiguous_initials() -> None:
+    def supported(a: str, b: str, gap: int | None = None) -> bool:
+        return rules.has_hide_support(
+            title_a="a common title",
+            title_b="a common title",
+            authors_a=[a],
+            authors_b=[b],
+            year_gap=gap,
+            independent_id=False,
+        )
+
+    assert not supported("Smith Ja", "Brown Ja", 0)
+    assert supported("Smith Ja", "J. Smith")
+    assert supported("Wei Li", "Li Wei")
+
+
 class TestFix3MinHashLSH:
     def test_minhash_matches_original_unsigned_bands(self, monkeypatch: pytest.MonkeyPatch) -> None:
         title = "Análisis de Redes neuronales en imágenes médicas – Ⅳ"
