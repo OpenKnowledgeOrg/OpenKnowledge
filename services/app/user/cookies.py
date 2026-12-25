@@ -2,6 +2,7 @@
 
 import hmac
 from hashlib import sha256
+from time import time
 
 from cryptography.fernet import InvalidToken
 from fastapi import Request, Response
@@ -12,7 +13,6 @@ from workos.session import seal_data, unseal_data
 from services.app.user.identity import ATTEMPT_SECONDS, Attempt, Grant
 
 LOGIN_COOKIE = "__Host-ok_login"
-_SESSION_SECONDS = 14 * 24 * 3600
 # Browsers silently drop a cookie above 4,096 bytes with its attributes.
 _MAX_BYTES = 3936
 
@@ -66,7 +66,9 @@ class Cookies:
         value = seal_data(grant.model_dump(), self._key)
         if len(self.session) + len(value) > _MAX_BYTES:
             raise CookieTooLarge
-        request.state.session_cookie = value, _SESSION_SECONDS if grant.remember else None
+        # A renewal does not extend it.
+        seconds = None if grant.keep_until is None else max(0, grant.keep_until - int(time()))
+        request.state.session_cookie = value, seconds
 
     def kept(self, request: Request) -> Grant | None:
         """The session that this answer sends, if this request renewed it."""

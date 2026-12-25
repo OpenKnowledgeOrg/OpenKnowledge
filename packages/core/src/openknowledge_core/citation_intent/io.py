@@ -151,13 +151,25 @@ def _id_array(values: Sequence[str | int | None]) -> pa.Array[Any]:
     return pa.array([None if v is None else str(v) for v in values], type=pa.string())
 
 
+def _partial(path: Path) -> Path:
+    return path.with_name(path.name + ".partial")
+
+
+def check_output_writable(path: Path) -> None:
+    """Raise ``OSError`` now rather than after a long run if ``path`` cannot be written."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = _partial(path)
+    partial.open("wb").close()
+    partial.unlink()
+
+
 def write_scores_file(
     path: Path, scores: Sequence[CitationIntentScore], roles: Sequence[str]
 ) -> None:
     """Atomically write scored mentions to Parquet or JSONL."""
     kind = file_kind(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_name(path.name + ".partial")
+    partial = _partial(path)
 
     if kind == "jsonl":
         with partial.open("w", encoding="utf-8") as dest:
@@ -184,6 +196,8 @@ def write_scores_file(
             "confidence": pa.array([r.confidence for r in scores], type=pa.float64()),
             "edge_weight_hint": pa.array([r.edge_weight_hint for r in scores], type=pa.float64()),
             "model_version": pa.array([r.model_version for r in scores], type=pa.string()),
+            "manifest_sha256": pa.array([r.manifest_sha256 for r in scores], type=pa.string()),
+            "weights_sha256": pa.array([r.weights_sha256 for r in scores], type=pa.string()),
             "calibrator_sha256": pa.array([r.calibrator_sha256 for r in scores], type=pa.string()),
             "deterministic": pa.array([r.deterministic for r in scores], type=pa.bool_()),
         }

@@ -40,7 +40,7 @@ def group_mentions(
             statuses.append("context_unavailable")
             continue
         assert text is not None
-        if not (0 <= start < end <= len(text)):
+        if not (0 <= start < end <= len(text)) or text[start:end].isspace():
             statuses.append("invalid_span")
             continue
         statuses.append("ok")
@@ -78,14 +78,14 @@ class CitationIntentScoringService:
         self._timer = timer
 
     async def package_roles(self) -> tuple[str, ...]:
-        manifest, _ = await self._scorer.package_info()
-        return manifest.roles
+        return (await self._scorer.package_info()).manifest.roles
 
     async def score_mentions(
         self, mentions: Sequence[CitationMentionInput]
     ) -> tuple[list[CitationIntentScore], ScoringSummary]:
         began = self._timer()
-        manifest, calibrator = await self._scorer.package_info()
+        package = await self._scorer.package_info()
+        manifest = package.manifest
         device_name, versions = await self._scorer.device()
         roles = manifest.roles
         threshold = manifest.decode_rule.threshold
@@ -110,7 +110,7 @@ class CitationIntentScoringService:
             raise CitationIntentError("The model returned non-finite logits")
 
         probs = (
-            apply_calibrator(calibrator, logits)
+            apply_calibrator(package.calibrator, logits)
             if n_targets > 0
             else np.empty((0, len(roles)), dtype=np.float64)
         )
@@ -136,6 +136,8 @@ class CitationIntentScoringService:
                 confidence=None,
                 edge_weight_hint=1.0,
                 model_version=manifest.model_version,
+                manifest_sha256=package.manifest_sha256,
+                weights_sha256=package.weights_sha256,
                 calibrator_sha256=manifest.calibrator.sha256,
                 deterministic=manifest.deterministic,
             )
@@ -166,6 +168,8 @@ class CitationIntentScoringService:
                     confidence=confidence,
                     edge_weight_hint=None,
                     model_version=manifest.model_version,
+                    manifest_sha256=package.manifest_sha256,
+                    weights_sha256=package.weights_sha256,
                     calibrator_sha256=manifest.calibrator.sha256,
                     deterministic=manifest.deterministic,
                 )
@@ -173,6 +177,9 @@ class CitationIntentScoringService:
         status_counts: dict[ScoreStatus, int] = dict(Counter(r.status for r in results))
         summary = ScoringSummary(
             model_version=manifest.model_version,
+            manifest_sha256=package.manifest_sha256,
+            weights_sha256=package.weights_sha256,
+            approved=package.approved,
             device=device_name,
             versions=versions,
             citations=len(results),

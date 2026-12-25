@@ -1661,16 +1661,23 @@ def citation_intent() -> None:
     show_default=True,
 )
 @click.option("--batch-size", type=click.IntRange(1, 1024), default=32, show_default=True)
+@click.option(
+    "--allow-unapproved",
+    is_flag=True,
+    help="Also accept a package that is not on the approved list, such as a candidate model.",
+)
 def score_citation_intent(
     package_dir: Path,
     input_path: Path,
     output_path: Path,
     device: Literal["auto", "cpu", "mps", "cuda"],
     batch_size: int,
+    allow_unapproved: bool,
 ) -> None:
     from openknowledge_core.citation_intent import (
         ScoreCitationIntentFile,
         ScoreCitationIntentResult,
+        check_output_writable,
         file_kind,
         read_mentions_file,
         write_scores_file,
@@ -1683,12 +1690,15 @@ def score_citation_intent(
             output_path=output_path,
             device=device,
             batch_size=batch_size,
+            allow_unapproved=allow_unapproved,
         )
         settings = CitationIntentSettings(
             citation_intent_device=command.device,
             citation_intent_batch_size=command.batch_size,
+            citation_intent_allow_unapproved=command.allow_unapproved,
         )
         file_kind(command.output_path)
+        check_output_writable(command.output_path)
         mentions = read_mentions_file(command.input_path)
     except (ValueError, OSError) as exc:
         raise click.ClickException(str(exc)) from None

@@ -29,18 +29,19 @@ from openknowledge_adapters.citation_intent.arch import (
 )
 from openknowledge_adapters.citation_intent.config import CitationIntentAdapterConfig, DeviceChoice
 from openknowledge_core.citation_intent import (
-    CalibratorParams,
+    WEIGHTS_FILE,
     PackageInvalid,
     PackageManifest,
     ScorerUnavailable,
     SentenceTargets,
+    VerifiedPackage,
     verify_calibrator_dict,
 )
 
 REQUIRED_PACKAGE_FILES: tuple[str, ...] = (
     "backbone_config.json",
     "calibrator.json",
-    "model.safetensors",
+    WEIGHTS_FILE,
     "tokenizer.json",
     "tokenizer_config.json",
 )
@@ -80,23 +81,10 @@ def _resolve_device(choice: DeviceChoice, *, require_gpu: bool) -> torch.device:
     return torch.device("cpu")
 
 
-def _load_and_verify_package(package_dir: Path) -> tuple[PackageManifest, CalibratorParams]:
-    manifest_path = package_dir / "manifest.json"
-    if not manifest_path.is_file():
-        raise PackageInvalid(f"missing manifest.json in {package_dir}")
-    try:
-        manifest_raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-        manifest = PackageManifest.model_validate(manifest_raw)
-    except (json.JSONDecodeError, ValidationError) as exc:
-        raise PackageInvalid(f"invalid manifest.json in {package_dir}: {exc}") from None
-
-    for req in REQUIRED_PACKAGE_FILES:
-        if req not in manifest.files:
-            raise PackageInvalid(f"manifest.json in {package_dir} omits required file {req!r}")
-
+def _verify_checksums(package_dir: Path, manifest: PackageManifest) -> set[Path]:
+    """Check every listed file and return their resolved paths."""
     root = package_dir.resolve()
-    manifest_resolved = manifest_path.resolve()
-    expected_paths: set[Path] = {manifest_resolved}
+    paths: set[Path] = set()
     for rel_path, expected_sha in manifest.files.items():
         candidate = (package_dir / rel_path).resolve()
         if not candidate.is_relative_to(root):
@@ -105,7 +93,26 @@ def _load_and_verify_package(package_dir: Path) -> tuple[PackageManifest, Calibr
             raise PackageInvalid(f"missing package file {rel_path!r} in {package_dir}")
         if _sha256_file(candidate) != expected_sha:
             raise PackageInvalid(f"{rel_path} does not match its checksum in manifest.json")
-        expected_paths.add(candidate)
+        paths.add(candidate)
+    return paths
+
+
+def _load_and_verify_package(package_dir: Path, *, allow_unapproved: bool) -> VerifiedPackage:
+    manifest_path = package_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise PackageInvalid(f"missing manifest.json in {package_dir}")
+    try:
+        manifest_bytes = manifest_path.read_bytes()
+        manifest = PackageManifest.model_validate(json.loads(manifest_bytes))
+    except (json.JSONDecodeError, UnicodeDecodeError, ValidationError) as exc:
+        raise PackageInvalid(f"invalid manifest.json in {package_dir}: {exc}") from None
+
+    for req in REQUIRED_PACKAGE_FILES:
+        if req not in manifest.files:
+            raise PackageInvalid(f"manifest.json in {package_dir} omits required file {req!r}")
+
+    root = package_dir.resolve()
+    expected_paths = _verify_checksums(package_dir, manifest) | {manifest_path.resolve()}
 
     # Reject any unmanifested file in the package directory (e.g. stray added_tokens.json).
     extra_files = sorted(
@@ -134,7 +141,17 @@ def _load_and_verify_package(package_dir: Path) -> tuple[PackageManifest, Calibr
         raise PackageInvalid("calibrator.json sha256 disagrees with manifest.json")
     if calibrator.labels != manifest.roles:
         raise PackageInvalid("calibrator.json labels disagree with manifest.json roles")
-    return manifest, calibrator
+    package = VerifiedPackage(
+        manifest=manifest,
+        calibrator=calibrator,
+        manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
+    )
+    if not (package.approved or allow_unapproved):
+        raise PackageInvalid(
+            f"{package_dir} is not the approved {manifest.model_version!r} package "
+            f"(manifest.json sha256 {package.manifest_sha256})"
+        )
+    return package
 
 
 class PackagedCitationIntentScorer:
@@ -143,7 +160,10 @@ class PackagedCitationIntentScorer:
     def __init__(self, config: CitationIntentAdapterConfig) -> None:
         self._config = config
         self._device = _resolve_device(config.device, require_gpu=config.require_gpu)
-        self._manifest, self._calibrator = _load_and_verify_package(config.package_dir)
+        self._package = _load_and_verify_package(
+            config.package_dir, allow_unapproved=config.allow_unapproved
+        )
+        self._manifest = self._package.manifest
 
         try:
             backbone_config = cast(
@@ -164,9 +184,7 @@ class PackagedCitationIntentScorer:
             self._manifest.arch, backbone, len(self._manifest.roles)
         )
         try:
-            state: dict[str, torch.Tensor] = load_file(
-                str(config.package_dir / "model.safetensors")
-            )
+            state: dict[str, torch.Tensor] = load_file(str(config.package_dir / WEIGHTS_FILE))
         except (SafetensorError, OSError, ValueError) as exc:
             raise PackageInvalid(f"could not read model.safetensors: {exc}") from None
         if any(t.dtype != torch.float32 for t in state.values()):
@@ -186,10 +204,12 @@ class PackagedCitationIntentScorer:
             raise PackageInvalid(
                 f"could not load tokenizer from {config.package_dir}: {exc}"
             ) from None
+        # Again after loading: a file replaced in between must not score under the old hashes.
+        _verify_checksums(config.package_dir, self._manifest)
         logging.getLogger("transformers.tokenization_utils_base").setLevel(logging.ERROR)
 
-    async def package_info(self) -> tuple[PackageManifest, CalibratorParams]:
-        return self._manifest, self._calibrator
+    async def package_info(self) -> VerifiedPackage:
+        return self._package
 
     def _tokenize_with_bisection(
         self, sentences: Sequence[SentenceTargets]

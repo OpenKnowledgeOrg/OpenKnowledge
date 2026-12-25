@@ -17,14 +17,18 @@ from openknowledge_core.citation_intent.errors import (
     ScorerUnavailable,
 )
 from openknowledge_core.citation_intent.io import (
+    check_output_writable,
     file_kind,
     read_mentions_file,
     records_to_mentions,
     write_scores_file,
 )
 from openknowledge_core.citation_intent.models import (
+    APPROVED_PACKAGES,
     PACKAGE_FORMAT,
+    WEIGHTS_FILE,
     ArchKind,
+    BaseModelRef,
     CalibratorParams,
     CitationIntentScore,
     CitationMentionInput,
@@ -35,6 +39,8 @@ from openknowledge_core.citation_intent.models import (
     ScoreStatus,
     ScoringSummary,
     SentenceTargets,
+    TrainingData,
+    VerifiedPackage,
 )
 from openknowledge_core.citation_intent.ports import CitationIntentScorer
 from openknowledge_core.citation_intent.service import (
@@ -43,7 +49,9 @@ from openknowledge_core.citation_intent.service import (
 )
 
 __all__ = [
+    "APPROVED_PACKAGES",
     "ArchKind",
+    "BaseModelRef",
     "CalibratorParams",
     "CitationIntentError",
     "CitationIntentScore",
@@ -64,6 +72,10 @@ __all__ = [
     "ScorerUnavailable",
     "ScoringSummary",
     "SentenceTargets",
+    "TrainingData",
+    "VerifiedPackage",
+    "WEIGHTS_FILE",
+    "check_output_writable",
     "decode_roles",
     "file_kind",
     "group_mentions",

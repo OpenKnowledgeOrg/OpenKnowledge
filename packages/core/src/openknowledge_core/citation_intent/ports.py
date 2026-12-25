@@ -9,17 +9,16 @@ import numpy as np
 import numpy.typing as npt
 
 from openknowledge_core.citation_intent.models import (
-    CalibratorParams,
-    PackageManifest,
     SentenceTargets,
+    VerifiedPackage,
 )
 
 
 class CitationIntentScorer(Protocol):
     """Loads a verified citation-intent package and predicts raw logits for grouped sentences."""
 
-    async def package_info(self) -> tuple[PackageManifest, CalibratorParams]:
-        """Return the verified package manifest and calibrator parameters."""
+    async def package_info(self) -> VerifiedPackage:
+        """Return the verified package: manifest, calibrator and identifying hashes."""
         ...
 
     async def predict_logits(

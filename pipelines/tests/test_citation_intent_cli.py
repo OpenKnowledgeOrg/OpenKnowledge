@@ -18,14 +18,15 @@ from click.testing import CliRunner
 from openknowledge_core.citation_intent import (
     PACKAGE_FORMAT,
     ROLES_7,
-    CalibratorParams,
     CitationIntentScoringService,
     DecodeRule,
+    PackageInvalid,
     PackageManifest,
     SentenceTargets,
+    VerifiedPackage,
     verify_calibrator_dict,
 )
-from openknowledge_core.citation_intent.models import CalibratorMeta
+from openknowledge_core.citation_intent.models import BaseModelRef, CalibratorMeta, TrainingData
 from openknowledge_pipelines import bootstrap, cli
 from openknowledge_pipelines.settings import CitationIntentSettings
 
@@ -57,12 +58,19 @@ def _fake_service() -> CitationIntentScoringService:
         deterministic=True,
         decode_rule=DecodeRule(threshold=0.5),
         calibrator=CalibratorMeta(kind="platt_per_class", sha256=sha),
-        files={},
+        files={"model.safetensors": "1" * 64},
+        base_model=BaseModelRef(
+            id="example/encoder", revision="0" * 40, license="apache-2.0", weights_sha256="0" * 64
+        ),
+        license="test only",
+        training_data=TrainingData(
+            description="synthetic", license="none", dataset_sha256="0" * 64
+        ),
     )
 
     class _StubScorer:
-        async def package_info(self) -> tuple[PackageManifest, CalibratorParams]:
-            return manifest, cal
+        async def package_info(self) -> VerifiedPackage:
+            return VerifiedPackage(manifest=manifest, calibrator=cal, manifest_sha256="2" * 64)
 
         async def predict_logits(
             self, sentences: Sequence[SentenceTargets], n_targets: int
@@ -92,6 +100,7 @@ def test_cli_scores_flat_parquet_and_nested_jsonl(
         assert settings.citation_intent_device == "cpu"
         assert settings.citation_intent_batch_size == 8
         assert not settings.citation_intent_require_gpu
+        assert not settings.citation_intent_allow_unapproved
         yield _fake_service()
 
     monkeypatch.setattr(bootstrap, "open_citation_intent_scorer", _open_stub)
@@ -142,6 +151,9 @@ def test_cli_scores_flat_parquet_and_nested_jsonl(
     assert summary["model_version"] == "v-cli-test"
     assert summary["device"] == "cpu"
     assert summary["versions"] == {"torch": "stub"}
+    assert summary["manifest_sha256"] == "2" * 64
+    assert summary["weights_sha256"] == "1" * 64
+    assert summary["approved"] is False
     assert summary["status"] == {"ok": 1, "context_unavailable": 1}
     rows_pq = pq.read_table(out_pq).to_pylist()  # pyright: ignore[reportUnknownMemberType]
     assert rows_pq[0]["primary_role"] == "U"
@@ -263,7 +275,11 @@ def test_cli_handles_missing_context_fields_and_output_oserror(
     assert res.exit_code == 0, res.output
     assert json.loads(res.output)["status"] == {"context_unavailable": 1}
 
-    # Output parent is an existing regular file -> OSError converted to ClickException.
+    # An unwritable output fails before the model loads: here its parent is a regular file.
+    def _must_not_open(*_: object) -> None:
+        raise AssertionError("the model was opened before the output was checked")
+
+    monkeypatch.setattr(bootstrap, "open_citation_intent_scorer", _must_not_open)
     blocking_file = tmp_path / "not_a_dir"
     blocking_file.write_text("x", encoding="utf-8")
     res_err = runner.invoke(
@@ -279,8 +295,37 @@ def test_cli_handles_missing_context_fields_and_output_oserror(
             str(blocking_file / "scores.jsonl"),
         ],
     )
-    assert res_err.exit_code != 0
+    assert isinstance(res_err.exception, SystemExit)
+    assert res_err.exit_code == 1
     assert "Traceback" not in res_err.output
+
+
+@pytest.mark.parametrize("flag", [[], ["--allow-unapproved"]])
+def test_only_the_flag_lets_an_unapproved_package_through(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: list[str]
+) -> None:
+    pytest.importorskip("torch")
+    from openknowledge_adapters import citation_intent
+
+    seen: list[bool] = []
+
+    @asynccontextmanager
+    async def connect(
+        config: citation_intent.CitationIntentAdapterConfig,
+    ) -> AsyncGenerator[object, None]:
+        seen.append(config.allow_unapproved)
+        raise PackageInvalid("stop here")
+        yield
+
+    monkeypatch.setattr(citation_intent, "connect", connect)
+    # The environment alone must not switch the check off.
+    monkeypatch.setenv("OKP_CITATION_INTENT_ALLOW_UNAPPROVED", "true")
+    source = tmp_path / "in.jsonl"
+    source.write_text(json.dumps({"citing_id": 1, "cited_id": 2}) + "\n", encoding="utf-8")
+    paths = ["--package", tmp_path, "--input", source, "--output", tmp_path / "out.jsonl"]
+    result = CliRunner().invoke(cli.main, ["citation-intent", "score", *map(str, paths), *flag])
+    assert "stop here" in result.output
+    assert seen == [bool(flag)]
 
 
 async def test_bootstrap_reraises_non_encoder_import_error(

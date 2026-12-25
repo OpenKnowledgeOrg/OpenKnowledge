@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import re
 import secrets
 import threading
 from collections.abc import AsyncIterator
@@ -697,18 +698,38 @@ async def test_renewal_keeps_the_session(hosted: Hosted) -> None:
     assert SESSION_COOKIE not in browser.cookies
 
 
-@pytest.mark.parametrize("remember", [False, True])
+@pytest.mark.parametrize(
+    ("login", "site", "remember"),
+    [
+        (LOGIN, "same-origin", False),
+        (f"{LOGIN}?remember=true", "same-origin", True),
+        # A link on another site cannot choose this for somebody.
+        (f"{LOGIN}?remember=true", "cross-site", False),
+    ],
+)
 async def test_only_a_remembered_session_outlives_the_browser(
-    hosted: Hosted, remember: bool
+    hosted: Hosted, monkeypatch: pytest.MonkeyPatch, login: str, site: str, remember: bool
 ) -> None:
-    # Every request has to renew this session.
-    hosted.workos.lifetime = 0
-    params = await hosted.start(f"{LOGIN}?remember=true" if remember else LOGIN)
-    signed_in = await hosted.browser.get(CALLBACK, params=params)
-    for response in (signed_in, await hosted.browser.get(PAPER)):
+    def lifetime(response: httpx.Response) -> int | None:
         cookies = response.headers.get_list("set-cookie")
         [kept] = [cookie for cookie in cookies if cookie.startswith(SESSION_COOKIE)]
-        assert ("Max-Age=1209600" in kept) is remember and "expires=" not in kept.lower()
+        assert "expires=" not in kept.lower()
+        age = re.search(r"Max-Age=(\d+)", kept)
+        return int(age[1]) if age else None
+
+    # Every request has to renew this session.
+    hosted.workos.lifetime = 0
+    hosted.browser.headers["sec-fetch-site"] = site
+    params = await hosted.start(login)
+    first = lifetime(await hosted.browser.get(CALLBACK, params=params))
+    day = 24 * 3600
+    monkeypatch.setattr("services.app.user.cookies.time", lambda: time() + day)
+    renewed = lifetime(await hosted.browser.get(PAPER))
+    if remember:
+        assert first == pytest.approx(14 * day, abs=60)
+        assert renewed == pytest.approx(13 * day, abs=60)
+    else:
+        assert first is None and renewed is None
 
 
 async def test_a_person_deleted_at_workos_is_signed_out(hosted: Hosted) -> None:
@@ -834,8 +855,11 @@ async def test_waiting_for_workos_stops_neither_signed_in_people_nor_search(
             ]
         else:
             flood = [browser.get(SESSION, headers=expired(f"user_{n}", n)) for n in range(40)]
-        waiting = [asyncio.create_task(request) for request in flood]
-        _, held = await asyncio.wait(waiting, timeout=0.5)
+        held = {asyncio.create_task(request) for request in flood}
+        # Until all others are refused, however slow the machine is.
+        async with asyncio.timeout(places.wait_seconds):
+            while len(held) > places.slots + places.waiting:
+                _, held = await asyncio.wait(held, return_when=asyncio.FIRST_COMPLETED)
         assert len(held) == places.slots + places.waiting
         async with asyncio.timeout(1):
             # Several tabs, whose token is still valid.

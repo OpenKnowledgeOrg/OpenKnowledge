@@ -18,7 +18,10 @@ from pydantic import (
 
 PACKAGE_FORMAT: Literal["citation-intent-package/1"] = "citation-intent-package/1"
 
+WEIGHTS_FILE = "model.safetensors"
+
 Sha256Hex = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+GitRevision = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{40}$")]
 type ArchKind = Literal["multi_target", "per_target"]
 type TaxonomyKind = Literal["7class", "4class"]
 type Role7 = Literal["B", "M", "U", "E", "S", "D", "F"]
@@ -43,6 +46,27 @@ class CalibratorMeta(BaseModel):
     fitted_on: str = ""
 
 
+class BaseModelRef(BaseModel):
+    """The pretrained encoder a package was trained from."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    id: str = Field(min_length=1)
+    revision: GitRevision
+    license: str = Field(min_length=1)
+    weights_sha256: Sha256Hex
+
+
+class TrainingData(BaseModel):
+    """What a package was trained on and under which licence the text is available."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    description: str = Field(min_length=1)
+    license: str = Field(min_length=1)
+    dataset_sha256: Sha256Hex
+
+
 class PackageManifest(BaseModel):
     """Subset of ``manifest.json`` required to verify and run a packaged citation-intent model."""
 
@@ -59,6 +83,10 @@ class PackageManifest(BaseModel):
     decode_rule: DecodeRule
     calibrator: CalibratorMeta
     files: Mapping[str, Sha256Hex]
+    base_model: BaseModelRef
+    license: str = Field(min_length=1)
+    """Terms for the trained weights themselves."""
+    training_data: TrainingData
 
     @field_validator("roles")
     @classmethod
@@ -87,6 +115,31 @@ class CalibratorParams(BaseModel):
     n: NonNegativeInt
     positives: tuple[float, ...]
     sha256: Sha256Hex
+
+
+# Approved releases: model version -> SHA-256 of its manifest.json. The manifest lists the
+# checksum of every other file, so this one hash fixes the whole package.
+APPROVED_PACKAGES: dict[str, str] = {
+    "v1.0.1": "7dab4ca79e440c87c706e26e332121e7a785485f6b0600956910e7d791a62629",
+}
+
+
+class VerifiedPackage(BaseModel):
+    """A package whose files match its manifest, with the hashes that identify it."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    manifest: PackageManifest
+    calibrator: CalibratorParams
+    manifest_sha256: Sha256Hex
+
+    @property
+    def weights_sha256(self) -> str:
+        return self.manifest.files[WEIGHTS_FILE]
+
+    @property
+    def approved(self) -> bool:
+        return APPROVED_PACKAGES.get(self.manifest.model_version) == self.manifest_sha256
 
 
 class CitationMentionInput(BaseModel):
@@ -137,6 +190,8 @@ class CitationIntentScore(BaseModel):
     confidence: float | None = None
     edge_weight_hint: float | None = None
     model_version: str
+    manifest_sha256: Sha256Hex
+    weights_sha256: Sha256Hex
     calibrator_sha256: Sha256Hex
     deterministic: bool
 
@@ -147,6 +202,9 @@ class ScoringSummary(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     model_version: str
+    manifest_sha256: Sha256Hex
+    weights_sha256: Sha256Hex
+    approved: bool
     device: str
     versions: dict[str, str]
     citations: NonNegativeInt
