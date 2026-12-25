@@ -7,10 +7,11 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.staticfiles import StaticFiles
+from feedback_kit import Store
 from starlette.responses import Response
 from starlette.types import Scope
 
-from services.app import papers
+from services.app import feedback, papers
 from services.app.ingress import require_edge
 from services.app.limits import Limiter
 from services.app.settings import Settings
@@ -60,6 +61,8 @@ def create_app(
     router = APIRouter(prefix="/api/v1", dependencies=[Depends(through_edge)])
     router.include_router(sessions.routes())
     router.include_router(papers.routes(config, sessions, limiter))
+    if config.ok_feedback and sessions.database:
+        router.include_router(feedback.routes(config, Store(sessions.database), limiter))
     app.include_router(router)
     if dist.is_dir():
         if (dist / "assets").is_dir():

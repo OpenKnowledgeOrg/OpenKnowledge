@@ -180,6 +180,29 @@ invitation. The team manages people in the WorkOS dashboard, in the environment 
 The row holds the WorkOS ID and a few dates, but no name or address. Somebody who was removed and is
 invited again gets a new, empty account.
 
+### Feedback
+
+`OK_FEEDBACK=true` mounts the `feedback-kit` package at `POST /api/v1/feedback` for everybody,
+signed in or not. It shares the database of `OK_APP_MODE=workos` and needs migration `00005`, so it
+is off by default and an image without the table starts. `feedback` in `GET /api/v1/session` tells
+the web client whether it is on. The edge, origin and client address checks of search apply. An
+entry holds the topic, the message, the page path, what the form showed with it, such as the page
+title or a paper ID, and an email address only if one was given. Entries are deleted after 365 days,
+a few with each new one. The app can add and delete entries but not read them, and the logs name
+only the route and the status.
+
+Before migration `00005`, run this once as `postgres` in the database:
+
+```sql
+CREATE ROLE feedback_writer NOLOGIN;
+CREATE ROLE feedback_reader NOLOGIN;
+CREATE SCHEMA feedback AUTHORIZATION app_owner;
+GRANT feedback_writer TO app_runtime;
+```
+
+Whoever reads feedback needs `feedback_reader`, which lists entries, marks them and deletes them. One
+address can send 5 at once and then one every 6 minutes, and everybody together 1,000 a day.
+
 ## Public search
 
 Search is `POST /api/v1/papers` with a JSON search request, so the search text never appears in
@@ -217,8 +240,8 @@ Receiving a search body has its own slots, so slow senders never take search slo
 documents only the `Full` mode of [Request Body Buffering](https://developers.cloudflare.com/rules/configuration-rules/settings/#request-body-buffering)
 as holding a request back until its body is complete, and that is not the default. Searches and
 paper pages together run or wait with at most 25 requests per client, 48 for two clients and 64
-in total. With at most 30 account requests that makes 94, which fit into a Cloud Run
-concurrency of 100.
+in total. With at most 30 account requests and 4 for feedback that makes 98, which fit into a
+Cloud Run concurrency of 100.
 
 Account requests have places of their own, separate for each thing they wait for, so a WorkOS that
 hangs or a flood of callbacks does not take the places of people whose access token is still valid.

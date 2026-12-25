@@ -93,6 +93,8 @@ RENEWALS = Places(slots=4, slots_per_client=4, wait_seconds=3, waiting=6)
 # second, ten people behind it can come back within two seconds, right after a start as well. If all
 # ten come at the same instant, eight are admitted. More would take places that are left for search.
 SIGN_INS = Places(slots=4, slots_per_client=4, wait_seconds=3, waiting=4)
+# Feedback, from receiving it to storing it. Few, since a slow sender holds one for its whole body.
+FEEDBACK = Places(slots=2, slots_per_client=1, wait_seconds=3, waiting=2, waiting_per_client=1)
 
 
 @dataclass

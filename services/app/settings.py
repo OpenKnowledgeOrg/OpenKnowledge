@@ -37,6 +37,8 @@ class Settings(CallerSettings):
     )
     ok_database_user: str | None = Field(default=None, min_length=1)
     ok_database_name: str = Field(default="openknowledge", min_length=1)
+    # Needs the table of migration 00005, so it stays off until that has run.
+    ok_feedback: bool = False
 
     @property
     def hosted(self) -> bool:
@@ -68,6 +70,8 @@ class Settings(CallerSettings):
                 )
             if self.ok_search_url and self.ok_search_url.scheme != "https":
                 raise ValueError("WorkOS mode requires HTTPS search")
+        if self.ok_feedback and self.ok_app_mode != "workos":
+            raise ValueError("OK_FEEDBACK needs the database of OK_APP_MODE=workos")
         if self.hosted and not self.ok_edge_secret:
             raise ValueError("Login and public search require OK_EDGE_SECRET")
         if self.ok_app_mode == "dev":

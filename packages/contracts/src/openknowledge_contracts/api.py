@@ -241,6 +241,8 @@ class SessionResponse(BaseModel):
     mode: LoginMode
     # Search and paper pages work without login.
     public_search: bool
+    # POST /feedback stores what the form sends.
+    feedback: bool = False
     # There is a session, even if its account could not be checked.
     authenticated: bool
     account: AccountState

@@ -25,6 +25,8 @@ openknowledge-contracts = { workspace = true }
 openknowledge-core = { workspace = true }
 openknowledge-adapters = { workspace = true }
 openknowledge-pipelines = { workspace = true }
+# Until feedback-kit has a home: the wheel of its commit, put there by hand and never committed.
+feedback-kit = { path = "vendor/feedback_kit-0.1.0-py3-none-any.whl" }
 
 [dependency-groups]
 postgres = ["asyncpg>=0.32,<1", "sqlalchemy[asyncio]>=2.1.10,<3"]
@@ -32,6 +34,7 @@ graph = [{ include-group = "postgres" }]
 app = [
     { include-group = "postgres" },
     "cloud-sql-python-connector[asyncpg]>=1.24.4,<2",
+    "feedback-kit",
     "workos>=11.1.1,<12",
 ]
 services = [

@@ -14,6 +14,7 @@ from cryptography.fernet import Fernet
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import SecretStr
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from openknowledge_contracts.api import (
     AccountState,
@@ -66,10 +67,13 @@ class Sessions:
         self._config = config
         self._limiter = limiter
         self._hosted: _Hosted | None = None
+        # Shared with feedback. Accounts closes it.
+        self.database: AsyncEngine | None = None
         if config.ok_app_mode == "workos":
             workos = WorkOS(config, limiter)
             sql = CloudSQL(config)
-            accounts = Accounts(pool(connect or sql.connect), workos.issuer)
+            self.database = pool(connect or sql.connect)
+            accounts = Accounts(self.database, workos.issuer)
             self._hosted = _Hosted(workos, accounts, sql)
         key = config.ok_cookie_key or SecretStr(Fernet.generate_key().decode())
         self.cookies = Cookies(key, secure=config.ok_app_mode != "dev")
@@ -239,6 +243,7 @@ class Sessions:
             return SessionResponse(
                 mode=mode,
                 public_search=self._config.ok_public_search,
+                feedback=self._config.ok_feedback,
                 authenticated=authenticated,
                 account=state,
                 introduction=introduction,
