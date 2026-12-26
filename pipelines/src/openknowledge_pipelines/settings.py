@@ -228,3 +228,12 @@ class ScheduleSettings(CommonSettings):
     sync_schedule_enabled: bool = False
     openalex_check_schedule_enabled: bool = False
     """Each check downloads about 800 GB and reindexes every paper when a release is new."""
+
+
+class CitationIntentSettings(CommonSettings):
+    """``okp citation-intent score``: local or GPU packaged citation-intent scoring."""
+
+    citation_intent_device: Literal["auto", "cpu", "mps", "cuda"] = "auto"
+    citation_intent_batch_size: int = Field(default=32, ge=1, le=1024)
+    citation_intent_require_gpu: bool = False
+    citation_intent_allow_unapproved: bool = False

@@ -15,8 +15,17 @@ from openknowledge_contracts.api import (
     SearchRequest,
     SearchResponse,
 )
+from openknowledge_contracts.resolve import MAX_RESOLVE_BODY, ResolveRequest, ResolveResponse
 from services.app.ingress import Client, identify, require_origin
-from services.app.limits import DETAIL, SEARCH, SEARCH_BODY, UPSTREAM_SECONDS, Limiter
+from services.app.limits import (
+    DETAIL,
+    RESOLVE,
+    RESOLVING,
+    SEARCH,
+    SEARCH_BODY,
+    UPSTREAM_SECONDS,
+    Limiter,
+)
 from services.app.settings import Settings
 from services.app.user.sessions import Sessions
 from services.http import Problem, connected, fetch, read_json
@@ -41,6 +50,7 @@ _METADATA = {
     "source",
     "release",
     "licence",
+    "citation",
     "snapshot",
 }
 _NO_TEXT = {
@@ -55,6 +65,29 @@ _NO_TEXT = {
 
 def _without_text[T: Paper](paper: T) -> T:
     return type(paper).model_validate({**paper.model_dump(include=_METADATA), **_NO_TEXT})
+
+
+async def search[T: BaseModel](
+    config: Settings, request: Request, path: str, model: type[T], body: BaseModel | None = None
+) -> T:
+    """Ask the private search service. The caller holds a place for it."""
+    if not config.ok_search_url:
+        raise Problem(503, "upstream_unavailable")
+    auth = await authorization(config, config.ok_search_url)
+    headers = {"Authorization": auth, "X-Request-ID": request.state.request_id}
+    if config.ok_search_auth == "cloud_run":
+        headers["X-Serverless-Authorization"] = auth
+    upstream = httpx.Request(
+        "POST" if body else "GET",
+        f"{config.ok_search_url}v1/{path}",
+        json=body.model_dump(mode="json", exclude_none=True) if body else None,
+        headers=headers,
+    )
+    payload = await fetch(upstream, seconds=UPSTREAM_SECONDS, internal=True)
+    try:
+        return model.model_validate_json(payload, strict=True)
+    except ValidationError:
+        raise Problem(503, "upstream_unavailable") from None
 
 
 def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
@@ -72,27 +105,6 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
         hidden = config.ok_public_search and not config.ok_public_abstracts
         return _without_text(paper) if hidden else paper
 
-    async def read[T: BaseModel](
-        request: Request, path: str, model: type[T], query: SearchRequest | None = None
-    ) -> T:
-        if not config.ok_search_url:
-            raise Problem(503, "upstream_unavailable")
-        auth = await authorization(config, config.ok_search_url)
-        headers = {"Authorization": auth, "X-Request-ID": request.state.request_id}
-        if config.ok_search_auth == "cloud_run":
-            headers["X-Serverless-Authorization"] = auth
-        upstream = httpx.Request(
-            "POST" if query else "GET",
-            f"{config.ok_search_url}v1/{path}",
-            json=query.model_dump(exclude_none=True) if query else None,
-            headers=headers,
-        )
-        payload = await fetch(upstream, seconds=UPSTREAM_SECONDS, internal=True)
-        try:
-            return model.model_validate_json(payload, strict=True)
-        except ValidationError:
-            raise Problem(503, "upstream_unavailable") from None
-
     @router.post("/papers")
     async def papers(
         request: Request, client: Annotated[Client, Depends(admitted)]
@@ -105,7 +117,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
         if config.ok_public_search and query.offset + query.limit > PUBLIC_WINDOW:
             raise Problem(400, "invalid_parameter")
         async with connected(request), limiter.admit(client, SEARCH):
-            page = await read(request, "papers", SearchResponse, query)
+            page = await search(config, request, "papers", SearchResponse, query)
         page.data = [visible(paper) for paper in page.data]
         following = page.meta.next_offset
         if config.ok_public_search and following and following + query.limit > PUBLIC_WINDOW:
@@ -117,11 +129,33 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
         request: Request, client: Annotated[Client, Depends(admitted)], paper_id: CorpusId
     ) -> PaperDetail:
         async with connected(request), limiter.admit(client, DETAIL):
-            result = await read(request, f"papers/{paper_id}", PaperLookup)
+            result = await search(config, request, f"papers/{paper_id}", PaperLookup)
         if result.data is None:
             raise Problem(404, "paper_not_found")
         if result.data.id != paper_id:
             raise Problem(503, "upstream_unavailable")
         return visible(result.data)
+
+    @router.post("/papers/resolve")
+    async def resolve(
+        request: Request, client: Annotated[Client, Depends(admitted)]
+    ) -> ResolveResponse:
+        if request.url.query:
+            raise Problem(400, "invalid_parameter")
+        limiter.spend(client, RESOLVE)
+        async with limiter.admit(client, SEARCH_BODY):
+            found = await read_json(request, ResolveRequest, limit=MAX_RESOLVE_BODY)
+        # Takes the place of a search, which shares the slots of the search service.
+        async with (
+            connected(request),
+            limiter.hold(client, RESOLVING),
+            limiter.hold(client, SEARCH),
+        ):
+            result = await search(config, request, "papers/resolve", ResolveResponse, found)
+        if len(result.data) != len(found.references):
+            raise Problem(503, "upstream_unavailable")
+        for resolution in result.data:
+            resolution.papers = [visible(paper) for paper in resolution.papers]
+        return result
 
     return router

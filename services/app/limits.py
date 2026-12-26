@@ -62,6 +62,8 @@ SEARCH = Work(
     slots_per_client=2,
     # Outlasts most searches, so a short burst waits for its turn.
     wait_seconds=5,
+    # Four fewer than the others: three for exports and one for a resolve request that waits.
+    waiting=12,
 )
 # Receiving a search. A slow sender holds one of these slots and never one for searching, and
 # broken bodies count too. One client gets few, but a few clients can take all of them.
@@ -72,17 +74,57 @@ SEARCH_BODY = Work(
     slots_per_client=4,
     wait_seconds=BODY_SECONDS,
 )
+# Matching a reference list, up to 25 references a request, which the browser sends one after
+# another. A list of 300 takes 12 requests within the burst, and a longer one waits for the budget.
+RESOLVE = Rate(per_minute=20, burst=12)
+# One resolve request at a time, of all clients, takes or waits for a search place, so that lists
+# leave the other places to searches. One request of another client may wait as long as a search
+# can run, and takes the place before the next request of the list that held it.
+RESOLVING = Places(
+    slots=1, slots_per_client=1, wait_seconds=READ_SECONDS, waiting=1, waiting_per_client=1
+)
 # Budgets of one session, so that a stolen cookie spends nothing of its owner's other sessions.
 # Without public search, every search and lookup needs a check.
 ACCOUNT = Rate(per_minute=SEARCH.per_minute + DETAIL.per_minute, burst=SEARCH.burst + DETAIL.burst)
+# Library changes and exports, per person. Receiving a body holds one of these places, so a slow
+# sender takes no place of an account check. The rest runs in the places below. The places are
+# shared by the instance, and one person never takes all of them. A body arrives in milliseconds,
+# so a short burst waits here and then in the place of its check, not refused.
+LIBRARY = Work(
+    per_minute=120,
+    burst=60,
+    slots=2,
+    slots_per_client=1,
+    wait_seconds=BODY_SECONDS,
+    waiting=2,
+    waiting_per_client=1,
+)
+# Library questions with a body: filtering the papers and which results are saved. Apart from
+# changes, so that a page of search results or typing in a filter never uses those up. They give
+# way to changes and never wait: the browser asks again.
+LIBRARY_READS = Work(
+    per_minute=SEARCH.per_minute + DETAIL.per_minute,
+    burst=SEARCH.burst + DETAIL.burst,
+    slots=2,
+    slots_per_client=1,
+    wait_seconds=BODY_SECONDS,
+    waiting=0,
+    waiting_per_client=0,
+)
+# Exports, from the first query until the file is sent or given up: it is in memory all along. Three
+# files of at most 24 MiB fit in an instance, one for each person.
+DOWNLOADS = Places(slots=3, slots_per_client=1, wait_seconds=5, waiting=0, waiting_per_client=0)
+# Building the file, which takes a CPU. One at a time, and the other downloads wait for it.
+EXPORTS = Places(slots=1, slots_per_client=1, wait_seconds=5, waiting=2, waiting_per_client=1)
 # Calls to WorkOS, whose limits all users share. A session needs one renewal in 5 minutes, but
 # every tab that is open then makes its own.
 RENEWAL = Rate(per_minute=10, burst=20)
 # Apart from renewals, so that these cannot use up what ends the session.
 SIGN_OUT = Rate(per_minute=5, burst=5)
 
-# Places for account requests, by what they wait for. Each request uses one kind only. Running and
-# waiting they take at most 30 of the 100 requests of an instance, and searches and paper pages 64.
+# Places for account requests, by what they wait for. Each request uses one kind at a time. Running
+# and waiting they take at most 30 of the 100 requests of an instance, searches and paper pages 61,
+# library bodies 6 and exports 3.
 # Only the first part of a sign-out, which writes to Postgres, runs outside of them.
 # Checks of a valid token need only Postgres and take milliseconds. Per person, enough for ten tabs
 # at once, and one person never runs them all.

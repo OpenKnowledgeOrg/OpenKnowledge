@@ -1,11 +1,15 @@
 """Allowlist the paper fields returned by the papers v2 and v3 indices."""
 
+from datetime import date
 from typing import Literal
 
 from pydantic import BaseModel, Field, NonNegativeInt, PositiveInt
 
 from openknowledge_contracts.api import (
+    MAX_CITED_AUTHORS,
     WINDOW,
+    Citation,
+    CitedPaper,
     Flow,
     Identifier,
     Paper,
@@ -40,6 +44,13 @@ class Source(BaseModel):
     source_release: ReleaseId | None = None
     authors: list[str | None] | None = Field(default=None, max_length=5)
     author_count: NonNegativeInt | None = None
+    # Only in lookups for references.
+    cited_authors: list[str | None] | None = Field(default=None, max_length=MAX_CITED_AUTHORS)
+    journal: str | None = None
+    volume: str | None = None
+    pages: str | None = None
+    publicationdate: str | None = None
+    publicationtypes: list[str] | None = Field(default=None, max_length=16)
 
 
 class Fields(BaseModel):
@@ -87,6 +98,26 @@ class Hit(BaseModel):
             licence=None,
         )
 
+    def citation(self) -> Citation:
+        s = self.source
+        if s.cited_authors is None or s.publicationtypes is None:
+            raise Problem(503, "upstream_unavailable")
+        try:
+            published = date.fromisoformat(s.publicationdate or "")
+        except ValueError:
+            published = None
+        return Citation(
+            authors=s.cited_authors,
+            journal=s.journal,
+            volume=s.volume,
+            pages=s.pages,
+            publication_date=published,
+            publication_types=s.publicationtypes,
+        )
+
+    def cited(self) -> CitedPaper:
+        return CitedPaper(**self.paper().model_dump(), citation=self.citation())
+
 
 class Total(BaseModel):
     value: NonNegativeInt
@@ -130,7 +161,7 @@ class Reply(BaseModel):
         words = self.suggest.spelling if self.suggest else []
         return {w.text: w.options[0].text for w in words if w.options and w.options[0].score >= 0.8}
 
-    def page(self, request: SearchRequest, interpretation: Flow | Identifier) -> SearchResponse:
+    def _complete(self) -> None:
         if (
             self.terminated_early
             or self.shards.failed
@@ -139,6 +170,24 @@ class Reply(BaseModel):
             raise Problem(503, "upstream_unavailable")
         if self.timed_out:
             raise Problem(504, "upstream_timeout")
+
+    def found(self, ids: list[str]) -> list[CitedPaper]:
+        """The papers of a lookup by ID, in the order of ``ids``."""
+        self._complete()
+        hits, total = self.hits.hits, self.hits.total
+        papers = {paper.id: paper for paper in (hit.cited() for hit in hits)}
+        if (
+            total.relation != "eq"
+            or total.value != len(hits)
+            or len(papers) != len(hits)
+            or not papers.keys() <= set(ids)
+            or len({hit.index for hit in hits}) > 1
+        ):
+            raise Problem(503, "upstream_unavailable")
+        return [papers[i] for i in ids if i in papers]
+
+    def page(self, request: SearchRequest, interpretation: Flow | Identifier) -> SearchResponse:
+        self._complete()
         hits, total = self.hits.hits, self.hits.total
         indices = {hit.index for hit in hits}
         minimum = min(request.limit, max(total.value - request.offset, 0))

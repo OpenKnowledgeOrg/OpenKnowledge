@@ -5,20 +5,31 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import date
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
 from click.testing import CliRunner
 
-from openknowledge_contracts.api import MAX_ABSTRACT, MAX_PAGE, SearchRequest
+from openknowledge_contracts.api import (
+    MAX_ABSTRACT,
+    MAX_CITED_AUTHORS,
+    MAX_LOOKUP,
+    MAX_PAGE,
+    Citation,
+    PaperBatch,
+    SearchRequest,
+)
+from openknowledge_contracts.search.contract import index_body
+from openknowledge_contracts.search.papers import PAPERS as PAPERS_CONTRACT
 from openknowledge_pipelines import cli
 from openknowledge_pipelines.index_deployment import search_index
-from services.search.query import build_query
+from services.search.query import build_lookup, build_query
 from services.search.result import Reply
 from tests import test_load_e2e as load_e2e
 from tests.test_alpha_search import check_indexed_search
 from tests.test_load_e2e import BUCKET, FIXTURE, archive, archive_diff, ran
+from tests.test_resolve_papers import check_common_titles, check_resolve
 
 # The same compose stack, started once more for this module, and the same skip without Docker.
 ports = load_e2e.ports
@@ -113,6 +124,8 @@ def test_a_base_pass_then_a_diff_pass_keep_the_index_current(ports: dict[str, st
         f"http://127.0.0.1:{ports['OPENSEARCH_PORT']}/_alias/papers"
     ).json().keys() == {physical}
     asyncio.run(check_indexed_search(f"http://127.0.0.1:{ports['OPENSEARCH_PORT']}", physical))
+    asyncio.run(check_resolve(f"http://127.0.0.1:{ports['OPENSEARCH_PORT']}", physical))
+    asyncio.run(check_common_titles(f"http://127.0.0.1:{ports['OPENSEARCH_PORT']}"))
     assert paper_ids(ports, "https://arxiv.org/abs/2609.00001v7") == ["101"]
     hits = search(ports, {"match_phrase": {"title": "A Synthetic Paper"}})
     assert [hit["_source"]["corpusid"] for hit in hits] == ["101"]
@@ -173,8 +186,11 @@ def test_store_bounds_paper_text_before_transport(ports: dict[str, str]) -> None
         "venue": "\x02" * 600,
         "abstract": "\x03" * 2000,
         "tldr": "\x04" * 500,
-        "authors": [{"name": "A" * 300}] * 7,
+        "authors": [{"name": "A" * 300}] * 120,
         "externalids": {"DOI": "x" * 2000},
+        "journal": {"name": "J" * 600, "volume": " ", "pages": "x" * 65},
+        "publicationdate": "2026-01-02",
+        "publicationtypes": [" Review ", "", " ", "x" * 65, *["Study"] * 20],
     }
     variants = {
         42: {"abstract": abstract},
@@ -211,5 +227,87 @@ def test_store_bounds_paper_text_before_transport(ports: dict[str, str]) -> None
         assert paper.abstract == abstract[:599] + "…"
         assert paper.title == "sample " + "\x01" * 2040 + "…"
         assert paper.venue == "\x02" * 511 + "…"
-        assert paper.author_count == 7 and paper.authors == ["A" * 255 + "…"] * 5
+        assert paper.author_count == 120 and paper.authors == ["A" * 255 + "…"] * 5
         assert paper.ids.doi is None
+    ids = [str(cid) for cid in range(42, 42 + MAX_LOOKUP)]
+    payload = httpx.post(f"{url}/_search", json=build_lookup(ids)).raise_for_status().content
+    assert len(payload) < 2 * 1024 * 1024
+    found = Reply.model_validate_json(payload, strict=True).found(ids)
+    assert len(PaperBatch(data=found).model_dump_json().encode()) < 2 * 1024 * 1024
+    assert [paper.id for paper in found] == ids
+    assert found[0].citation == Citation(
+        authors=["A" * 255 + "…"] * MAX_CITED_AUTHORS,
+        journal="J" * 511 + "…",
+        volume=None,
+        pages=None,
+        publication_date=date(2026, 1, 2),
+        publication_types=["Review", *["Study"] * 15],
+    )
+
+
+def test_cover_bonus_finds_the_paper_with_every_word(ports: dict[str, str]) -> None:
+    """A surname and a title word find the paper that has both over a better-cited near miss."""
+    url = f"http://127.0.0.1:{ports['OPENSEARCH_PORT']}/cover-papers"
+    created = index_body(PAPERS_CONTRACT, shards=1)
+    httpx.put(
+        url, json={"mappings": created.mappings, "settings": created.settings}
+    ).raise_for_status()
+    papers = [
+        # Both words, one in the authors, and no citations.
+        {"corpusid": "1", "title": "Graph theory", "authors": [{"name": "Ann Smith"}]},
+        # "graph" as well in its title, "smith" only in the abstract, and many citations.
+        {
+            "corpusid": "2",
+            "title": "Graph algorithms",
+            "abstract": "Smith normal forms of graph matrices.",
+            "authors": [{"name": "Bo Lee"}],
+            "citationcount": 100_000,
+        },
+        # Other papers by Smiths, so that the surname is common, as it is in the real index.
+        *(
+            {"corpusid": str(i), "title": f"Protein folding {i}", "authors": [{"name": "J. Smith"}]}
+            for i in range(3, 11)
+        ),
+        # The analyzer keeps "802.11" as one term and splits Han text into one term per character.
+        {"corpusid": "11", "title": "802.11 wireless networks", "authors": [{"name": "Kim"}]},
+        {"corpusid": "12", "title": "神 graph", "authors": [{"name": "Wu"}]},
+        {"corpusid": "13", "title": "神经 graph", "authors": [{"name": "Wu"}]},
+    ]
+    rows = [line for paper in papers for line in ('{"index":{}}', json.dumps(paper))]
+    bulk = httpx.post(
+        f"{url}/_bulk?refresh=true",
+        content="\n".join(rows) + "\n",
+        headers={"Content-Type": "application/x-ndjson"},
+    )
+    assert not bulk.raise_for_status().json()["errors"]
+
+    def ranked(body: dict[str, Any]) -> list[str]:
+        payload = httpx.post(f"{url}/_search", json=body).raise_for_status().content
+        ids = [hit.paper().id for hit in Reply.model_validate_json(payload).hits.hits]
+        return [i for i in ids if i in ("1", "2")]
+
+    _, body = build_query(SearchRequest(q="smith graph"))
+    assert ranked(body) == ["1", "2"]
+    # Without the bonus the citations win, so the bonus is what puts the first paper first.
+    rescore = cast(list[Any], body["rescore"])
+    scored: list[dict[str, Any]] = rescore[0]["query"]["rescore_query"]["bool"]["should"]
+    scored[:] = [clause for clause in scored if "constant_score" not in clause]
+    assert ranked(body) == ["2", "1"]
+    # A corrected word counts too, as written or as corrected.
+    _, body = build_query(SearchRequest(q="smiht graph"), fixes={"smiht": "smith"})
+    assert ranked(body) == ["1", "2"]
+
+    def covered(q: str) -> set[str]:
+        """The papers that earn the bonus, as the index's analyzer decides it."""
+        _, body = build_query(SearchRequest(q=q))
+        rescore = cast(list[Any], body["rescore"])
+        scored: list[dict[str, Any]] = rescore[0]["query"]["rescore_query"]["bool"]["should"]
+        [cover] = [clause for clause in scored if "constant_score" in clause]
+        payload = httpx.post(f"{url}/_search", json={"query": cover, "size": 20})
+        return {
+            hit["_source"]["corpusid"] for hit in payload.raise_for_status().json()["hits"]["hits"]
+        }
+
+    assert covered("802.11 wireless") == {"11"}
+    # Every character of a Han word, not only one of them.
+    assert covered("graph 神经") == {"13"}

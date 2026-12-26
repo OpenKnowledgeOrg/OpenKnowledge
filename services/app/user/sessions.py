@@ -14,6 +14,7 @@ from cryptography.fernet import Fernet
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import SecretStr
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from openknowledge_contracts.api import (
     AccountState,
@@ -38,6 +39,7 @@ _SIGN_OUT_SECONDS = 3
 # The only places a sign-in can end, apart from the sign-out page of WorkOS. "retry": start again,
 # "unavailable": try again later.
 _HOME = "/"
+_LIBRARY = "/library/"
 _RETRY = "/?sign_in=retry"
 _UNAVAILABLE = "/?sign_in=unavailable"
 
@@ -66,10 +68,13 @@ class Sessions:
         self._config = config
         self._limiter = limiter
         self._hosted: _Hosted | None = None
+        # Shared with the library. None in dev, which has no database.
+        self.engine: AsyncEngine | None = None
         if config.ok_app_mode == "workos":
             workos = WorkOS(config, limiter)
             sql = CloudSQL(config)
-            accounts = Accounts(pool(connect or sql.connect), workos.issuer)
+            self.engine = pool(connect or sql.connect)
+            accounts = Accounts(self.engine, workos.issuer)
             self._hosted = _Hosted(workos, accounts, sql)
         key = config.ok_cookie_key or SecretStr(Fernet.generate_key().decode())
         self.cookies = Cookies(key, secure=config.ok_app_mode != "dev")
@@ -151,12 +156,29 @@ class Sessions:
                 self.cookies.drop(request)
             raise
 
+    def grant(self, request: Request, *, change: bool) -> Grant:
+        """The session of a request, read without a call. A change must come from our own page."""
+        return self._grant_to_change(request) if change else self._grant(request)
+
+    def latest(self, request: Request, grant: Grant) -> Grant:
+        """The session after a renewal earlier in this request. A refresh token works once."""
+        return self.cookies.kept(request) or grant
+
+    @asynccontextmanager
+    async def account(self, request: Request, grant: Grant) -> AsyncGenerator[Account]:
+        """The checked account. The block shares the check's place and time.
+
+        A Problem from the block passes, but a 429 or 503 becomes accounts_unavailable.
+        """
+        async with self._account(request, grant) as account:
+            yield account
+
     async def require_account(self, request: Request) -> None:
         async with self._account(request, self._grant(request)):
             pass
 
     async def _finish(self, request: Request, hosted: _Hosted, response: Response) -> str:
-        """Complete a sign-in and return where to go. Nothing in the request can choose that."""
+        """Complete a sign-in and return where to go. The request can only choose the library."""
         client = identify(request, self._config)
         try:
             self._limiter.spend(client, LOGIN)
@@ -193,7 +215,7 @@ class Sessions:
             return _RETRY
         request.state.outcome = "signed_in"
         request.state.account = account.id
-        return _HOME
+        return _LIBRARY if attempt.library else _HOME
 
     async def _end(self, request: Request, hosted: _Hosted, grant: Grant) -> str:
         """End the session here and at WorkOS, or at least at one of them. Return where to go."""
@@ -267,7 +289,10 @@ class Sessions:
                     refresh_token="",
                 )
                 self.cookies.keep(request, grant)
-                return RedirectResponse(_HOME, 303)
+                return RedirectResponse(_LIBRARY if query.library else _HOME, 303)
+            # Other sites may link here, but only our own page can ask to stay signed in.
+            if request.headers.get("sec-fetch-site") != "same-origin":
+                query = query.model_copy(update={"remember": False})
             url, attempt = await self._hosted.workos.begin(query)
             response = RedirectResponse(url, 303)
             self.cookies.begin(response, attempt)

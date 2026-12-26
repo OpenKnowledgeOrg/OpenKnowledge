@@ -7,6 +7,7 @@ import secrets
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from datetime import date
 from functools import partial
 from logging.handlers import QueueHandler
 
@@ -19,6 +20,7 @@ from pydantic import JsonValue, ValidationError
 from openknowledge_contracts.api import (
     MAX_SEARCH_BODY,
     READ_SECONDS,
+    Citation,
     Paper,
     PaperDetail,
     PaperIds,
@@ -26,6 +28,7 @@ from openknowledge_contracts.api import (
     SearchMeta,
     SearchResponse,
 )
+from openknowledge_contracts.resolve import Resolution, ResolveResponse
 from services.app.limits import (
     DETAIL,
     LOGIN,
@@ -493,6 +496,14 @@ async def test_public_text_needs_its_own_switch(
         source="s2",
         release="2026-11-01",
         licence="CC-BY",
+        citation=Citation(
+            authors=["A. Doe"],
+            journal="Journal",
+            volume="3",
+            pages="1-9",
+            publication_date=date(2026, 1, 2),
+            publication_types=["JournalArticle"],
+        ),
         snapshot="papers-test",
     )
     meta = SearchMeta(
@@ -529,7 +540,79 @@ async def test_public_text_needs_its_own_switch(
         found = (await c.post(PAPERS, json={"q": "x"})).json()["data"][0]
         opened = (await c.get(PAPERS + "/42")).json()
     for answer, original in ((found, page.data[0]), (opened, detail)):
-        expected = original.model_dump()
+        expected = original.model_dump(mode="json")
         if not shown:
             expected |= {name: value for name, value in no_text.items() if name in expected}
         assert answer == expected
+
+    # A search service older than the app sends no citation, and the paper page still opens.
+    async def older(request: httpx.Request, **_: object) -> bytes:
+        return json.dumps({"data": detail.model_dump(mode="json", exclude={"citation"})}).encode()
+
+    monkeypatch.setattr("services.app.papers.fetch", older)
+    async with browser() as c:
+        c.headers.update(sender("192.0.2.2"))
+        opened = await c.get(PAPERS + "/42")
+    assert opened.status_code == 200 and opened.json()["citation"] is None
+
+
+async def test_resolve_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    paper = Paper(
+        id="42",
+        ids=PaperIds(doi="10.1000/x", arxiv=None, pmid=None),
+        title="Title",
+        abstract="withheld",
+        abstract_source="s2",
+        tldr="withheld",
+        reference_count=1,
+        authors=["A. Doe"],
+        author_count=1,
+        venue="Venue",
+        year=2026,
+        citation_count=1,
+        open_access=True,
+        retracted=False,
+        source="s2",
+        release="2026-11-01",
+        licence="CC-BY",
+    )
+    answers = [Resolution(status="matched", by="doi", papers=[paper])]
+    entered, release = asyncio.Event(), asyncio.Event()
+    release.set()
+
+    async def upstream(request: httpx.Request, **_: object) -> bytes:
+        assert request.url.path.endswith("/papers/resolve")
+        entered.set()
+        await release.wait()
+        return ResolveResponse(data=answers, snapshot="papers-test").model_dump_json().encode()
+
+    monkeypatch.setattr("services.app.papers.fetch", upstream)
+    monkeypatch.setenv("OK_SEARCH_URL", "https://search.example")
+    monkeypatch.setenv("OK_SEARCH_TOKEN", secrets.token_urlsafe())
+    body = {"references": [{"doi": "10.1000/x"}]}
+    async with browser() as c:
+        c.headers.update(sender("192.0.2.1"))
+        found = (await c.post(PAPERS + "/resolve", json=body)).raise_for_status().json()
+        # Public mode hides the abstract and TLDR of candidates too.
+        candidate = found["data"][0]["papers"][0]
+        assert candidate["text_hidden"] and candidate["abstract"] is candidate["tldr"] is None
+        assert "withheld" not in json.dumps(found)
+        # An answer that does not fit the request is an upstream failure.
+        two = {"references": [{"doi": "10.1000/x"}, {"doi": "10.1000/y"}]}
+        assert (await c.post(PAPERS + "/resolve", json=two)).status_code == 503
+        # One list is matched at a time, of all clients. One request of another client waits and
+        # goes before the next part of the first list; any more are refused at once.
+        entered.clear()
+        release.clear()
+        first = asyncio.create_task(c.post(PAPERS + "/resolve", json=body))
+        await entered.wait()
+        waiting = asyncio.create_task(
+            c.post(PAPERS + "/resolve", json=body, headers=sender("192.0.2.2"))
+        )
+        await asyncio.sleep(0.2)
+        third = await c.post(PAPERS + "/resolve", json=body, headers=sender("192.0.2.3"))
+        assert third.status_code == 429 and third.headers["retry-after"]
+        entered.clear()
+        release.set()
+        assert (await first).status_code == 200
+        assert (await waiting).status_code == 200
