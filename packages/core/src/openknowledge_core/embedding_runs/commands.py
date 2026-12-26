@@ -16,13 +16,22 @@ from pydantic import (
 )
 
 from openknowledge_contracts.manifests import BucketName, ImageDigest, ObjectPath
-from openknowledge_core.embedding_runs.models import RunConfig, RunId, RunPaths, run_config
+from openknowledge_core.embedding_runs.models import (
+    InputConfig,
+    RunConfig,
+    RunId,
+    RunPaths,
+    input_config,
+    run_config,
+)
 
 Selector = Annotated[str, StringConstraints(min_length=1, max_length=4096)]
 ReportName = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")]
 
 
-class RunCommand(BaseModel):
+class InputCommand(BaseModel):
+    """A command of either kind of run, embedding or topic."""
+
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     bucket: BucketName
@@ -30,23 +39,31 @@ class RunCommand(BaseModel):
 
     @model_validator(mode="after")
     def _known(self) -> Self:
-        run_config(self.run)
+        _ = self.config  # raises for a run it does not accept
         return self
 
     @property
-    def config(self) -> RunConfig:
-        return run_config(self.run)
+    def config(self) -> InputConfig:
+        return input_config(self.run)
 
     @property
     def paths(self) -> RunPaths:
         return RunPaths(bucket=self.bucket, run=self.run)
 
 
-class PlanRun(RunCommand):
+class RunCommand(InputCommand):
+    """A command of embedding runs only."""
+
+    @property
+    def config(self) -> RunConfig:
+        return run_config(self.run)
+
+
+class PlanRun(InputCommand):
     """Fix the run's shards over the whole corpus, once."""
 
 
-class ExportInputs(RunCommand):
+class ExportInputs(InputCommand):
     """Export the text of each selected shard that has no valid input receipt."""
 
     shards: Selector

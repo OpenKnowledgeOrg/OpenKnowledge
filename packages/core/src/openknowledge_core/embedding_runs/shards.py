@@ -18,9 +18,11 @@ from openknowledge_core.embedding_runs.models import (
     PROVENANCE,
     SCHEMA,
     TEXT_SOURCES,
+    InputConfig,
     Precision,
     RunConfig,
     TextSource,
+    TopicRunConfig,
 )
 
 INPUT_COLUMNS = ("corpusid", "title", "abstract", "abstract_source")
@@ -32,8 +34,14 @@ def clean_text(text: str | None) -> str:
     return "" if text is None else _SPACE.sub(" ", text).strip()
 
 
-def render(config: RunConfig, title: str, abstract: str) -> str:
-    """The model's input for cleaned text; a title alone loses trailing `` |.`` and newlines."""
+def render(config: InputConfig, title: str, abstract: str) -> str:
+    """The model's input for cleaned text; a title alone loses trailing `` |.`` and newlines.
+
+    A topic run has no template: its text is the release's ``work_text`` of a paper without a venue.
+    """
+    if isinstance(config, TopicRunConfig):
+        found = f"Abstract: {abstract[:4000]}\n" if abstract else ""
+        return f"Title: {title}\n{found}Venue: (unknown)"
     text = config.template.replace("{title}", title).replace("{abstract}", abstract)
     return text.rstrip(" |.\n").strip() if not abstract else text.strip()
 
@@ -69,7 +77,7 @@ READ_ROWS = 10_000
 
 
 def _rows(
-    file: Path, config: RunConfig, start: int, stop: int
+    file: Path, config: InputConfig, start: int, stop: int
 ) -> Iterator[tuple[int, TextSource, str] | None]:
     """Each row of an exported shard as its ID, text source and text, or None without a title.
 
@@ -98,7 +106,7 @@ def _rows(
         raise ShardInvalid(f"{file.name} is not an {INPUT_COLUMNS} Parquet file: {exc}") from None
 
 
-def read_text(file: Path, config: RunConfig, start: int, stop: int) -> ShardText:
+def read_text(file: Path, config: InputConfig, start: int, stop: int) -> ShardText:
     """Read and check an exported shard, keeping every text for the encoder."""
     corpusids: list[int] = []
     sources: list[TextSource] = []
@@ -125,7 +133,7 @@ class TextCounts:
         return dict(self.by_source)
 
 
-def count_text(file: Path, config: RunConfig, start: int, stop: int) -> TextCounts:
+def count_text(file: Path, config: InputConfig, start: int, stop: int) -> TextCounts:
     """Check an exported shard and count its rows per text source, a batch at a time.
 
     The export runs beside ``okp serve`` in a 1 GB container, so it keeps no texts.

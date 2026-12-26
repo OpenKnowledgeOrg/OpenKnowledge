@@ -34,11 +34,11 @@ from openknowledge_core.embedding_runs.commands import (
     EmbedShards,
     ExportInputs,
     ExportResult,
+    InputCommand,
     PlanResult,
     PlanRun,
     ReportResult,
     ReportRun,
-    RunCommand,
     ValidateResult,
     ValidateRun,
 )
@@ -46,6 +46,7 @@ from openknowledge_core.embedding_runs.errors import EncoderUnavailable, RunRefu
 from openknowledge_core.embedding_runs.models import (
     TEXT_SOURCES,
     EmbedJob,
+    InputConfig,
     InputReceipt,
     ObjectBinding,
     RunConfig,
@@ -178,7 +179,9 @@ class ShardState:
 class RunDocuments:
     """Reads a run's plan and receipts and holds them to its config."""
 
-    def __init__(self, store: RunStore, command: RunCommand, delays: Sequence[float] = ()) -> None:
+    def __init__(
+        self, store: RunStore, command: InputCommand, delays: Sequence[float] = ()
+    ) -> None:
         self.store = store
         self.config = command.config
         self.paths = command.paths
@@ -364,7 +367,7 @@ class InputExport:
         )
 
     async def _fetch(
-        self, config: RunConfig, start: int, stop: int, counted: list[TextCounts], file: Path
+        self, config: InputConfig, start: int, stop: int, counted: list[TextCounts], file: Path
     ) -> None:
         """Export the range into ``file`` and keep its text counts for the receipt."""
         await self._source.export_inputs(start, stop, file)
