@@ -38,16 +38,26 @@ def record_error(request: Request, error: Exception) -> None:
     request.state.constraint = getattr(driver, "constraint_name", None)
 
 
-def failure(request: Request, status: int, code: str, **extensions: str) -> Response:
+def failure(
+    request: Request,
+    status: int,
+    code: str,
+    *,
+    connection: UUID | None = None,
+    **extensions: str,
+) -> Response:
     request.state.error = code
     problem = ProblemDetail(
         status=status,
         code=code,
         title=code.replace("_", " ").capitalize(),
         request_id=request.state.request_id,
+        connection=connection,
     )
     return JSONResponse(
-        problem.model_dump() | extensions, status, media_type="application/problem+json"
+        problem.model_dump(mode="json", exclude_none=True) | extensions,
+        status,
+        media_type="application/problem+json",
     )
 
 

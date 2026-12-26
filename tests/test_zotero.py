@@ -346,8 +346,51 @@ async def test_temporary_disconnect_reports_another_stored_connection(
     hosted: Hosted, fake: Fake
 ) -> None:
     c = hosted.browser
-    await connect(c)
+    temporary = (await connect(c)).json()["connection"]
+    assert (await c.get(Z + "collections")).json()["connection"] == temporary
     async with person(hosted, hosted.workos.subject) as other:
-        assert (await connect(other, stay=True)).is_success
-        assert (await c.post(Z + "disconnect")).json() == {"revoked": True, "remaining": True}
-        assert (await other.get(Z + "collections")).json()["stay_connected"]
+        stored = (await connect(other, stay=True)).json()["connection"]
+        broken = (await c.get(Z + "collections")).json()
+        assert broken["code"] == "zotero_reconnect" and broken["connection"] == temporary
+        end = await c.post(Z + "disconnect", json={"connection": broken["connection"]})
+        assert end.json() == {"revoked": True, "remaining": True}
+        assert TEMP not in c.cookies and fake.revoked
+        assert "__Host-ok_zotero=" in end.headers["set-cookie"]
+        fake.revoked = False
+        stale = await c.post(Z + "disconnect", json={"connection": temporary})
+        assert stale.status_code == 409 and stale.json()["code"] == "zotero_connection_changed"
+        assert not fake.revoked and "set-cookie" not in stale.headers
+        assert (await other.get(Z + "collections")).json()["connection"] == stored
+        fake.check_status = 403
+        denied = (await other.get(Z + "collections")).json()
+        assert denied["code"] == "zotero_denied" and denied["connection"] == stored
+        assert (await other.post(Z + "disconnect", json={"connection": stored})).json()["revoked"]
+
+
+async def test_disconnect_after_temporary_cookie_expires(hosted: Hosted, fake: Fake) -> None:
+    c = hosted.browser
+    first = (await connect(c)).json()["connection"]
+    del c.cookies[TEMP]
+    lost = (await c.get(Z + "collections")).json()
+    assert lost["code"] == "zotero_disconnected" and "connection" not in lost
+    end = await c.post(Z + "disconnect", json={"connection": first})
+    assert end.json() == {"revoked": False, "remaining": False}
+    assert not await hosted.database.run("SELECT 1 FROM app.zotero_connections")
+
+    second = (await connect(c)).json()["connection"]
+    stale = await c.post(Z + "disconnect", json={"connection": first})
+    assert stale.status_code == 409 and "set-cookie" not in stale.headers
+    assert (await c.get(Z + "collections")).json()["connection"] == second
+    assert not fake.revoked
+    assert (await c.post(Z + "disconnect", json={"connection": None})).json()["revoked"]
+
+
+async def test_disconnect_validates_after_csrf(hosted: Hosted, fake: Fake) -> None:
+    c = hosted.browser
+    await connect(c)
+    url = Z + "disconnect"
+    assert (await c.post(url, content=b"{", headers={"X-CSRF-Token": "bad"})).status_code == 403
+    assert (await c.post(url, content=b"{")).status_code == 422
+    assert (await c.post(url, json={"connection": "bad"})).status_code == 422
+    assert TEMP in c.cookies and not fake.revoked
+    assert (await c.post(url)).json()["revoked"]
