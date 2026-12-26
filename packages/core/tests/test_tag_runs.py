@@ -193,7 +193,7 @@ def read(store: RunStore, shard: int) -> pa.Table:
 
 
 def test_decisions_follow_the_benchmark_rules() -> None:
-    probs = np.full((4, len(TAGS), 3), [0.8, 0.1, 0.1], dtype=np.float32)
+    probs = np.full((6, len(TAGS), 3), [0.8, 0.1, 0.1], dtype=np.float32)
     probs[0, 6] = [0.1, 0.2, 0.7]  # empirical main
     probs[0, 5] = [0.3, 0.6, 0.1]  # methodological minor by argmax, any >= 0.5 by thresholds
     probs[1, NR] = [0.1, 0.1, 0.8]  # non_research beats every research tag: alone
@@ -201,14 +201,28 @@ def test_decisions_follow_the_benchmark_rules() -> None:
     probs[2, NR] = [0.2, 0.1, 0.7]  # non_research loses to empirical: dropped
     probs[2, 6] = [0.1, 0.1, 0.8]
     probs[3, 2] = [0.5, 0.2, 0.3]  # no main anywhere: artifact's main probability is highest
+    # No main anywhere, non_research's p(main) highest and opinion minor: non_research alone.
+    probs[4] = [0.98, 0.01, 0.01]
+    probs[4, NR] = [0.45, 0.20, 0.35]
+    probs[4, 3] = [0.20, 0.60, 0.20]
+    # No main anywhere, non_research and interpretive tie on p(main): interpretive.
+    probs[5, NR] = [0.6, 0.1, 0.3]
+    probs[5, 8] = [0.6, 0.1, 0.3]
     half = Calibration(temperature=1, thr_main=(0.5,) * 9, thr_any=(0.5,) * 9)
-    for pred in (decide(probs, NR), decide(probs, NR, half)):
+    felix = Calibration(temperature=1, thr_main=(0.5,) * 9, thr_any=(0.6,) * 9)
+    for pred in (decide(probs, NR), decide(probs, NR, half), decide(probs, NR, felix)):
         assert pred[0, 6] == 2 and pred[0, 5] == 1
         assert pred[1, NR] == 2 and (np.delete(pred[1], NR) == 0).all()
         assert pred[2, NR] == 0 and pred[2, 6] == 2
         assert pred[3, 2] == 2 and (pred[3] == 2).sum() == 1
+        assert pred[4, NR] == 2 and (np.delete(pred[4], NR) == 0).all()
+        assert pred[5, NR] == 0 and pred[5, 8] == 2 and (pred[5] == 2).sum() == 1
+        # What check_tags holds every row to: a main, and non_research only alone.
+        assert (pred == 2).any(axis=1).all()
+        beside = (pred[:, NR] == 2) & (np.delete(pred, NR, axis=1) > 0).any(axis=1)
+        assert not beside.any()
     # Confidence: the lowest p(main) among the argmax mains.
-    assert np.allclose(confidence(probs, decide(probs, NR)), [0.7, 0.8, 0.8, 0.3])
+    assert np.allclose(confidence(probs, decide(probs, NR)), [0.7, 0.8, 0.8, 0.3, 0.35, 0.3])
 
 
 def test_the_production_run_uses_one_classifier_per_input_kind() -> None:

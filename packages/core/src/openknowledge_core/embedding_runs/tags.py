@@ -4,6 +4,11 @@ The decisions reproduce the laptop classifier's (``ft_metrics.decide`` of the ar
 benchmark): main if p(main) reaches the tag's main threshold, else minor if p(minor) + p(main)
 reaches its any threshold, else none; a non_research tag stays only if its p(main) beats every
 research tag's, and then alone as main; a paper without a main gets its likeliest tag as main.
+
+That last step follows the non_research rule too, where the benchmark's does not: non_research
+becomes the main only if its p(main) beats every research tag's, and then alone, so a tie goes
+to the research tag and no minor stays beside it. On the 453 validation papers of both v0.5
+classifiers, neither case occurs under either decision, so the decisions there are the same.
 """
 
 from __future__ import annotations
@@ -154,8 +159,16 @@ def decide(
     pred[alone] = 0
     pred[alone, non_research] = 2
     pred[has & ~alone, non_research] = 0
+    # A paper without a main gets one by the same rule: non_research only if it beats every
+    # research tag, and then alone; otherwise the likeliest research tag, which wins a tie.
     without = ~(pred == 2).any(axis=1)
-    pred[without, p_main[without].argmax(axis=1)] = 2
+    first = p_main[:, non_research] > best_research
+    lone = without & first
+    pred[lone] = 0
+    pred[lone, non_research] = 2
+    forced = without & ~first
+    likeliest = np.asarray(research)[p_main[:, research].argmax(axis=1)]
+    pred[forced, likeliest[forced]] = 2
     return pred
 
 
