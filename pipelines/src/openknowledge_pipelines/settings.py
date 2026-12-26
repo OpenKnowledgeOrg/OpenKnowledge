@@ -84,8 +84,8 @@ class DetectBatchSettings(CommonSettings):
     """A subnet with NAT: tasks run without external IPs."""
     detect_batch_image_repository: str
     """The pipelines image's repository; each job names its digest."""
-    detect_batch_machine_type: DetectMachineType = "n2-highmem-16"
-    """128 GB RAM default for full-corpus DuckDB detection; restricted to approved highmem types."""
+    detect_batch_machine_type: DetectMachineType | None = None
+    """Override the machine selected by detection mode."""
     detect_batch_provisioning_model: Literal["SPOT", "STANDARD"] = "SPOT"
     detect_batch_max_run_seconds: PositiveInt = 12 * 60 * 60
     detect_batch_max_retries: int = Field(3, ge=0, le=10)
