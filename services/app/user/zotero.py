@@ -134,6 +134,10 @@ class Store:
                 "SELECT 1 FROM app.zotero_connections WHERE account_id=:a AND busy_until>now()"
             ):
                 raise Problem(409, "zotero_busy")
+            if self.temp:
+                error = Problem(409, "zotero_reconnect")
+                error.connection = self.temp.generation
+                raise error
             raise Problem(409, "zotero_disconnected")
         try:
             if row.delay and row.delay > 0:
