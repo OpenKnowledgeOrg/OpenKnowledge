@@ -1,0 +1,265 @@
+"""A real session and Postgres, with only the provider transports replaced."""
+
+import asyncio
+import json
+import secrets
+from dataclasses import replace
+from resource import RUSAGE_SELF, getrusage
+from time import time
+from typing import Any
+from urllib.parse import parse_qs
+
+import httpx
+import pytest
+from cryptography.fernet import Fernet
+
+from services.app.main import create_app
+from services.app.settings import Settings
+from services.app.zotero.client import TEMP
+from services.observability import logger
+from tests import test_user_access as access
+from tests.test_library import LIBRARY, person
+from tests.test_library import search as search_fixture
+from tests.test_user_access import Hosted
+
+hosted = access.hosted
+search = search_fixture
+Z = "/api/v1/zotero/"
+BATCH = Z + "batch"
+DEST = "ABCD2345"
+
+
+@pytest.fixture(autouse=True)
+def configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OK_ZOTERO_CLIENT_KEY", "test-client")
+    monkeypatch.setenv("OK_ZOTERO_CLIENT_SECRET", secrets.token_urlsafe())
+    monkeypatch.setenv("OK_ZOTERO_KEY_SECRET", Fernet.generate_key().decode())
+
+
+class Fake:
+    def __init__(self) -> None:
+        self.key = secrets.token_urlsafe()
+        self.items: dict[str, dict[str, Any]] = {}
+        self.access: dict[str, object] = {
+            "user": dict(library=True, files=True, write=True, notes=True)
+        }
+        self.revoked = False
+        self.down = False
+        self.lost = False
+        self.posted = asyncio.Event()
+        self.ready = asyncio.Event()
+        self.ready.set()
+        self.error: httpx.Response | None = None
+        self.fail: dict[str, int] = {}
+
+    async def answer(self, r: httpx.Request) -> httpx.Response:
+        assert self.key not in str(r.url)
+        path = r.url.path
+        if r.url.host == "www.zotero.org":
+            form = parse_qs(r.content.decode())
+            assert form["oauth_signature"] and form["oauth_consumer_key"] == ["test-client"]
+            if path == "/oauth/request":
+                assert form["oauth_callback"] == ["https://app.example" + Z + "callback"]
+                return httpx.Response(200, text="oauth_token=temp&oauth_token_secret=private")
+            assert path == "/oauth/access" and form["oauth_verifier"] == ["verified"]
+            return httpx.Response(
+                200, text=f"oauth_token=token&oauth_token_secret={self.key}&userID=42"
+            )
+        assert r.url.host == "api.zotero.org" and r.headers["Zotero-API-Key"] == self.key
+        if self.down:
+            raise httpx.ReadTimeout(self.key)
+        if path == "/keys/current":
+            if r.method == "DELETE":
+                self.revoked = True
+                return httpx.Response(204)
+            return httpx.Response(
+                200, json=dict(key=self.key, userID=42, username="reader", access=self.access)
+            )
+        if self.error:
+            return self.error
+        if path.startswith("/users/42/collections"):
+            target = dict(data=dict(key=DEST, name="Science"))
+            return httpx.Response(200, json=target if path.endswith(DEST) else [target])
+        assert path == "/users/42/items"
+        if r.method == "GET":
+            assert r.url.params["includeTrashed"] == "1"
+            keys = r.url.params["itemKey"].split(",")
+            return httpx.Response(
+                200, json=[{"data": self.items[k]} for k in keys if k in self.items]
+            )
+        self.posted.set()
+        await self.ready.wait()
+        successful: dict[str, object] = {}
+        failed: dict[str, object] = {}
+        payload = json.loads(r.content)
+        assert 1 <= len(payload) <= 50
+        for i, obj in enumerate(payload):
+            key = obj["key"]
+            old = self.items.get(key, {})
+            if str(i) in self.fail:
+                failed[str(i)] = dict(code=self.fail[str(i)], message=self.key)
+                continue
+            assert obj["version"] == old.get("version", 0)
+            if old:
+                assert set(obj) == {"key", "version", "collections"}
+            self.items[key] = dict(old | obj, version=obj["version"] + 1)
+            successful[str(i)] = {"data": self.items[key]}
+        if self.lost:
+            self.lost = False
+            raise httpx.ReadTimeout(self.key)
+        return httpx.Response(200, json=dict(successful=successful, unchanged={}, failed=failed))
+
+
+@pytest.fixture
+async def fake(hosted: Hosted, monkeypatch: pytest.MonkeyPatch, search: list[list[str]]) -> Fake:
+    fake = Fake()
+
+    async def answer(_: httpx.AsyncHTTPTransport, r: httpx.Request) -> httpx.Response:
+        if r.url.host == "api.workos.com":
+            return await hosted.workos.answer(r)
+        return await fake.answer(r)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", answer)
+    await hosted.sign_in()
+    hosted.browser.headers.update(await hosted.csrf())
+    assert (await hosted.browser.put(LIBRARY + "/papers/1")).is_success
+    return fake
+
+
+async def connect(c: httpx.AsyncClient, *, stay: bool = False) -> httpx.Response:
+    start = await c.post(Z + "start", json={"stay_connected": True} if stay else {})
+    assert "all_groups=none" in start.json()["url"]
+    callback = await c.get(Z + "callback?oauth_token=temp&oauth_verifier=verified&stay_connected=1")
+    assert callback.headers["location"] == "/library/?zotero=finish"
+    return await c.post(Z + "finish")
+
+
+async def test_temporary_consent_rights_notes_and_logout(hosted: Hosted, fake: Fake) -> None:
+    c = hosted.browser
+    fake.access["groups"] = {"all": {"library": True}}
+    assert (await connect(c)).status_code == 403 and fake.revoked
+    del fake.access["groups"]
+    fake.revoked = False
+    response = await connect(c)
+    assert response.json()["stay_connected"] is False
+    assert "Max-Age=3600" in response.headers["set-cookie"] and fake.key not in str(c.cookies)
+    assert (await c.post(Z + "finish")).status_code == 409
+    assert (await c.get(Z + "collections")).json()["stay_connected"] is False
+    await c.put(LIBRARY + "/papers/1/note", json={"note": "<secret>"})
+    assert (await c.post(BATCH, json={"user": 42})).is_success
+    assert len(fake.items) == 1 and "secret" not in str(fake.items)
+    assert (await c.post(BATCH, json={"user": 42, "notes": True})).is_success
+    assert len(fake.items) == 2 and "&lt;secret&gt;" in str(fake.items)
+    assert not await hosted.database.run(
+        "SELECT 1 FROM app.zotero_connections WHERE sealed IS NOT NULL OR user_id IS NOT NULL"
+    )
+    cipher = Settings().zotero_cipher
+    value = c.cookies[TEMP].strip('"')
+    expired = cipher.encrypt_at_time(cipher.decrypt(value), int(time()) - 3601).decode()
+    c.cookies.set(TEMP, expired, domain="app.example", path="/")
+    assert (await c.get(Z + "collections")).json()["code"] == "zotero_disconnected"
+    c.cookies.set(TEMP, value, domain="app.example", path="/")
+    assert (await c.post(access.LOGOUT)).is_success and fake.revoked and TEMP not in c.cookies
+
+
+async def test_lost_reply_parallel_sends_and_edits(
+    hosted: Hosted, fake: Fake, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
+    c = hosted.browser
+    assert (await connect(c, stay=True)).json()["stay_connected"]
+    fake.ready.clear()
+    fake.lost = True
+    first = asyncio.create_task(c.post(BATCH, json={"user": 42}))
+    await asyncio.wait_for(fake.posted.wait(), 5)
+    second = create_app(connect=hosted.database.connect)
+    async with second.router.lifespan_context(second), access.client(second) as tab:
+        tab.headers.update(await hosted.csrf())
+        tab.cookies.update(c.cookies)
+        assert (await tab.post(BATCH, json={"user": 42})).json()["code"] == "zotero_busy"
+    fake.ready.set()
+    assert (await first).status_code == 504
+    [key] = fake.items
+    [item] = (await c.post(BATCH, json={"user": 42})).json()["data"]
+    assert item["state"] == "uncertain" and item["key"] == key
+    approve = dict(key=key, version=1, action="adopt")
+    page = dict(user=42, collection=DEST, approve=[approve])
+    assert (await c.post(BATCH, json=page)).json()["data"][0]["state"] == "ask_add"
+    fake.items[key].update(title="Edited", collections=["ZZZZ2222"])
+    approve["action"] = "add"
+    fake.fail = {"0": 412}
+    assert (await c.post(BATCH, json=page)).json()["data"][0]["state"] == "conflict"
+    fake.fail = {}
+    assert (await c.post(BATCH, json=page)).json()["data"][0]["state"] == "confirmed"
+    assert (
+        fake.items[key]["collections"] == ["ZZZZ2222", DEST]
+        and fake.items[key]["title"] == "Edited"
+    )
+    fake.items[key]["deleted"] = 1
+    assert (await c.post(BATCH, json=page)).json()["data"][0]["state"] == "trashed"
+    del fake.items[key]
+    assert (await c.post(BATCH, json=page)).json()["data"][0]["state"] == "missing"
+    assert not fake.items
+    async with person(hosted, "user_other") as other:
+        await hosted.database.run("""
+            INSERT INTO app.zotero_connections(account_id,generation,user_id,sealed)
+            SELECT a.id,z.generation,z.user_id,z.sealed FROM app.accounts a
+            JOIN app.zotero_connections z ON a.id<>z.account_id""")
+        assert (await other.get(Z + "collections")).json()["code"] == "zotero_reconnect"
+        assert not (await other.post(Z + "disconnect")).json()["revoked"] and not fake.revoked
+    fake.down = True
+    assert (await c.post(Z + "disconnect")).json() == {"revoked": False}
+    assert not await hosted.database.run("SELECT 1 FROM app.zotero_connections")
+    assert fake.key not in caplog.text and "verified" not in caplog.text
+
+
+async def test_mixed_results_and_wait(hosted: Hosted, fake: Fake) -> None:
+    c = hosted.browser
+    await connect(c)
+    await c.put(LIBRARY + "/papers/2")
+    fake.fail = {"1": 400}
+    page = await c.post(BATCH, json={"user": 42})
+    assert {r["state"] for r in page.json()["data"]} == {"confirmed", "invalid"}
+    for status in (403, 412, 429, 503):
+        fake.error = httpx.Response(status, text=fake.key)
+        error = await c.post(BATCH, json={"user": 42})
+        assert error.status_code == status and fake.key not in error.text
+    fake.error = httpx.Response(429, headers={"Retry-After": "15", "Backoff": "20"})
+    assert (await c.post(BATCH, json={"user": 42})).headers["Retry-After"] == "20"
+    fake.error = None
+    assert (await c.post(BATCH, json={"user": 42})).json()["code"] == "zotero_backoff"
+    assert (await c.post(Z + "disconnect")).json()["revoked"]
+    await hosted.database.run("DELETE FROM app.accounts")
+    assert not await hosted.database.run("SELECT 1 FROM app.zotero_objects")
+
+
+async def test_full_library(hosted: Hosted, fake: Fake, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Raise the burst limit without waiting in real time.
+    from services.app.limits import ACCOUNT
+    from services.app.limits import LIBRARY as changes
+
+    monkeypatch.setattr("services.app.user.sessions.ACCOUNT", replace(ACCOUNT, burst=120))
+
+    monkeypatch.setattr("services.app.zotero.routes.LIBRARY", replace(changes, burst=120))
+    c = hosted.browser
+    await connect(c)
+    await hosted.database.run("""
+        INSERT INTO app.saved_papers (account_id,paper_id,citation)
+        SELECT account_id,g::text,citation || jsonb_build_object('id',g::text)
+        FROM app.saved_papers, generate_series(2,5000) g""")
+    before = getrusage(RUSAGE_SELF).ru_maxrss
+    seen: set[str] = set()
+    after = None
+    for _ in range(101):
+        response = await c.post(BATCH, json=dict(user=42, after=after))
+        page = response.json()
+        assert len(page["data"]) <= 50
+        for item in page["data"]:
+            assert item["state"] == "confirmed" and item["paper"] not in seen
+            seen.add(item["paper"])
+        fake.items.clear()
+        after = page["after"]
+        if not after:
+            break
+    assert len(seen) == 5000 and after is None
+    print("Zotero ru_maxrss before and after", before, getrusage(RUSAGE_SELF).ru_maxrss)
