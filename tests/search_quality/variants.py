@@ -22,6 +22,7 @@ class BuildArgs(TypedDict, total=False):
 
     detail: bool
     fixes: Mapping[str, str] | None
+    empty_retry: bool
     authors: int
 
 

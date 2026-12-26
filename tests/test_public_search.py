@@ -423,9 +423,12 @@ async def test_search_ends_before_the_app_gives_up(monkeypatch: pytest.MonkeyPat
             await left.wait()
 
 
-@pytest.mark.parametrize(("found", "status"), [(["42"], 200), ([], 504)])
+@pytest.mark.parametrize(
+    ("found", "sort", "status"),
+    [(["42"], "relevance", 200), ([], "relevance", 504), ([], "year_desc", 200)],
+)
 async def test_a_second_search_gets_the_time_left(
-    monkeypatch: pytest.MonkeyPatch, found: list[str], status: int
+    monkeypatch: pytest.MonkeyPatch, found: list[str], sort: str, status: int
 ) -> None:
     store = FastAPI()
     hits = [{"_index": "papers-test", "fields": {"paper": [{"corpusid": i}]}} for i in found]
@@ -455,7 +458,7 @@ async def test_a_second_search_gets_the_time_left(
         for shortest, searches in ((1.8, 1), (0, 2)):
             monkeypatch.setattr("services.search.papers._SHORTEST_SECONDS", shortest)
             allowed.clear()
-            late = await c.post("/v1/papers", json={"q": "tset"})
+            late = await c.post("/v1/papers", json={"q": "tset", "sort": sort})
             assert late.status_code == status
             assert [paper["id"] for paper in late.json().get("data", [])] == found
             assert len(allowed) == searches

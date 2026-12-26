@@ -254,7 +254,12 @@ def test_cover_bonus_finds_the_paper_with_every_word(ports: dict[str, str]) -> N
     ).raise_for_status()
     papers = [
         # Both words, one in the authors, and no citations.
-        {"corpusid": "1", "title": "Graph theory", "authors": [{"name": "Ann Smith"}]},
+        {
+            "corpusid": "1",
+            "year": 2017,
+            "title": "Graph theory",
+            "authors": [{"name": "Ann Smith"}],
+        },
         # "graph" as well in its title, "smith" only in the abstract, and many citations.
         {
             "corpusid": "2",
@@ -285,6 +290,10 @@ def test_cover_bonus_finds_the_paper_with_every_word(ports: dict[str, str]) -> N
         payload = httpx.post(f"{url}/_search", json=body).raise_for_status().content
         ids = [hit.paper().id for hit in Reply.model_validate_json(payload).hits.hits]
         return [i for i in ids if i in ("1", "2")]
+
+    # The surname, title and year are in three different fields.
+    _, body = build_query(SearchRequest(q="smith,graph 2017", sort="citations_desc"))
+    assert ranked(body) == ["1"]
 
     _, body = build_query(SearchRequest(q="smith graph"))
     assert ranked(body) == ["1", "2"]
