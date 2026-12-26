@@ -192,7 +192,8 @@ removed and is invited again gets a new, empty account.
 
 Search is `POST /api/v1/papers` with a JSON search request, so the search text never appears in
 a URL. A query string there is refused. Paper pages are `GET /api/v1/papers/{id}` and author pages are
-`GET /api/v1/authors/{id}`.
+`GET /api/v1/authors/{id}`. Author pages allow up to 6 seconds for papers, then up to 2.5 seconds
+for statistics on the first page. If the statistics time out, the page still returns the papers.
 `OK_PUBLIC_SEARCH=true` opens these routes without login, and `public_search` in `GET /api/v1/session`
 tells the web client so. These routes then never read a session or call WorkOS or Postgres,
 and results end at `PUBLIC_WINDOW` in `services/app/papers.py`. The switch is off by default, needs

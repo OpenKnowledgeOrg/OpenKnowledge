@@ -227,7 +227,8 @@ def routes(config: Settings) -> APIRouter:
                     summary = await send(body, auth, deadline)
                     summary.add_summary(page)
                 except Problem as error:
-                    request.state.trouble = error.code
+                    request.state.outcome = f"author_summary_{error.code}"
+                    request.state.warning = True
             return result
 
     @router.post("/papers")

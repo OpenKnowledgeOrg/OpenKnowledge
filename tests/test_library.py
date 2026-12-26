@@ -108,8 +108,8 @@ def hidden_author(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OK_HIDDEN_AUTHOR_IDS", '["456"]')
 
 
-async def test_library_hides_author_links(
-    hidden_author: None, hosted: Hosted, search: list[list[str]]
+async def test_hidden_author_links(
+    hidden_author: None, hosted: Hosted, search: list[list[str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async with person(hosted, "user_A") as client:
         saved = (await client.put(f"{LIBRARY}/papers/7")).raise_for_status().json()
@@ -124,6 +124,44 @@ async def test_library_hides_author_links(
         )
         page = (await client.get(f"{LIBRARY}/papers")).raise_for_status().json()
         assert page["data"][0]["paper"] == saved["paper"]
+        again = await client.put(f"{LIBRARY}/papers/7")
+        assert again.raise_for_status().json()["paper"] == saved["paper"]
+        changed = await client.put(f"{LIBRARY}/papers/7/note", json={"note": "Read"})
+        assert changed.raise_for_status().json()["paper"] == saved["paper"]
+
+        paper = cited("7").model_dump(mode="json")
+        paper["author_ids"] = ["456"]
+        meta = dict(
+            flow="paper",
+            interpretation="paper",
+            limit=10,
+            offset=0,
+            total=1,
+            total_relation="eq",
+            next_offset=None,
+            snapshot="papers-test",
+        )
+
+        async def answer(request: httpx.Request, **_: object) -> bytes:
+            if request.url.path.endswith("/resolve"):
+                match = dict(status="matched", by="doi", papers=[paper])
+                return json.dumps(dict(data=[match], snapshot="papers-test")).encode()
+            if request.url.path.endswith("/7"):
+                detail = dict(
+                    paper, snapshot="papers-test", abstract_truncated=False, tldr_truncated=False
+                )
+                return json.dumps(dict(data=detail)).encode()
+            return json.dumps(dict(data=[paper], meta=meta)).encode()
+
+        monkeypatch.setattr("services.app.papers.fetch", answer)
+        papers = "/api/v1/papers"
+        found = await client.post(papers, json={"q": "Paper"})
+        assert found.raise_for_status().json()["data"][0]["author_ids"] == [None]
+        detail = (await client.get(f"{papers}/7")).raise_for_status().json()
+        assert detail["citation"]["author_ids"] == saved["paper"]["author_ids"]
+        refs = {"references": [{"doi": "10.1000/7"}]}
+        resolved = await client.post(f"{papers}/resolve", json=refs)
+        assert resolved.raise_for_status().json()["data"][0]["papers"][0]["author_ids"] == [None]
 
 
 async def test_two_people_never_see_each_others_library(
