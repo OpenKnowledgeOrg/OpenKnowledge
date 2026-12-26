@@ -189,7 +189,7 @@ class LoadS2orcContexts(BaseModel):
 
     bucket: BucketName
     prefix: ObjectPrefix
-    expect_mentions: PositiveInt | None = None
+    expect_mentions: PositiveInt
     """The join counts mentions over all cohorts only, so this number comes from elsewhere."""
 
 

@@ -258,11 +258,13 @@ the citation in `<TARGET_CITE>`, `is_best` is true for one mention of each pair,
 external users is undecided, so no API may serve them; `license_tier` is the column to filter on once
 it is.
 
-The control VM streams each `occurrences.parquet` that `success.json` names into
-`s2orc_citation_contexts_staging`, checks its SHA-256 and the pairs per file, then swaps the copy in with
-`EXCHANGE TABLES`. It starts only if the join was judged against the S2 release `citations` holds and
-the disk has the files' total size free. The join does not count the mentions it brings, so pass the
-number you expect as `--expect-mentions`; for the 2026-12-15 join it is 198186150.
+The control VM streams each `occurrences.parquet` that `success.json` names into a staging copy, checks
+its SHA-256 and the pairs per file, then swaps the copy in with `EXCHANGE TABLES`. Each attempt has its
+own copy, `s2orc_citation_contexts__stage_<id>`, and drops those of all others. An attempt that lost its
+copy cannot go live, and each one checks again after that for a newer live release. It loads only if
+the join was judged against the S2 release `citations` holds and the disk has the files' total size
+free. The join does not count the mentions it brings, so `--expect-mentions` is required: without it, a
+join of only some buckets could replace the whole table. For the 2026-12-15 join it is 198186150.
 
 A load replaces the whole table: one that fails before the swap leaves the live table as it was, a
 rerun starts over, and an S2ORC release older than the one the table holds is refused. If the swap or
