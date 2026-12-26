@@ -10,7 +10,9 @@ import pyarrow.parquet as pq
 import pytest
 
 from openknowledge_core.embedding_runs import (
+    CleanupInputs,
     DiskSpace,
+    InputCleanup,
     LoadVectors,
     LoadVectorsResult,
     RunPaths,
@@ -172,18 +174,24 @@ async def test_a_damaged_validation_report_is_refused() -> None:
     for damaged in (
         b"{",
         b"[]",
-        {**whole, "passed": "no"},
+        {**whole, "passed": "yes"},
+        {**whole, "passed": 1},
+        {**whole, "failures": ["shard 1: rows by text source disagree"]},
         {**whole, "run": "another-run"},
         {**whole, "checks": checks[:-1]},
         {**whole, "checks": [*checks, checks[0]]},
         {**whole, "checks": [*checks[:-1], {**checks[-1], "status": "failed"}]},
+        {**whole, "checks": [checks[0], {"shard": 1, "status": "done"}, *checks[2:]]},
+        {**whole, "checks": [{**checks[0], "status": "empty"}, *checks[1:]]},
     ):
         data = damaged if isinstance(damaged, bytes) else json.dumps(damaged).encode()
         await store.replace(path, data, content_type="application/json")
-        (refusal,) = (await load(store, table, dry_run=True)).refusals
+        (refusal,) = (await load(store, table, shards="0", dry_run=True)).refusals
         assert "is missing, failed or damaged" in refusal
-    contradictory = {**whole, "checks": [{**checks[0], "status": "empty"}, *checks[1:]]}
-    await store.replace(path, json.dumps(contradictory).encode(), content_type="application/json")
+        with pytest.raises(RunRefused, match="is missing, failed or damaged"):
+            await InputCleanup(store).cleanup(CleanupInputs(bucket="curated", run=CONFIG.run))
+    emptied = {**whole, "checks": [{"shard": 0, "status": "empty"}, *checks[1:]]}
+    await store.replace(path, json.dumps(emptied).encode(), content_type="application/json")
     with pytest.raises(RunRefused, match="shards 0 changed"):
         await load(store, table)
     assert table.inserted == []

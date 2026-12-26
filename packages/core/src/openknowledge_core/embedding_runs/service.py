@@ -863,10 +863,10 @@ async def require_validated(
         raise RunRefused(f"shards {compact(changed)} changed since {path}; validate again")
 
 
-def _seen(state: ShardState) -> tuple[Status, int | None, int]:
+def _seen(state: ShardState) -> tuple[Status, int | None, int | None]:
     """What a validation records of the shard, down to the rows its receipt claims."""
     if state.vectors is None:
-        return state.status, None, 0
+        return state.status, None, None
     return state.status, state.vectors.vectors.generation, state.vectors.rows
 
 

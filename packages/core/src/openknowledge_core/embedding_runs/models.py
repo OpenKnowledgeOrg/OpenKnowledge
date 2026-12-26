@@ -24,6 +24,7 @@ from pydantic import (
     NonNegativeFloat,
     NonNegativeInt,
     PositiveInt,
+    StrictBool,
     StringConstraints,
     model_validator,
 )
@@ -360,16 +361,23 @@ class VectorReceipt(Document):
 
 
 class ValidationCheck(BaseModel):
-    """What a validation found of one shard; ``empty`` ones have no vectors."""
+    """What a validation found of one shard; only ``done`` ones have vectors."""
 
     model_config = ConfigDict(frozen=True)
 
     shard: NonNegativeInt
     status: Literal["done", "empty"]
     vectors_generation: PositiveInt | None = None
-    rows: NonNegativeInt = 0
+    rows: NonNegativeInt | None = None
     int8_cosine_min: float | None = None
     norms: dict[TextSource, tuple[float, float, float]] | None = None
+
+    @model_validator(mode="after")
+    def _matches_its_status(self) -> Self:
+        for value in (self.vectors_generation, self.rows):
+            if (value is not None) != (self.status == "done"):
+                raise ValueError("a done shard has a generation and rows, an empty one neither")
+        return self
 
 
 class ValidationReport(BaseModel):
@@ -380,11 +388,17 @@ class ValidationReport(BaseModel):
     run: RunId
     config_sha256: Sha256Hex
     shards: tuple[NonNegativeInt, ...]
-    passed: bool
+    passed: StrictBool
     failures: tuple[str, ...]
     checks: tuple[ValidationCheck, ...]
     """One per shard that is done or empty."""
     written_at: AwareDatetime
+
+    @model_validator(mode="after")
+    def _passed_without_failures(self) -> Self:
+        if self.passed == bool(self.failures):
+            raise ValueError("a validation passed if and only if it has no failures")
+        return self
 
     def covers(self, config: RunConfig, shards: int) -> bool:
         """Whether it passed for every one of ``shards`` shards of ``config``'s run."""
