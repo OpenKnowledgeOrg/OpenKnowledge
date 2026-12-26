@@ -175,7 +175,7 @@ def test_a_base_pass_then_a_diff_pass_keep_the_index_current(ports: dict[str, st
 
 async def check_author_pages(origin: str) -> None:
     async with httpx.AsyncClient(base_url=origin) as store:
-        for i, name in enumerate(["A. Doe", "Ann Doe", "Ann Doe", "A. Doe"]):
+        for i, name in enumerate(["A. Doe", "Ann Doe", "Ann Doe", "Ann Doe"]):
             paper = {
                 "corpusid": str(900 + i),
                 "authors": [{"name": "B"}] * 5 + [{"name": name, "authorId": "123"}],
@@ -197,9 +197,13 @@ async def check_author_pages(origin: str) -> None:
         assert first["papers"][0]["id"] == "900" and first["meta"]["next_offset"] == 3
         last = (await client.get(path + "?offset=3&sort=year")).raise_for_status().json()
         assert last["papers"][0]["id"] == "900" and last["meta"]["next_offset"] is None
+        assert (
+            last["name"] == first["name"] and last["papers"][0]["matched_author_name"] == "A. Doe"
+        )
         assert last["years"] == [] and last["citation_count"] is None
         past = await client.get(path + "?offset=4")
         assert past.raise_for_status().json()["papers"] == []
+        assert past.json()["names"] == first["names"]
         missing = await client.get("/api/v1/authors/999")
         assert missing.status_code == 404 and missing.json()["code"] == "author_not_found"
 

@@ -47,6 +47,7 @@ _METADATA = {
     "reference_count",
     "authors",
     "author_ids",
+    "matched_author_name",
     "author_count",
     "venue",
     "year",

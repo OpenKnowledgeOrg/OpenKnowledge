@@ -105,6 +105,7 @@ class Hit(BaseModel):
             year=s.year,
             citation_count=s.citationcount,
             authors=s.authors,
+            matched_author_name=s.author_name,
             author_ids=_author_ids(s.author_ids),
             author_count=s.author_count,
             open_access=s.isopenaccess,
@@ -183,17 +184,23 @@ class LabelBucket(BaseModel):
 
 
 class YearBucket(BaseModel):
-    key: float
-    doc_count: int
+    key: float = Field(allow_inf_nan=False)
+    doc_count: NonNegativeInt
 
 
 class Buckets[T](BaseModel):
     buckets: list[T]
 
 
+class NameSample(BaseModel):
+    papers: list[Hit] = Field(validation_alias=AliasPath("names", "hits", "hits"))
+
+
 class Summary(BaseModel):
     years: Buckets[YearBucket]
-    citations: float = Field(validation_alias=AliasPath("citations", "value"))
+    citations: float = Field(
+        ge=0, allow_inf_nan=False, validation_alias=AliasPath("citations", "value")
+    )
     fields: Buckets[LabelBucket]
     venues: Buckets[LabelBucket]
 
@@ -204,7 +211,7 @@ class Reply(BaseModel):
     shards: Shards = Field(alias="_shards")
     hits: Hits
     suggest: Suggest | None = None
-    aggregations: Summary | None = None
+    aggregations: Summary | NameSample | None = None
 
     def fixes(self) -> dict[str, str]:
         """The likely spelling of each word that few titles have."""
@@ -256,35 +263,43 @@ class Reply(BaseModel):
     def author(self, author_id: str, request: AuthorRequest) -> AuthorLookup:
         meta = self._meta(request)
         total = self.hits.total
-        summary = self.aggregations
-        if total.relation != "eq" or (request.offset == 0 and summary is None):
+        sample = self.aggregations
+        if total.relation != "eq" or not isinstance(sample, NameSample):
             raise Problem(503, "upstream_unavailable")
         if not total.value:
             return AuthorLookup(data=None)
         hits = self.hits.hits
-        counts = Counter(h.source.author_name for h in hits if h.source.author_name)
+        counts = Counter(h.source.author_name for h in sample.papers if h.source.author_name)
         names = [name for name, _ in counts.most_common()]
-        years = (
-            [AuthorYear(year=int(b.key), count=b.doc_count) for b in summary.years.buckets]
-            if summary
-            else []
-        )
         return AuthorLookup(
             data=AuthorPage(
                 id=author_id,
                 name=names[0] if names else None,
                 names=names,
                 paper_count=total.value,
-                citation_count=int(summary.citations) if summary else None,
-                first_year=years[0].year if years else None,
-                last_year=years[-1].year if years else None,
-                years=years,
-                fields=[b.label() for b in summary.fields.buckets] if summary else [],
-                venues=[b.label() for b in summary.venues.buckets] if summary else [],
+                years=[],
+                fields=[],
+                venues=[],
                 papers=[hit.paper() for hit in hits],
                 meta=meta,
             )
         )
+
+    def add_summary(self, page: AuthorPage) -> None:
+        self._complete()
+        summary = self.aggregations
+        if (
+            not isinstance(summary, Summary)
+            or self.hits.total.relation != "eq"
+            or self.hits.total.value != page.paper_count
+        ):
+            raise Problem(503, "upstream_unavailable")
+        page.years = [AuthorYear(year=int(b.key), count=b.doc_count) for b in summary.years.buckets]
+        page.first_year = page.years[0].year if page.years else None
+        page.last_year = page.years[-1].year if page.years else None
+        page.fields = [b.label() for b in summary.fields.buckets]
+        page.venues = [b.label() for b in summary.venues.buckets]
+        page.citation_count = int(summary.citations)
 
     def page(self, request: SearchRequest, interpretation: Flow | Identifier) -> SearchResponse:
         meta = self._meta(request)

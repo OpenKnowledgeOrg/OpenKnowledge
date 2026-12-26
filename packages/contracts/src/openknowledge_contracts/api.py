@@ -135,6 +135,7 @@ class Paper(BaseModel):
     reference_count: NonNegativeInt | None
     authors: list[str | None] | None = Field(max_length=5)
     author_ids: list[AuthorId | None] | None = Field(default=None, max_length=5)
+    matched_author_name: str | None = None
     author_count: NonNegativeInt | None
     venue: str | None
     year: int | None

@@ -39,7 +39,7 @@ from openknowledge_contracts.resolve import (
 from openknowledge_contracts.search.papers import PAPERS
 from services.http import Origin, Problem, RateLimited, connected, fetch, read_json
 from services.search import resolve
-from services.search.query import author_query, build_lookup, build_query, is_title
+from services.search.query import author_query, author_summary, build_lookup, build_query, is_title
 from services.search.result import Reply, excerpt
 from services.service_auth import CallerSettings, require_caller
 
@@ -49,6 +49,9 @@ _STORE_SHARE = 0.8
 _SHORTEST_SECONDS = 2
 # Kept back from a second search, to still answer with what the first one found.
 _FALLBACK_SECONDS = 0.5
+# Separate budgets for the required papers and optional first-page statistics.
+_AUTHOR_SECONDS = 6
+_SUMMARY_SECONDS = 2.5
 # One search of a reference list, so that a slow one leaves time for the others.
 _RESOLVE_SECONDS = 3
 # If a browser leaves, the app gives its slot to the next search at once, but the one here is free
@@ -203,12 +206,29 @@ def routes(config: Settings) -> APIRouter:
         request: Request, author_id: AuthorId, query: Annotated[AuthorRequest, Query()]
     ) -> AuthorLookup:
         auth = store_auth()
+        loop = asyncio.get_running_loop()
         async with connected(request), slot():
-            reply = await send(author_query(author_id, query), auth, request.state.deadline)
-        try:
-            return reply.author(author_id, query)
-        except ValidationError:
-            raise Problem(503, "upstream_unavailable") from None
+            # Leave room to return papers even if the optional aggregation times out.
+            deadline = min(
+                request.state.deadline - _FALLBACK_SECONDS, loop.time() + _AUTHOR_SECONDS
+            )
+            reply = await send(author_query(author_id, query), auth, deadline)
+            try:
+                result = reply.author(author_id, query)
+            except ValidationError:
+                raise Problem(503, "upstream_unavailable") from None
+            page = result.data
+            if page and not query.offset and page.meta.snapshot:
+                deadline = min(
+                    request.state.deadline - _FALLBACK_SECONDS, loop.time() + _SUMMARY_SECONDS
+                )
+                try:
+                    body = author_summary(author_id, page.meta.snapshot)
+                    summary = await send(body, auth, deadline)
+                    summary.add_summary(page)
+                except Problem as error:
+                    request.state.trouble = error.code
+            return result
 
     @router.post("/papers")
     async def papers(request: Request) -> SearchResponse:

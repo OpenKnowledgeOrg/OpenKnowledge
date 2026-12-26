@@ -119,6 +119,16 @@ String given(def s) {
     return s instanceof String && !s.trim().isEmpty() ? s.trim() : null;
 }
 def d = params._source;
+def authorName = null;
+if (params.author_id != null && d.authors != null) {
+    for (def a : d.authors) {
+        if (a?.authorId == params.author_id && given(a.name) != null) {
+            authorName = label(given(a.name), 256);
+            break;
+        }
+    }
+}
+if (params.name_only == true) return ['corpusid': d.corpusid, 'author_name': authorName];
 def ids = d.externalids;
 def origin = d.abstract_source;
 // Only an absent v2 field can imply S2. Never turn malformed provenance into null.
@@ -138,7 +148,7 @@ if (d.authors != null) {
 def paper = [
     'corpusid': d.corpusid, 'contract_version': d.contract_version,
     'title': label(d.title, 2048), 'venue': label(d.venue, 512),
-    'authors': authors, 'author_ids': authorIds,
+    'authors': authors, 'author_ids': authorIds, 'author_name': authorName,
     'author_count': d.authors == null ? null : d.authors.size(),
     'abstract': prefix(d.abstract, params.abstract_limit),
     'abstract_source': origin,
@@ -148,14 +158,6 @@ def paper = [
     'externalids': ['DOI': identifier(ids?.DOI, 1024), 'ArXiv': identifier(ids?.ArXiv, 128),
                     'PubMed': identifier(ids?.PubMed, 32)]
 ];
-if (params.author_id != null && d.authors != null) {
-    for (def a : d.authors) {
-        if (a?.authorId == params.author_id && given(a.name) != null) {
-            paper.author_name = label(given(a.name), 256);
-            break;
-        }
-    }
-}
 if (params.citation) {
     def cited = [];
     def citedIds = [];
@@ -389,22 +391,50 @@ def build_lookup(ids: list[str], authors: int = MAX_CITED_AUTHORS) -> dict[str, 
 
 def author_query(author_id: str, query: AuthorRequest) -> dict[str, JsonValue]:
     field = "year" if query.sort == "year" else "citationcount"
-    body: dict[str, JsonValue] = {
+    # A fixed sample keeps the heading independent of page size, offset and sort.
+    sample: dict[str, JsonValue] = {
+        "size": 5,
+        "sort": [{"citationcount": {"order": "desc", "missing": "_last"}}, {"corpusid": "asc"}],
+        "_source": False,
+        "script_fields": {
+            "paper": {
+                "script": {
+                    "source": _PROJECT,
+                    "params": {"author_id": author_id, "name_only": True},
+                }
+            }
+        },
+    }
+    return {
         "query": {"bool": {"filter": {"term": {"authors.authorId": author_id}}}},
         "sort": [{field: {"order": "desc", "missing": "_last"}}, {"corpusid": "asc"}],
         "track_total_hits": True,
         "from": query.offset,
         "size": query.limit,
+        "aggs": {"names": {"top_hits": sample}},
         **_projection(detail=False, citation=False, authors=MAX_CITED_AUTHORS, author_id=author_id),
     }
-    if query.offset == 0:
-        body["aggs"] = {
+
+
+def author_summary(author_id: str, snapshot: str) -> dict[str, JsonValue]:
+    return {
+        "query": {
+            "bool": {
+                "filter": [
+                    {"term": {"authors.authorId": author_id}},
+                    {"term": {"_index": snapshot}},
+                ]
+            }
+        },
+        "size": 0,
+        "track_total_hits": True,
+        "aggs": {
             "citations": {"sum": {"field": "citationcount"}},
             "years": {"histogram": {"field": "year", "interval": 1, "min_doc_count": 1}},
             "fields": _top("s2fieldsofstudy.category"),
             "venues": _top("venue"),
-        }
-    return body
+        },
+    }
 
 
 def _top(field: str) -> JsonValue:
