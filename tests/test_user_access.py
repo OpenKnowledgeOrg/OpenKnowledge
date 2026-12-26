@@ -1,6 +1,7 @@
 """Sign-in, sessions and accounts, with a fake WorkOS and a real Postgres."""
 
 import asyncio
+import json
 import os
 import re
 import secrets
@@ -32,6 +33,7 @@ from services.app.main import create_app
 from services.app.settings import Settings
 from services.app.user.database import CloudSQL, pool
 from services.app.user.identity import Grant
+from services.http import api
 from services.observability import logger
 from tests.accounts import (
     CLIENT,
@@ -514,16 +516,56 @@ async def test_a_session_too_large_for_a_cookie_is_an_outage(hosted: Hosted) -> 
     assert SESSION_COOKIE not in hosted.browser.cookies
 
 
+async def test_deadlock_is_logged_under_the_clients_reference(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    app = api("test")
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
+    engine = connect()
+    ready = asyncio.Barrier(2)
+
+    @app.get("/lock/{first}")
+    async def lock(first: int) -> None:
+        async with engine.begin() as connection:
+            await connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": first})
+            await ready.wait()
+            await connection.execute(
+                text("SELECT pg_advisory_xact_lock(:key), 'private-statement'"), {"key": 3 - first}
+            )
+
+    try:
+        async with client(app) as browser, asyncio.timeout(10):
+            answers = await asyncio.gather(browser.get("/lock/1"), browser.get("/lock/2"))
+    finally:
+        await engine.dispose()
+    assert sorted(r.status_code for r in answers) == [200, 500]
+    [failed] = [r for r in answers if r.status_code == 500]
+    [event] = [json.loads(r.getMessage()) for r in caplog.records if r.levelname == "ERROR"]
+    assert event["request_id"] == failed.headers["X-Request-ID"] == failed.json()["request_id"]
+    assert event["route"] == "/lock/{first}" and event["sqlstate"] == "40P01"
+    assert "private-statement" not in caplog.text + failed.text
+
+
 async def test_without_the_database_nobody_gets_in_or_loses_the_session(
-    hosted: Hosted, monkeypatch: pytest.MonkeyPatch
+    hosted: Hosted, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     browser = hosted.browser
     await hosted.sign_in()
     session = browser.cookies[SESSION_COOKIE]
     csrf = await hosted.csrf()
     await hosted.database.reachable(False)
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
     refused = await browser.get(PAPER)
     assert refused.status_code == 503 and refused.json()["code"] == "accounts_unavailable"
+    event = json.loads(caplog.messages[-1])
+    assert (
+        event["sqlstate"] == "28000"
+        and event["exception"] == "InvalidAuthorizationSpecificationError"
+    )
+    assert all(
+        value not in caplog.text + refused.text
+        for value in (RUNTIME, "postgresql", "private-password")
+    )
     state = await hosted.session()
     assert state["account"] == "unavailable" and state["authenticated"]
     assert (await browser.post(INTRODUCTION, headers=csrf)).status_code == 503
@@ -915,7 +957,12 @@ async def test_one_person_with_many_sessions_keeps_nobody_out(hosted: Hosted) ->
         return asyncio.create_task(browser.get(SESSION, headers=expired(subject, session)))
 
     greedy = [check("user_Greedy", n) for n in range(16)]
-    refused, held = await asyncio.wait(greedy, timeout=0.5)
+    held = set(greedy)
+    # Until all others are refused, however slow the machine is.
+    async with asyncio.timeout(RENEWALS.wait_seconds):
+        while len(held) > RENEWALS.slots + RENEWALS.waiting:
+            _, held = await asyncio.wait(held, return_when=asyncio.FIRST_COMPLETED)
+    refused = set(greedy) - held
     answers = [task.result().json() for task in refused]
     assert {answer["account"] for answer in answers} == {"unavailable"}
     # A sign-out that gets no place for WorkOS still ends the session here.
@@ -928,7 +975,9 @@ async def test_one_person_with_many_sessions_keeps_nobody_out(hosted: Hosted) ->
     assert ended == [(f"session_{n}",)] and "revoke" not in workos.calls
     # Somebody else takes the place of the greedy person's newest request.
     other = check("user_Other", 99)
-    done, _ = await asyncio.wait([other, *held], timeout=0.5)
+    done, _ = await asyncio.wait(
+        [other, *held], timeout=RENEWALS.wait_seconds, return_when=asyncio.FIRST_COMPLETED
+    )
     assert len(done) == 1 and other not in done
     workos.trouble["authenticate"] = httpx.Response(500)
     workos.reachable.set()

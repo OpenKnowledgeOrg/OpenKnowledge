@@ -8,7 +8,6 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.staticfiles import StaticFiles
-from feedback_kit import Store
 from starlette.responses import Response
 from starlette.types import Scope
 
@@ -46,7 +45,7 @@ def create_app(
     config = Settings()
     limiter = Limiter()
     sessions = Sessions(config, limiter, connect)
-    store = Store(sessions.engine) if sessions.engine else None
+    store = feedback.FeedbackStore(sessions.engine) if sessions.engine else None
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncGenerator[None]:

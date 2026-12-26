@@ -115,6 +115,23 @@ async def test_anyone_sends_feedback_that_the_app_cannot_read_back(
     assert "private" not in caplog.text
 
 
+async def test_rejected_feedback_logs_only_the_constraint_and_code(
+    database: tuple[FastAPI, Database],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app, db = database
+    await db.run("ALTER TABLE feedback.entries ADD CONSTRAINT reject_entry CHECK (false)")
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
+    async with visitor(app) as browser:
+        refused = await browser.post(FEEDBACK, json=ENTRY)
+    assert refused.status_code == 503
+    [event] = [json.loads(r.getMessage()) for r in caplog.records if r.name == logger.name]
+    assert event["route"] == FEEDBACK and event["request_id"] == refused.headers["X-Request-ID"]
+    assert event["sqlstate"] == "23514" and event["constraint"] == "reject_entry"
+    assert "private" not in caplog.text + refused.text
+
+
 async def test_feedback_is_off_by_default() -> None:
     async with visitor(create_app()) as browser:
         assert (await browser.get("/api/v1/session")).json()["feedback"] is False
@@ -215,6 +232,21 @@ def on(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OK_FEEDBACK", "true")
 
 
+async def test_contact_requires_the_session_that_opened_the_form(on: None, hosted: Hosted) -> None:
+    assert await hosted.sign_in() == "/"
+    previous = await hosted.csrf()
+    hosted.workos.subject = "user_B"
+    assert await hosted.sign_in() == "/"
+    assert await hosted.csrf() != previous
+    entry = {key: value for key, value in ENTRY.items() if key != "email"}
+    for headers in (previous, {}):
+        refused = await hosted.browser.post(
+            FEEDBACK, json={**entry, "contact": True}, headers=headers
+        )
+        assert refused.status_code == 403 and refused.json()["code"] == "access_denied"
+    assert not await hosted.database.run(ENTRIES)
+
+
 async def test_a_person_who_ticks_it_is_linked_by_account_until_the_account_goes(
     on: None, hosted: Hosted, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -227,11 +259,12 @@ async def test_a_person_who_ticks_it_is_linked_by_account_until_the_account_goes
     caplog.clear()
     unticked = {key: value for key, value in ENTRY.items() if key != "email"}
     ticked = {**unticked, "id": str(uuid4()), "message": "private-ticked", "contact": True}
+    csrf = await hosted.csrf()
     old = browser.cookies[SESSION_COOKIE]
-    sent = await browser.post(FEEDBACK, json=ticked)
+    sent = await browser.post(FEEDBACK, json=ticked, headers=csrf)
     assert sent.status_code == 201
     assert browser.cookies[SESSION_COOKIE] != old
-    assert (await browser.post(FEEDBACK, json=ticked)).status_code == 201
+    assert (await browser.post(FEEDBACK, json=ticked, headers=csrf)).status_code == 201
     assert (await browser.post(FEEDBACK, json=unticked)).status_code == 201
     [[account]] = await database.run("SELECT id FROM app.accounts")
     forged = await browser.post(FEEDBACK, json={**unticked, "account": str(account)})
@@ -239,10 +272,11 @@ async def test_a_person_who_ticks_it_is_linked_by_account_until_the_account_goes
 
     # A session that is over stores nothing, and the form keeps the text.
     copied = browser.cookies[SESSION_COOKIE]
-    csrf = await hosted.csrf()
     assert (await browser.post(LOGOUT, headers=csrf)).status_code == 200
     browser.cookies.set(SESSION_COOKIE, copied, domain="app.example")
-    over = await browser.post(FEEDBACK, json={**ticked, "id": str(uuid4()), "message": "over"})
+    over = await browser.post(
+        FEEDBACK, headers=csrf, json={**ticked, "id": str(uuid4()), "message": "over"}
+    )
     assert (over.status_code, over.json()) == (401, {"error": "signed_out"})
     assert SESSION_COOKIE not in browser.cookies
 

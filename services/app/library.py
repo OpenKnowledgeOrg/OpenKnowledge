@@ -41,7 +41,7 @@ from services.app.user.identity import Account, Grant
 from services.app.user.library import Library, LibraryFull, Mark, Maxima, unmigrated
 from services.app.user.sessions import Sessions
 from services.http import Problem, connected, read_json
-from services.observability import failure
+from services.observability import failure, record_error
 from services.problem import RateLimited
 
 # Saved papers read at once, and the bytes of an export. Cloud Run sends at most 32 MiB in an answer
@@ -106,6 +106,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
                 except Exception as error:
                     # An app that runs before migration 00004. The check names it in the log.
                     if unmigrated(error):
+                        record_error(request, error)
                         raise Problem(503, "library_not_migrated") from None
                     raise
         except Problem as problem:

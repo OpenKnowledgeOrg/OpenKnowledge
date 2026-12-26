@@ -760,3 +760,4 @@ async def test_a_database_without_the_library_is_named_in_the_log(
     assert refused.status_code == 503
     [event] = [json.loads(r.getMessage()) for r in caplog.records if r.levelname == "ERROR"]
     assert event["exception"] == "library_not_migrated"
+    assert event["sqlstate"] == "42P01" and event["account"] is None
