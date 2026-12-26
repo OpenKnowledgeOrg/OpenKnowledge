@@ -1,7 +1,6 @@
 -- +goose Up
 -- What people send with the feedback form: feedback-kit's schema.sql, with the account as a
--- reference, so deleting an account deletes its feedback. The app deletes entries after 365 days, a
--- few with each new one.
+-- reference, so deleting an account deletes its feedback. The app deletes entries after 365 days.
 CREATE TABLE feedback.entries
 (
     id uuid PRIMARY KEY,

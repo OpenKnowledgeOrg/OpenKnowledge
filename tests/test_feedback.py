@@ -1,5 +1,6 @@
 """Feedback from any visitor, with migration 00005 in a real Postgres."""
 
+import asyncio
 import json
 import secrets
 from collections.abc import AsyncIterator
@@ -12,6 +13,7 @@ from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
+from services.app import feedback
 from services.app.ingress import CLIENT_IP_HEADER, EDGE_SECRET_HEADER
 from services.app.main import create_app
 from services.app.settings import Settings
@@ -32,6 +34,7 @@ ENTRY = {
     "context": {"Paper ID": "42", "title": "private-title"},
     "email": "private@example.org",
 }
+ENTRIES = "SELECT message FROM feedback.entries ORDER BY created_at"
 
 
 # The app with login, a fake WorkOS and a real Postgres.
@@ -107,6 +110,70 @@ async def test_feedback_is_off_by_default() -> None:
     async with visitor(create_app()) as browser:
         assert (await browser.get("/api/v1/session")).json()["feedback"] is False
         assert (await browser.post(FEEDBACK, json=ENTRY)).status_code == 404
+
+
+async def test_expired_entries_go_without_new_feedback_while_the_form_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(feedback, "PURGE_SECONDS", 0.05)
+    async with accounts_database() as db:
+
+        async def store(message: str, days: int) -> None:
+            await db.run(
+                "INSERT INTO feedback.entries (id, app, kind, message, email, created_at) VALUES"
+                " (gen_random_uuid(), 'openknowledge', 'idea', :message, 'private@example.org',"
+                " now() - make_interval(days => :days))",
+                message=message,
+                days=days,
+            )
+
+        async def only_the_new_one_stays() -> None:
+            left: list[str] = []
+            for _ in range(200):
+                left = [row.message for row in await db.run(ENTRIES)]
+                if left == ["new"]:
+                    return
+                await asyncio.sleep(0.05)
+            pytest.fail(f"still there: {left}")
+
+        await store("400 days", 400)
+        await store("366 days", 366)
+        await store("new", 364)
+        app = create_app(connect=db.connect)
+        async with app.router.lifespan_context(app):
+            await only_the_new_one_stays()
+            # A database that is away for a while does not end it.
+            await db.reachable(False)
+            await store("later", 366)
+            await asyncio.sleep(0.2)
+            assert len(await db.run(ENTRIES)) == 2
+            await db.reachable(True)
+            await only_the_new_one_stays()
+
+
+@pytest.mark.parametrize(
+    ("change", "level"),
+    [
+        ("DROP TABLE feedback.entries", "INFO"),
+        ("REVOKE feedback_writer FROM app_runtime", "WARNING"),
+    ],
+)
+async def test_the_app_runs_before_feedback_is_set_up(
+    change: str, level: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
+    caplog.set_level("INFO", logger.name)
+    async with accounts_database() as db:
+        await db.run(change)
+        app = create_app(connect=db.connect)
+        async with app.router.lifespan_context(app), visitor(app) as browser:
+            assert (await browser.get("/api/v1/session")).status_code == 200
+            for _ in range(200):
+                if "feedback purge" in caplog.text:
+                    break
+                await asyncio.sleep(0.05)
+    lines = [record for record in caplog.records if "feedback purge" in record.getMessage()]
+    assert [record.levelname for record in lines] == [level]
 
 
 def test_feedback_needs_the_database_of_workos_mode(monkeypatch: pytest.MonkeyPatch) -> None:

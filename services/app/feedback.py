@@ -1,5 +1,6 @@
 """The feedback form of every page. feedback-kit receives, limits and stores the entries."""
 
+import asyncio
 from collections.abc import AsyncGenerator
 
 from fastapi import APIRouter, Depends, Request
@@ -8,11 +9,27 @@ from feedback_kit import Store, router
 from services.app.ingress import identify, require_origin
 from services.app.limits import FEEDBACK, Limiter
 from services.app.settings import Settings
+from services.app.user.library import unmigrated
 from services.app.user.sessions import Sessions
 from services.http import Problem
+from services.observability import logger
 
 # The name the Web sends. Entries of other apps are refused.
 APP = "openknowledge"
+PURGE_SECONDS = 24 * 3600
+
+
+async def purge(store: Store) -> None:
+    """Delete expired entries now and then once a day, whether or not the form is on."""
+    while True:
+        try:
+            await store.purge()
+        except Exception as error:
+            if unmigrated(error):
+                logger.info("feedback purge skipped: no table yet")
+            else:
+                logger.warning("feedback purge failed: %s", type(error).__name__)
+        await asyncio.sleep(PURGE_SECONDS)
 
 
 def routes(config: Settings, sessions: Sessions, store: Store, limiter: Limiter) -> APIRouter:

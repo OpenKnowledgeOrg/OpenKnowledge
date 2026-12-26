@@ -199,9 +199,11 @@ title or a paper ID, and an email address only if one was given. Signed in, the 
 instead of the address, "You may contact me about this". Only then does the browser send its
 cookie, the account check of every account route runs, with its place and 6 seconds, and the entry
 holds the account's ID. A session that is over stores nothing and answers 401 `signed_out`.
-Deleting an account deletes the feedback linked to it. Entries are deleted after 365 days, a few
-with each new one. The app can add and delete entries but not read them, and the logs name only
-the route and the status.
+Deleting an account deletes the feedback linked to it. Entries are deleted after 365 days: at
+every start of the app, then once a day while it runs, and a few with each new entry. This also
+happens while `OK_FEEDBACK` is off. If it fails, the log shows `feedback purge failed`, and the next
+start or day tries again. The app can add and delete entries but not read them, and the logs name
+only the route and the status.
 
 Before migration `00005`, run this once as `postgres` in the database:
 
