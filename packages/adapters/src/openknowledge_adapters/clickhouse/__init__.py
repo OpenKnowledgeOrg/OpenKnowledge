@@ -13,7 +13,10 @@ from openknowledge_adapters.clickhouse.client import ClickHouseClient
 from openknowledge_adapters.clickhouse.config import ClickHouseConfig
 from openknowledge_adapters.clickhouse.duplicates import ClickHouseDuplicateInputs
 from openknowledge_adapters.clickhouse.duplicates_publish import ClickHouseDuplicatePublisher
-from openknowledge_adapters.clickhouse.embedding_inputs import ClickHouseEmbeddingInputs
+from openknowledge_adapters.clickhouse.embedding_inputs import (
+    TOPIC_INPUT_SQL,
+    ClickHouseEmbeddingInputs,
+)
 from openknowledge_adapters.clickhouse.embedding_locations import EmbeddingLocations
 from openknowledge_adapters.clickhouse.export import ExportLimits
 from openknowledge_adapters.clickhouse.indexed import ClickHouseIndexed
@@ -49,6 +52,7 @@ class ClickHouse(NamedTuple):
     duplicate_inputs: ClickHouseDuplicateInputs
     duplicate_publisher: ClickHouseDuplicatePublisher
     embedding_inputs: ClickHouseEmbeddingInputs
+    topic_inputs: ClickHouseEmbeddingInputs
     s2orc_contexts: ClickHouseS2orcContexts
 
 
@@ -96,6 +100,9 @@ async def connect(
             duplicate_inputs=ClickHouseDuplicateInputs(client, export_limits or ExportLimits()),
             duplicate_publisher=ClickHouseDuplicatePublisher(client),
             embedding_inputs=ClickHouseEmbeddingInputs(client, export_limits or ExportLimits()),
+            topic_inputs=ClickHouseEmbeddingInputs(
+                client, export_limits or ExportLimits(), TOPIC_INPUT_SQL
+            ),
             s2orc_contexts=ClickHouseS2orcContexts(client),
         )
 
