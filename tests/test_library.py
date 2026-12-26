@@ -395,7 +395,7 @@ async def test_a_change_whose_answer_got_lost_can_be_repeated(
             lambda: a.put(f"{LIBRARY}/papers/7/note", json={"note": "Read again"}),
             lambda: a.put(inside),
             lambda: a.delete(inside),
-            lambda: a.delete(f"{LIBRARY}/papers/7"),
+            lambda: a.delete(f"{LIBRARY}/papers/7?discard_note=true"),
         ):
             first, again = await send(), await send()
             assert first.is_success and (first.status_code, first.text) == (
@@ -403,6 +403,37 @@ async def test_a_change_whose_answer_got_lost_can_be_repeated(
                 again.text,
             )
         assert search == [["7"]]
+
+
+async def test_concurrent_note_edits_and_removal(
+    hosted: Hosted,
+    search: list[list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
+    paper = f"{LIBRARY}/papers/7"
+    async with person(hosted, "user_A") as a:
+        (await a.put(paper)).raise_for_status()
+        original = {"note": PRIVATE[0]}
+        (await a.put(f"{paper}/note", json=original)).raise_for_status()
+        edits = [{"previous": PRIVATE[0], "note": f"private draft {i}"} for i in range(2)]
+        answers = await asyncio.gather(
+            *(confirmed(sender(a, "PUT", "papers/7/note", edit)) for edit in edits)
+        )
+        saved, conflict = sorted(answers, key=lambda answer: answer.status_code)
+        assert (saved.status_code, conflict.status_code) == (200, 409)
+        stored = saved.json()["note"]
+        assert stored in {edit["note"] for edit in edits}
+        assert conflict.json()["code"] == "note_changed" and conflict.json()["note"] == stored
+        late = await a.put(f"{paper}/note", json=original)
+        assert late.status_code == 409 and late.json()["note"] == stored
+        refused = await a.delete(paper)
+        assert (refused.status_code, refused.json()["code"]) == (409, "has_note")
+        assert (await a.put(paper)).json()["note"] == stored
+        assert (await a.delete(paper, params={"discard_note": True})).status_code == 204
+        assert (await a.delete(paper)).status_code == 204
+        assert "private note" not in caplog.text and "private draft" not in caplog.text
 
 
 async def test_two_people_writing_in_a_burst_get_everything_stored(
@@ -466,7 +497,7 @@ async def test_a_burst_past_the_account_places_is_told_to_come_back(
 ) -> None:
     gate = asyncio.Event()
 
-    async def held(*_: object) -> None:
+    async def held(*_: object, discard_note: bool) -> None:
         await gate.wait()
 
     monkeypatch.setattr(Library, "remove", held)
@@ -488,7 +519,7 @@ async def test_a_note_of_the_longest_characters_fits(
         await a.put(f"{LIBRARY}/papers/7")
         # As a browser sends it, and with every character escaped as a surrogate pair.
         for ascii in (False, True):
-            body = json.dumps({"note": note}, ensure_ascii=ascii)
+            body = json.dumps({"note": note, "previous": note if ascii else ""}, ensure_ascii=ascii)
             headers = {"Content-Type": "application/json"}
             changed = await a.put(f"{LIBRARY}/papers/7/note", content=body, headers=headers)
             assert changed.status_code == 200 and changed.json()["note"] == note

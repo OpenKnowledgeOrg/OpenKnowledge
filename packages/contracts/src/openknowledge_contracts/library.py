@@ -137,6 +137,7 @@ class NoteChange(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     note: Note
+    previous: Note = ""
 
 
 class NewFolder(BaseModel):

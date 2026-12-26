@@ -10,7 +10,14 @@ import numpy as np
 import numpy.typing as npt
 
 from openknowledge_contracts.manifests import ObjectPath
-from openknowledge_core.embedding_runs.models import EmbedJob, GpuStats, JobSummary
+from openknowledge_core.embedding_runs.models import (
+    EmbeddingBatch,
+    EmbedJob,
+    GpuStats,
+    JobSummary,
+    ScoredHit,
+    VectorFilter,
+)
 from openknowledge_core.ingestion.ports import ExportGuardSource, PartStore
 
 
@@ -66,3 +73,56 @@ class TextEncoder(Protocol):
     async def gpu_stats(self) -> GpuStats | None:
         """Utilisation, memory and power sampled since the last call; None without a GPU."""
         ...
+
+
+class ShardByteSource(Protocol):
+    async def generation(self, path: ObjectPath) -> int | None:
+        """Which writing of the shard is there; None if there is none, as for an empty ID range."""
+        ...
+
+    async def read_shard(self, path: ObjectPath, generation: int) -> bytes:
+        """The whole shard, or ObjectChanged if it no longer has ``generation``."""
+        ...
+
+
+class ShardCache(Protocol):
+    async def get(self, key: str) -> bytes | None: ...
+
+    async def put(self, key: str, data: bytes) -> None: ...
+
+
+class VectorLookup(Protocol):
+    """Workload A: the vectors of known papers, for pairwise work in memory."""
+
+    async def get_vectors(self, corpusids: Sequence[int]) -> EmbeddingBatch:
+        """Unit-length vectors, with the IDs that have none in ``missing``."""
+        ...
+
+
+class VectorSearch(Protocol):
+    """Workload B: the nearest papers of the whole corpus, best first."""
+
+    async def search_similar(
+        self,
+        query_vector: npt.NDArray[np.float32],
+        *,
+        limit: int,
+        filters: VectorFilter | None = None,
+    ) -> tuple[ScoredHit, ...]:
+        """The query needs no normalizing; an all-zero one is similar to nothing."""
+        ...
+
+    async def recommend(
+        self,
+        positive_ids: Sequence[int],
+        negative_ids: Sequence[int] = (),
+        *,
+        limit: int,
+        filters: VectorFilter | None = None,
+    ) -> tuple[ScoredHit, ...]:
+        """Papers like the positive ones and unlike the negative ones, without any of them."""
+        ...
+
+
+class VectorStore(VectorLookup, VectorSearch, Protocol):
+    """Both workloads, from one backend or two."""

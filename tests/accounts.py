@@ -32,6 +32,7 @@ ISSUER = f"https://api.workos.com/user_management/{CLIENT}"
 _open = cast(Connect, asyncpg.connect)  # pyright: ignore[reportUnknownMemberType]
 MIGRATIONS = sorted((Path(__file__).parents[1] / "migrations/postgres").glob("*.sql"))
 RUNTIME = "app_runtime_login"
+ROLES = ("app_owner", "app_runtime", "app_operator", "feedback_writer", "feedback_reader")
 
 
 def login_settings() -> dict[str, str]:
@@ -89,9 +90,11 @@ async def accounts_database() -> AsyncGenerator[Database]:
     try:
         async with admin.begin() as connection:
             # What an administrator does once, before the first migration.
-            for role in ("app_owner", "app_runtime", "app_operator"):
+            for role in ROLES:
                 await connection.execute(text(f"CREATE ROLE {role} NOLOGIN"))
             await connection.execute(text("CREATE SCHEMA app AUTHORIZATION app_owner"))
+            await connection.execute(text("CREATE SCHEMA feedback AUTHORIZATION app_owner"))
+            await connection.execute(text("GRANT feedback_writer TO app_runtime"))
             await connection.execute(text(f"CREATE ROLE {RUNTIME} LOGIN IN ROLE app_runtime"))
             await _apply(connection, MIGRATIONS, "Up")
         try:
@@ -99,9 +102,8 @@ async def accounts_database() -> AsyncGenerator[Database]:
         finally:
             async with admin.begin() as connection:
                 await _apply(connection, MIGRATIONS[::-1], "Down")
-                await connection.execute(text("DROP SCHEMA app"))
-                roles = f"{RUNTIME}, app_runtime, app_operator, app_owner"
-                await connection.execute(text(f"DROP ROLE {roles}"))
+                await connection.execute(text("DROP SCHEMA app, feedback"))
+                await connection.execute(text(f"DROP ROLE {RUNTIME}, {', '.join(ROLES)}"))
     finally:
         await admin.dispose()
 

@@ -68,7 +68,7 @@ class Sessions:
         self._config = config
         self._limiter = limiter
         self._hosted: _Hosted | None = None
-        # Shared with the library. None in dev, which has no database.
+        # Shared with the library and feedback. None in dev, which has no database.
         self.engine: AsyncEngine | None = None
         if config.ok_app_mode == "workos":
             workos = WorkOS(config, limiter)
@@ -261,6 +261,7 @@ class Sessions:
             return SessionResponse(
                 mode=mode,
                 public_search=self._config.ok_public_search,
+                feedback=self._config.ok_feedback,
                 authenticated=authenticated,
                 account=state,
                 introduction=introduction,

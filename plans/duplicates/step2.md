@@ -83,14 +83,15 @@ prod at about 4 MB per 1.15M rows, so about 0.6 GB for the whole table, not the 
 
 ## B. Detection on Batch with DuckDB
 
-One Batch job, one task, Spot, `n2-highmem-16` (128 GB) or similar; reads `input/<id>/` by the
+One Spot task defaults to `n2-highmem-48` (384 GiB) for full detection and `n2-highmem-16`
+(128 GiB) for subsets and samples. It reads `input/<id>/` by the
 manifest, writes `duplicates/output/<id>/` (pairs, clusters, counts) as Parquet. Same image as the
 pipelines, with DuckDB added as a new adapter extra (`duckdb`) and the job submitted through the
 existing Batch adapter (stable job id per export id). The SQL lives in that adapter, tested with
 small Parquet fixtures.
 
 **Spot handling.** A retry starts detection again. Use a fresh output tag for every submission.
-Under that tag, `partial/<attempt>/progress.json` records worker completions, phase times, sampled
+When available, `partial/<attempt>/progress.json` records worker completions, phase times, sampled
 scratch use, cgroup memory where available and checksums for diagnostic Parquet files. The five
 passes contain raw hits before filtering. The candidate and scored files follow filtering and
 precede review. Only `counts.json` marks a complete build. If upload stops after `attempt.json`,
@@ -147,5 +148,4 @@ requires on the `openknowledge` user as well).
 1. Approve the IAM grant and env var above (no new secret).
 2. Night for the first export run, and whether to try direct I/O on it.
 3. Add `priority = 1` to the `devtool` and `reader` profiles, so the export yields to DevTool.
-4. Machine for detection (128 GB highmem Spot is the default guess; price before the first run).
-5. Retention of `duplicates/input/` exports.
+4. Retention of `duplicates/input/` exports.

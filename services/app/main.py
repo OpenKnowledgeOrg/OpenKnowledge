@@ -1,5 +1,6 @@
 """Same-origin web entry point."""
 
+import asyncio
 import os
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -7,10 +8,11 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.staticfiles import StaticFiles
+from feedback_kit import Store
 from starlette.responses import Response
 from starlette.types import Scope
 
-from services.app import library, papers
+from services.app import feedback, library, papers
 from services.app.ingress import require_edge
 from services.app.limits import Limiter
 from services.app.settings import Settings
@@ -44,11 +46,18 @@ def create_app(
     config = Settings()
     limiter = Limiter()
     sessions = Sessions(config, limiter, connect)
+    store = Store(sessions.engine) if sessions.engine else None
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
-        yield
-        await sessions.close()
+        purge = asyncio.create_task(feedback.purge(store)) if store else None
+        try:
+            yield
+        finally:
+            if purge:
+                purge.cancel()
+                await asyncio.wait([purge])
+            await sessions.close()
 
     app = api("ok-app", lifespan)
     app.middleware("http")(sessions.cookies.middleware)
@@ -61,6 +70,8 @@ def create_app(
     router.include_router(sessions.routes())
     router.include_router(papers.routes(config, sessions, limiter))
     router.include_router(library.routes(config, sessions, limiter))
+    if config.ok_feedback and store:
+        router.include_router(feedback.routes(config, sessions, store, limiter))
     app.include_router(router)
     if dist.is_dir():
         if (dist / "assets").is_dir():

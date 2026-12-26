@@ -11,6 +11,7 @@ from services.app.limits import (
     CHECKS,
     DETAIL,
     DOWNLOADS,
+    FEEDBACK,
     LIBRARY,
     LIBRARY_READS,
     LOGIN,
@@ -66,14 +67,14 @@ def test_policies() -> None:
     assert [
         (p.slots, p.slots_per_client, p.waiting, p.waiting_per_client)
         for p in (SEARCH, DETAIL, SEARCH_BODY)
-    ] == [(3, 2, 12, 6), (1, 1, 16, 6), (12, 4, 16, 6)]
+    ] == [(3, 2, 8, 6), (1, 1, 16, 6), (12, 4, 16, 6)]
     # Of the 40 requests of an instance.
     assert sum(p.slots + p.waiting for p in (CHECKS, RENEWALS, SIGN_INS)) == 30
     # Every place of an instance, which takes 100 requests at once.
     places = (
         *(SEARCH, DETAIL, SEARCH_BODY, CHECKS, RENEWALS, SIGN_INS),
         # Building an export happens in the place of its download.
-        *(LIBRARY, LIBRARY_READS, DOWNLOADS),
+        *(LIBRARY, LIBRARY_READS, DOWNLOADS, FEEDBACK),
     )
     # A resolve request runs in a search place, so only the one waiting for it comes on top.
     assert sum(p.slots + p.waiting for p in places) + RESOLVING.waiting == 100

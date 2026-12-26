@@ -41,6 +41,7 @@ from services.app.user.identity import Account, Grant
 from services.app.user.library import Library, LibraryFull, Mark, Maxima, unmigrated
 from services.app.user.sessions import Sessions
 from services.http import Problem, connected, read_json
+from services.observability import failure
 from services.problem import RateLimited
 
 # Saved papers read at once, and the bytes of an export. Cloud Run sends at most 32 MiB in an answer
@@ -76,10 +77,15 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
     router = APIRouter(prefix="/library", dependencies=[Depends(granted)])
 
     async def body[T: BaseModel](
-        request: Request, grant: Grant, model: type[T], pool: Work = LIBRARY
+        request: Request,
+        grant: Grant,
+        model: type[T],
+        pool: Work = LIBRARY,
+        *,
+        limit: int = MAX_LIBRARY_BODY,
     ) -> T:
         async with limiter.admit(grant.subject, pool):
-            return await read_json(request, model, limit=MAX_LIBRARY_BODY)
+            return await read_json(request, model, limit=limit)
 
     @asynccontextmanager
     async def checked(request: Request, grant: Grant) -> AsyncGenerator[Account]:
@@ -172,23 +178,28 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
 
     @router.delete("/papers/{paper_id}", status_code=204)
     async def remove(
-        request: Request, grant: Annotated[Grant, Depends(granted)], paper_id: CorpusId
+        request: Request,
+        grant: Annotated[Grant, Depends(granted)],
+        paper_id: CorpusId,
+        discard_note: bool = False,
     ) -> None:
         store = opened()
         limiter.spend(grant.subject, LIBRARY)
         async with checked(request, grant) as account:
-            await store.remove(account.id, paper_id)
+            await store.remove(account.id, paper_id, discard_note=discard_note)
 
-    @router.put("/papers/{paper_id}/note")
+    @router.put("/papers/{paper_id}/note", response_model=SavedPaper)
     async def note(
         request: Request, grant: Annotated[Grant, Depends(granted)], paper_id: CorpusId
-    ) -> SavedPaper:
+    ) -> SavedPaper | Response:
         store = opened()
-        change = await body(request, grant, NoteChange)
+        change = await body(request, grant, NoteChange, limit=2 * MAX_LIBRARY_BODY)
         async with checked(request, grant) as account:
-            saved = await store.note(account.id, paper_id, change.note)
+            saved = await store.note(account.id, paper_id, change)
         if saved is None:
             raise Problem(404, "paper_not_saved")
+        if saved.note != change.note:
+            return failure(request, 409, "note_changed", note=saved.note)
         return saved
 
     @router.get("/folders")

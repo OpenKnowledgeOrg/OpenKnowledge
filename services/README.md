@@ -185,8 +185,41 @@ invitation. The team manages people in the WorkOS dashboard, in the environment 
 
 The row holds the WorkOS ID and a few dates, but no name or address. It also holds the person's
 library: saved papers, notes, folders and saved searches, also for somebody in the user study whose
-row stays until the study ends. Deleting the row deletes the library with it. Somebody who was
+row stays until the study ends. Deleting the row deletes the library with it, and the feedback the
+person allowed us to answer through the account. Somebody who was
 removed and is invited again gets a new, empty account.
+
+### Feedback
+
+`OK_FEEDBACK=true` mounts the `feedback-kit` package at `POST /api/v1/feedback` for everybody,
+signed in or not. It shares the database of `OK_APP_MODE=workos` and needs migration `00005`, so it
+is off by default and an image without the table starts. `feedback` in `GET /api/v1/session` tells
+the web client whether it is on. The edge, origin and client address checks of search apply. An
+entry holds the topic, the message, the page path, what the form showed with it, such as the page
+title or a paper ID, and an email address only if one was given. Signed in, the form offers a tick
+instead of the address, "You may contact me about this". Only then does the browser send its
+cookie, the account check of every account route runs, with its place and 6 seconds, and the entry
+holds the account's ID. A session that is over stores nothing and answers 401 `signed_out`.
+Deleting an account deletes the feedback linked to it. Entries are deleted after 365 days: at
+every start of the app, then once a day while it runs, and a few with each new entry. This also
+happens while `OK_FEEDBACK` is off. If it fails, the log shows `feedback purge failed`, and the next
+start or day tries again. The app can add and delete entries but not read them, and the logs name
+only the route and the status.
+
+Before migration `00005`, run this once as `postgres` in the database:
+
+```sql
+CREATE ROLE feedback_writer NOLOGIN;
+CREATE ROLE feedback_reader NOLOGIN;
+CREATE SCHEMA feedback AUTHORIZATION app_owner;
+GRANT feedback_writer TO app_runtime;
+```
+
+Whoever reads feedback needs `feedback_reader`, which lists entries, marks them and deletes them,
+and reads `id` and `subject` of an account, the WorkOS user with the address. A login of its own
+also needs `CONNECT` on the database. One address can send 5 at once and then one every 6 minutes,
+and everybody together 1,000 a day. Both counts are in the app's memory, so a restart sets them back
+to zero.
 
 ## Public search
 
@@ -224,12 +257,12 @@ queue, which only limits at the public edge can prevent.
 Receiving a search body has its own slots, so slow senders never take search slots. Cloudflare
 documents only the `Full` mode of [Request Body Buffering](https://developers.cloudflare.com/rules/configuration-rules/settings/#request-body-buffering)
 as holding a request back until its body is complete, and that is not the default. Searches, paper
-pages and matching references together run or wait with at most 26 requests per client, 49 for two
-clients and 61 in total. With at most 30 account requests, 6 library bodies and 3 exports that makes
-100, the Cloud Run concurrency. Not counted are the first part of a sign-out, which writes to
-Postgres, a request in the moment between two of its places, such as a library change whose body has
-arrived and that now asks for the place of its check, and a download cut off while its client stops
-reading. Requests beyond the places are answered at once.
+pages and matching references together run or wait with at most 26 requests per client, 45 for two
+clients and 57 in total. With at most 30 account requests, 6 library bodies, 3 exports and 4 for
+feedback that makes 100, the Cloud Run concurrency. Not counted are the first part of a sign-out,
+which writes to Postgres, a request in the moment between two of its places, such as a library
+change whose body has arrived and that now asks for the place of its check, and a download cut off
+while its client stops reading. Requests beyond the places are answered at once.
 
 Account requests have places of their own, separate for each thing they wait for, so a WorkOS that
 hangs or a flood of callbacks does not take the places of people whose access token is still valid.
@@ -262,6 +295,12 @@ folders and `OK_LIBRARY_SEARCHES` saved searches (100 each, up to 200). Beyond t
 `409 limit_reached`, and the log shows a warning with the kind that is full and the account ID. A
 filter of saved papers can hold words of a note, so it is sent in a request body: page addresses can
 still reach Cloudflare's security records and Google's small trace sample.
+
+Send `PUT /api/v1/library/papers/{id}/note` with `{"note":"new","previous":"old"}`. Both texts
+allow 20,000 characters each. Omitted `previous` means an empty note. If the stored text matches
+neither value, `409 note_changed` includes the current `note`. Otherwise the saved paper is returned.
+`DELETE /api/v1/library/papers/{id}` returns `409 has_note` for a nonempty note unless confirmed
+with `?discard_note=true`. Success and an already absent paper both give 204.
 
 An export is built in memory, 20 saved papers at a time with a short query each, and sent whole with
 its length, so that a download cut off shows as failed. Three exports may be in memory at once, one
@@ -345,3 +384,26 @@ claimed it. Without lookup, acknowledged tasks can wait until expiry.
 `services/graph/tasks.py` holds the unwired Cloud Tasks REST client. Supply an
 OAuth access token. A lookup reports a task missing only after its queue reads back,
 which needs `cloudtasks.tasks.get` and `cloudtasks.queues.get` on `ok-graph`.
+
+### Graph exploration
+
+`services/graph/explore.py` turns the v1 request in `openknowledge_contracts/graph.py` into a
+clustered, scored graph. No route calls it yet. Exploration always starts from seed papers; for a
+topic, run the normal paper search first and use its top results as seeds.
+
+Still open before adding the route:
+
+- At the maximum size, the pipeline and its final validation hold the CPU without a pause: about 1
+  second on a laptop, and 3 to 6 seconds in a review of an earlier version. Run it off the event
+  loop, for example in the graph worker. The app needs more time to validate the response again.
+- Such a response is up to 10 MB of JSON, but `fetch` in `services/http.py` stops at 2 MB.
+- Each optional stage may take 2 seconds by default, and generated labels another 5. Fit both,
+  together with loading, into the deadline of the route.
+- Generated labels cost money, so the client cannot ask for them. The server switches them on with
+  `run(request, generate_labels=True)`, and `CachedClusterNamer` allows 20 model calls per request
+  by default. The route must also limit the calls per visitor.
+- Naming reads titles only. If it is to use abstracts or TLDRs, check first that the deployment may
+  show them (`OK_PUBLIC_ABSTRACTS`), since their words end up in public labels.
+- With duplicate groups, a seed's node is the paper that represents its group, and the provenance
+  maps one to the other. Similarity search does not know the groups, so `attach` must leave out
+  similar papers that do not represent theirs. A better way is to find their representatives.

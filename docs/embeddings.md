@@ -148,6 +148,63 @@ Its sha256 is in every document the run writes, and a changed config needs a new
   as `empty_titles`.
 - **Filtering:** filter on `text_source` to leave out OpenAlex-derived vectors.
 
+## Reading vectors by corpus ID
+
+`GraniteParquetProvider` returns the vectors of a list of papers, always at unit length. The shards
+hold the model's raw output (about 30 long, since the run has `normalise=False`), so code that
+reads them directly must normalize them itself. Without embeddings, `NullEmbeddingProvider` takes
+its place; another model's vectors fit `InMemoryEmbeddingProvider`.
+
+```python
+async with gcs.connect(config) as store:
+    provider = GraniteParquetProvider(
+        RunPaths(bucket="openknowledge-508216-curated", run="granite-r2-v1"),
+        GCSShardByteSource(store),
+        cache=LocalDirShardCache(directory, max_bytes=50_000_000_000),
+    )
+    batch = await provider.fetch(corpusids)
+```
+
+- **Whole shards:** the first read of a shard downloads all of it, both precisions included, and
+  up to `max_concurrency` (4) shards are in memory at once, over all fetches of one provider. A
+  full shard is about 170 MB and takes about 1.2 times its size while it is read, so 4 take about
+  0.8 GB and 16 would take 3.3 GB. Papers spread over many shards are slow the first time. Reading
+  only the row groups that hold the papers would need far less; that is left for later.
+- **Checks:** the bytes from GCS must match the object's CRC32C, and the shard's `run` and
+  `config_sha256` tags must be those of the provider's config. The writer has always set both.
+- **Missing:** a paper without a vector or a shard is in `batch.missing`. A failed GCS call fails
+  the fetch; a rerun takes the shards already read from the cache.
+- **Cache:** the key holds the object's generation, so a shard embedded again is read anew; a hit
+  costs one metadata request. The copy of the old generation stays until `max_bytes` evicts it.
+  Without `max_bytes` nothing is ever evicted, so set it or delete the directory after a rerun.
+- **Offline:** `LocalFileShardByteSource(directory)` reads downloaded shards without credentials.
+
+## Vector stores (OK-103)
+
+Code that needs vectors takes a `VectorStore` and does not know the backend. The port has two halves:
+
+- **Workload A, `VectorLookup`:** `get_vectors(corpusids)` returns the unit-length vectors of
+  known papers. Pairwise work on them stays in memory: `pairwise_cosine_matrix`, `mmr_select`.
+- **Workload B, `VectorSearch`:** `search_similar` and `recommend` find the nearest papers of the
+  whole corpus, optionally with a `VectorFilter`.
+
+| Backend | A | B |
+|---|---|---|
+| `GraniteParquetProvider`, `InMemoryEmbeddingProvider`, `NullEmbeddingProvider` | yes | no |
+| `InMemoryVectorStore` (exact, for tests and small sets) | yes | yes |
+
+`CompositeVectorStore(lookup, search)` joins an A and a B backend; both must hold the same model's
+vectors.
+
+- **Granite cosines are high:** two random papers have a median cosine of 0.69 (1st to 99th
+  percentile 0.63 to 0.77). Rank by cosine, but never compare it with a fixed threshold.
+  `mmr_select` is not affected, as similarity that all papers share cancels out.
+- **Stored vectors keep the corpus mean:** subtracting it changed 17% of the exact top 10 in a
+  test. Whether that helps is undecided, so it is left to the reader of the vectors.
+- **Examples without a vector:** `recommend` in memory ignores them. Check them with
+  `get_vectors` first.
+- **Unknown metadata:** a paper whose value is unknown fails any filter on it.
+
 ## Running it
 
 The commands run on the control VM in `pipelines`
