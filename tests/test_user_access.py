@@ -248,6 +248,7 @@ async def test_a_person_signs_in_and_out(
     browser, workos = hosted.browser, hosted.workos
     assert await hosted.session() == dict(
         mode="workos",
+        zotero=False,
         public_search=False,
         feedback=False,
         authenticated=False,
@@ -255,6 +256,7 @@ async def test_a_person_signs_in_and_out(
         introduction=False,
         csrf_token=None,
     )
+    assert (await browser.post("/api/v1/zotero/start")).status_code == 404
     assert (await browser.get(PAPER)).status_code == 401
     params = await hosted.start()
     signed_in = await browser.get(CALLBACK, params=params)

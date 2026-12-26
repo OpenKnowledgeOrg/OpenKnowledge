@@ -264,3 +264,26 @@ def ris(entries: list[Entry]) -> str:
 
 def csl_json(entries: list[Entry]) -> str:
     return written("csl-json", entries)
+
+
+def zotero(reference: Reference) -> dict[str, object]:
+    kind = {"article": "journalArticle", "inproceedings": "conferencePaper"}.get(
+        _kind(reference)[0], "document"
+    )
+    item: dict[str, object] = {
+        "itemType": kind,
+        "title": _plain(reference.title),
+        "creators": [
+            {"creatorType": "author", "lastName": family, "firstName": given}
+            if given
+            else {"creatorType": "author", "name": family}
+            for family, given in _authors(reference)
+        ],
+        "date": str(reference.publication_date or reference.year or ""),
+        "DOI": _plain(reference.ids.doi),
+    }
+    if kind != "document":
+        field = "publicationTitle" if kind == "journalArticle" else "proceedingsTitle"
+        item[field] = _plain(reference.journal or reference.venue)
+        item.update(volume=_plain(reference.volume), pages=_pages(reference, "-"))
+    return item

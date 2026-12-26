@@ -18,6 +18,7 @@ from services.app.limits import Limiter
 from services.app.settings import Settings
 from services.app.user.database import Connect
 from services.app.user.sessions import Sessions
+from services.app.zotero import routes as zotero
 from services.http import api
 
 _DIST = Path(__file__).resolve().parents[2] / "web"
@@ -72,6 +73,8 @@ def create_app(
     router.include_router(library.routes(config, sessions, limiter))
     if config.ok_feedback and store:
         router.include_router(feedback.routes(config, sessions, store, limiter))
+    if config.zotero:
+        router.include_router(zotero.routes(config, sessions, limiter))
     app.include_router(router)
     if dist.is_dir():
         if (dist / "assets").is_dir():

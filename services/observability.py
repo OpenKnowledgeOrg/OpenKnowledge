@@ -43,7 +43,7 @@ def failure(request: Request, status: int, code: str, **extensions: str) -> Resp
 
 def configure_logging() -> None:
     # The standard access log includes the query string, including OAuth callbacks.
-    for name in ("uvicorn.access", "httpx", "httpcore"):
+    for name in ("uvicorn.access", "httpx", "httpcore", "oauthlib"):
         logging.getLogger(name).setLevel(logging.WARNING)
     if not logger.handlers:
         logger.addHandler(logging.StreamHandler())
