@@ -254,7 +254,12 @@ def test_cover_bonus_finds_the_paper_with_every_word(ports: dict[str, str]) -> N
     ).raise_for_status()
     papers = [
         # Both words, one in the authors, and no citations.
-        {"corpusid": "1", "title": "Graph theory", "authors": [{"name": "Ann Smith"}]},
+        {
+            "corpusid": "1",
+            "year": 2017,
+            "title": "Graph theory",
+            "authors": [{"name": "Ann Smith"}],
+        },
         # "graph" as well in its title, "smith" only in the abstract, and many citations.
         {
             "corpusid": "2",
@@ -272,6 +277,13 @@ def test_cover_bonus_finds_the_paper_with_every_word(ports: dict[str, str]) -> N
         {"corpusid": "11", "title": "802.11 wireless networks", "authors": [{"name": "Kim"}]},
         {"corpusid": "12", "title": "神 graph", "authors": [{"name": "Wu"}]},
         {"corpusid": "13", "title": "神经 graph", "authors": [{"name": "Wu"}]},
+        {"corpusid": "14", "title": "Sequencing 1,000 genomes"},
+        {
+            "corpusid": "15",
+            "title": "Attention Is All You Need",
+            "authors": [{"name": "A. Vaswani"}],
+            "year": 2017,
+        },
     ]
     rows = [line for paper in papers for line in ('{"index":{}}', json.dumps(paper))]
     bulk = httpx.post(
@@ -281,10 +293,20 @@ def test_cover_bonus_finds_the_paper_with_every_word(ports: dict[str, str]) -> N
     )
     assert not bulk.raise_for_status().json()["errors"]
 
-    def ranked(body: dict[str, Any]) -> list[str]:
+    def results(body: dict[str, Any]) -> list[str]:
         payload = httpx.post(f"{url}/_search", json=body).raise_for_status().content
-        ids = [hit.paper().id for hit in Reply.model_validate_json(payload).hits.hits]
-        return [i for i in ids if i in ("1", "2")]
+        return [hit.paper().id for hit in Reply.model_validate_json(payload).hits.hits]
+
+    for q, expected in (
+        ("smith,graph 2017", "1"),
+        ("1,000 genomes", "14"),
+        ("Vaswani (2017)", "15"),
+    ):
+        _, body = build_query(SearchRequest(q=q, sort="citations_desc"))
+        assert results(body) == [expected]
+
+    def ranked(body: dict[str, Any]) -> list[str]:
+        return [i for i in results(body) if i in ("1", "2")]
 
     _, body = build_query(SearchRequest(q="smith graph"))
     assert ranked(body) == ["1", "2"]

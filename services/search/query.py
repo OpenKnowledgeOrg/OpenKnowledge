@@ -1,6 +1,7 @@
 """Paper and topic search policies, without caller-controlled ranking or scripts."""
 
 import re
+import unicodedata
 from collections.abc import Mapping
 from urllib.parse import unquote
 
@@ -56,6 +57,7 @@ _SPELLING: dict[str, JsonValue] = {
     "max_term_freq": 200,
     "min_doc_freq": 1000,
 }
+_FUZZY: dict[str, JsonValue] = {"fuzziness": "AUTO", "prefix_length": 1, "max_expansions": 25}
 
 
 def _arxiv_id(value: str) -> str:
@@ -206,18 +208,20 @@ def _best_field(
     }
 
 
-def _in_title_or_authors(text: str) -> JsonValue:
-    # Every term the analyzer makes of the text, all in the title or all in the authors.
-    return {"multi_match": {"query": text, "fields": ["title", "authors.name"], "operator": "and"}}
+def _all_words(
+    q: str,
+    fixes: Mapping[str, str],
+    fields: list[JsonValue],
+    *,
+    sorted_search: bool = False,
+    empty_retry: bool = False,
+) -> JsonValue | None:
+    """Each meaningful word must occur in a field, as written or corrected."""
 
-
-def _cover(q: str, fixes: Mapping[str, str]) -> JsonValue | None:
-    """A bonus for papers whose title or authors hold every word of a short search.
-
-    A surname and a title word, or a few title words, then find the paper even when papers with
-    more citations match one of the words better. A corrected word counts as written or as
-    corrected, as the search looks for both.
-    """
+    def match(text: str, *, fuzzy: bool = False) -> JsonValue:
+        # Short misspellings can have many close terms. Only expand this far on an empty sort.
+        settings = {**_FUZZY, "max_expansions": 50} if fuzzy else {}
+        return {"multi_match": {"query": text, "fields": fields, "operator": "and", **settings}}
 
     def stop(word: str) -> bool:
         return re.sub(r"['’]s$", "", word.lower()) in _STOP
@@ -227,7 +231,8 @@ def _cover(q: str, fixes: Mapping[str, str]) -> JsonValue | None:
         return not stop(word) and not stop(fixes.get(word.lower(), word))
 
     # Some scripts split into many more words than they hold; the bonus stays at a short search.
-    if not 2 <= sum(map(kept, _WORD.findall(q))) <= _COVER_WORDS or is_title(q):
+    minimum = 1 if sorted_search else 2
+    if is_title(q) or not minimum <= sum(map(kept, _WORD.findall(q))) <= _COVER_WORDS:
         return None
     every: list[JsonValue] = []
     # One clause per piece between spaces, so the index's analyzer splits it as it split the
@@ -237,13 +242,28 @@ def _cover(q: str, fixes: Mapping[str, str]) -> JsonValue | None:
         if not _WORD.search(written):
             continue
         fixed = _WORD.sub(lambda m: fixes.get(m[0].lower(), m[0]) if kept(m[0]) else " ", piece)
-        clause = _in_title_or_authors(written)
-        every.append(
-            clause
-            if fixed == written
-            else {"bool": {"should": [clause, _in_title_or_authors(fixed)]}}
-        )
-    return {"constant_score": {"filter": {"bool": {"must": every}}, "boost": _COVER_BOOST}}
+        if sorted_search and (
+            year := re.fullmatch(r"\W*([0-9]{4})(?:[-–]([0-9]{4}))?\W*", written)
+        ):
+            start, end = year.groups()
+            published: JsonValue = (
+                {"range": {"year": {"gte": int(start), "lte": int(end)}}}
+                if end
+                else {"term": {"year": int(start)}}
+            )
+            every.append({"bool": {"should": [match(written), published]}})
+        elif fixed != written:
+            every.append({"bool": {"should": [match(written), match(fixed)]}})
+        else:
+            every.append(match(written, fuzzy=empty_retry))
+    return {"bool": {"must": every}}
+
+
+def _cover(q: str, fixes: Mapping[str, str]) -> JsonValue | None:
+    cover = _all_words(q, fixes, ["title", "authors.name"])
+    if cover is None:
+        return None
+    return {"constant_score": {"filter": cover, "boost": _COVER_BOOST}}
 
 
 def _rescore(mode: str, query: JsonValue, *, keep: int = 1) -> JsonValue:
@@ -257,6 +277,7 @@ def build_query(
     *,
     detail: bool = False,
     fixes: Mapping[str, str] | None = None,
+    empty_retry: bool = False,
     authors: int = MAX_CITED_AUTHORS,
 ) -> tuple[Flow | Identifier, dict[str, JsonValue]]:
     """Build the store's search.
@@ -266,6 +287,12 @@ def build_query(
     most ``authors`` authors for its reference.
     """
     q = request.q
+    exact = identifier(q)
+    sorted_search = request.sort != "relevance"
+    if sorted_search and not exact:
+        # Keep numeric commas as the analyzer does, including in 1,2-dichloroethane.
+        q = re.sub(r";|(?<![0-9]),|,(?![0-9])", " ", unicodedata.normalize("NFC", q))
+        q = re.sub(r"(?<=\s)et\s+al\b\.?", " ", q, flags=re.I)
     fixed = _WORD.sub(lambda m: (fixes or {}).get(m[0].lower(), m[0]), q)
     added = [*(fixes or {}).values()]
     filters: list[JsonValue] = []
@@ -283,20 +310,22 @@ def build_query(
     if request.open_access is not None:
         filters.append({"term": {"isopenaccess": request.open_access}})
 
-    exact = identifier(q)
     options: dict[str, JsonValue] = {}
     clauses: list[JsonValue] = []
     if exact:
         clauses.append(_term(*exact))
     else:
         if request.flow == "topic":
+            required_terms = "1"
+            if sorted_search and is_title(q):
+                required_terms = "-2" if empty_retry else "-1"
             clauses.append(
                 {
                     "multi_match": {
-                        "query": q,
+                        "query": fixed if sorted_search else q,
                         "type": "most_fields",
                         "fields": ["title", "tldr", "abstract"],
-                        "minimum_should_match": "1",
+                        "minimum_should_match": required_terms,
                     }
                 }
             )
@@ -305,11 +334,21 @@ def build_query(
                 # A field may miss one word and one of each corrected pair.
                 options["minimum_should_match"] = str(-1 - len(added))
             elif fixes is not None and not added:
-                options = {"fuzziness": "AUTO", "prefix_length": 1, "max_expansions": 25}
+                options = _FUZZY
             # title.exact repeats most of title. Without it the store can skip weak papers, but
             # only it can find a title of nothing but stop words.
             only_stop = not _WORD.search(_without(_STOP, q))
             clauses.append(_best_field(q, added, exact=only_stop, options=options))
+        if sorted_search and not is_title(q):
+            # Sorting discards the score, so a weak match cannot be demoted later.
+            fields: list[JsonValue] = ["title", "tldr", "abstract"]
+            if request.flow == "paper":
+                fields.append("authors.name")
+            required = _all_words(
+                q, fixes or {}, fields, sorted_search=True, empty_retry=empty_retry
+            )
+            if required is not None:
+                clauses[0] = required
         if not any(c.isspace() for c in q):
             for kind in dict.fromkeys(_PREFIXES.values()):
                 if kind not in ("DOI", "corpusid"):
@@ -346,7 +385,7 @@ def build_query(
             field = "year" if request.sort == "year_desc" else "citationcount"
             sort = {field: {"order": "desc", "missing": "_last"}}
         order["sort"] = [sort, {"corpusid": "asc"}]
-    if request.flow == "paper" and not exact and fixes is None:
+    if (request.flow == "paper" or sorted_search) and not exact and fixes is None:
         order["suggest"] = {"spelling": {"text": q, "term": _SPELLING}}
 
     if detail and request.limit != 1:
