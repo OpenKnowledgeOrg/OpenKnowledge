@@ -46,8 +46,9 @@ class GraniteParquetProvider:
     """An embedding run's vectors, read from its ``ok-emb-v1`` shards.
 
     A paper's shard follows from its ID, so no index is consulted. Each touched shard is read
-    whole, and up to ``max_concurrency`` of them are in memory at once, about 0.2 GB each. A store
-    failure aborts the fetch; a rerun takes the shards already read from the cache.
+    whole, and up to ``max_concurrency`` of them are in memory at once, about 0.2 GB each, over all
+    fetches of this provider, which share one event loop. A store failure aborts the fetch; a rerun
+    takes the shards already read from the cache.
     """
 
     def __init__(
@@ -70,7 +71,7 @@ class GraniteParquetProvider:
         self._config = config
         self._precision: Precision = precision
         self._cache = cache
-        self._max_concurrency = max_concurrency
+        self._gate = asyncio.Semaphore(max_concurrency)
 
     @property
     def model_id(self) -> str:
@@ -86,10 +87,9 @@ class GraniteParquetProvider:
         for corpusid in wanted:
             if 0 <= corpusid <= MAX_CORPUSID:  # any other ID is in no shard
                 shards.setdefault(corpusid // self._config.shard_width, []).append(corpusid)
-        gate = asyncio.Semaphore(self._max_concurrency)
 
         async def read(shard: int) -> _ShardRead:
-            async with gate:
+            async with self._gate:
                 return await self._read(self._paths.vectors(shard), shards[shard])
 
         try:

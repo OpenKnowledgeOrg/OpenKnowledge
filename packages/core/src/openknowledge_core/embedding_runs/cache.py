@@ -105,7 +105,7 @@ class LocalFileShardByteSource:
         self._root = root
 
     async def generation(self, path: ObjectPath) -> int | None:
-        """The time the file was last written."""
+        """When the file last changed. A copy may keep its old mtime, but never its ctime."""
         return await asyncio.to_thread(self._generation, path)
 
     async def read_shard(self, path: ObjectPath, generation: int) -> bytes:
@@ -120,14 +120,14 @@ class LocalFileShardByteSource:
     def _generation(self, path: ObjectPath) -> int | None:
         for file in self._files(path):
             with suppress(FileNotFoundError):
-                return file.stat().st_mtime_ns
+                return file.stat().st_ctime_ns
         return None
 
     def _read(self, path: ObjectPath, generation: int) -> bytes:
         for file in self._files(path):
             with suppress(FileNotFoundError), file.open("rb") as source:
                 data = source.read()
-                if os.fstat(source.fileno()).st_mtime_ns == generation:
+                if os.fstat(source.fileno()).st_ctime_ns == generation:
                     return data
                 break
         raise ObjectChanged(f"the local copy of {path} was replaced; rerun to read the new one")

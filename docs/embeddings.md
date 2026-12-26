@@ -166,10 +166,10 @@ async with gcs.connect(config) as store:
 ```
 
 - **Whole shards:** the first read of a shard downloads all of it, both precisions included, and
-  up to `max_concurrency` (4) shards are in memory at once. A full shard is about 170 MB and takes
-  about 1.2 times its size while it is read, so 4 take about 0.8 GB and 16 would take 3.3 GB.
-  Papers spread over many shards are slow the first time. Reading only the row groups that hold
-  the papers would need far less; that is left for later.
+  up to `max_concurrency` (4) shards are in memory at once, over all fetches of one provider. A
+  full shard is about 170 MB and takes about 1.2 times its size while it is read, so 4 take about
+  0.8 GB and 16 would take 3.3 GB. Papers spread over many shards are slow the first time. Reading
+  only the row groups that hold the papers would need far less; that is left for later.
 - **Checks:** the bytes from GCS must match the object's CRC32C, and the shard's `run` and
   `config_sha256` tags must be those of the provider's config. The writer has always set both.
 - **Missing:** a paper without a vector or a shard is in `batch.missing`. A failed GCS call fails
