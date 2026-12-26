@@ -260,8 +260,8 @@ limits at the public edge can prevent.
 Each library holds at most `OK_LIBRARY_PAPERS` papers (5000, up to 10000), `OK_LIBRARY_FOLDERS`
 folders and `OK_LIBRARY_SEARCHES` saved searches (100 each, up to 200). Beyond that a change answers
 `409 limit_reached`, and the log shows a warning with the kind that is full and the account ID. A
-filter of saved papers can hold words of a note, so it is sent in a request body: Cloud Run's request
-log keeps the whole URL.
+filter of saved papers can hold words of a note, so it is sent in a request body: page addresses can
+still reach Cloudflare's security records and Google's small trace sample.
 
 An export is built in memory, 20 saved papers at a time with a short query each, and sent whole with
 its length, so that a download cut off shows as failed. Three exports may be in memory at once, one
