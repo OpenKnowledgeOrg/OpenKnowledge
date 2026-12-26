@@ -51,11 +51,13 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
         purge = asyncio.create_task(feedback.purge(store)) if store else None
-        yield
-        if purge:
-            purge.cancel()
-            await asyncio.wait([purge])
-        await sessions.close()
+        try:
+            yield
+        finally:
+            if purge:
+                purge.cancel()
+                await asyncio.wait([purge])
+            await sessions.close()
 
     app = api("ok-app", lifespan)
     app.middleware("http")(sessions.cookies.middleware)

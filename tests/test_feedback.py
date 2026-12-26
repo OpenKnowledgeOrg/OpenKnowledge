@@ -3,7 +3,7 @@
 import asyncio
 import json
 import secrets
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from uuid import uuid4
 
 import httpx
@@ -67,6 +67,15 @@ def visitor(app: FastAPI, origin: str = ORIGIN) -> httpx.AsyncClient:
     )
 
 
+async def until(check: Callable[[], Awaitable[bool]]) -> None:
+    """Wait for something that happens in the background."""
+    for _ in range(200):
+        if await check():
+            return
+        await asyncio.sleep(0.05)
+    pytest.fail("did not happen within 10 seconds")
+
+
 async def test_anyone_sends_feedback_that_the_app_cannot_read_back(
     database: tuple[FastAPI, Database],
     monkeypatch: pytest.MonkeyPatch,
@@ -113,9 +122,9 @@ async def test_feedback_is_off_by_default() -> None:
 
 
 async def test_expired_entries_go_without_new_feedback_while_the_form_is_off(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    monkeypatch.setattr(feedback, "PURGE_SECONDS", 0.05)
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
     async with accounts_database() as db:
 
         async def store(message: str, days: int) -> None:
@@ -127,51 +136,69 @@ async def test_expired_entries_go_without_new_feedback_while_the_form_is_off(
                 days=days,
             )
 
-        async def only_the_new_one_stays() -> None:
-            left: list[str] = []
-            for _ in range(200):
-                left = [row.message for row in await db.run(ENTRIES)]
-                if left == ["new"]:
-                    return
-                await asyncio.sleep(0.05)
-            pytest.fail(f"still there: {left}")
+        async def purged() -> bool:
+            return [row.message for row in await db.run(ENTRIES)] == ["new"]
 
-        await store("400 days", 400)
-        await store("366 days", 366)
+        async def failed() -> bool:
+            return "feedback purge failed" in caplog.text
+
+        await store("private-400-days", 400)
+        await store("private-366-days", 366)
         await store("new", 364)
+        # One run at the start deletes them all. The next would be a day later.
         app = create_app(connect=db.connect)
         async with app.router.lifespan_context(app):
-            await only_the_new_one_stays()
-            # A database that is away for a while does not end it.
-            await db.reachable(False)
-            await store("later", 366)
-            await asyncio.sleep(0.2)
-            assert len(await db.run(ENTRIES)) == 2
+            await until(purged)
+        assert "feedback purge" not in caplog.text
+
+        # The app starts without its database, and a later run deletes what has expired since.
+        monkeypatch.setattr(feedback, "PURGE_SECONDS", 0.05)
+        await db.reachable(False)
+        await store("private-later", 366)
+        app = create_app(connect=db.connect)
+        async with app.router.lifespan_context(app):
+            await until(failed)
+            assert not await purged()
             await db.reachable(True)
-            await only_the_new_one_stays()
+            await until(purged)
+        assert "private" not in caplog.text
 
 
 @pytest.mark.parametrize(
-    ("change", "level"),
+    ("change", "undo", "level"),
     [
-        ("DROP TABLE feedback.entries", "INFO"),
-        ("REVOKE feedback_writer FROM app_runtime", "WARNING"),
+        (
+            "ALTER SCHEMA feedback RENAME TO elsewhere",
+            "ALTER SCHEMA elsewhere RENAME TO feedback",
+            "INFO",
+        ),
+        (
+            "REVOKE feedback_writer FROM app_runtime",
+            "GRANT feedback_writer TO app_runtime",
+            "WARNING",
+        ),
     ],
 )
 async def test_the_app_runs_before_feedback_is_set_up(
-    change: str, level: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    change: str,
+    undo: str,
+    level: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     monkeypatch.setattr(logger, "handlers", [caplog.handler])
     caplog.set_level("INFO", logger.name)
+
+    async def logged() -> bool:
+        return "feedback purge" in caplog.text
+
     async with accounts_database() as db:
         await db.run(change)
         app = create_app(connect=db.connect)
         async with app.router.lifespan_context(app), visitor(app) as browser:
             assert (await browser.get("/api/v1/session")).status_code == 200
-            for _ in range(200):
-                if "feedback purge" in caplog.text:
-                    break
-                await asyncio.sleep(0.05)
+            await until(logged)
+        await db.run(undo)
     lines = [record for record in caplog.records if "feedback purge" in record.getMessage()]
     assert [record.levelname for record in lines] == [level]
 
