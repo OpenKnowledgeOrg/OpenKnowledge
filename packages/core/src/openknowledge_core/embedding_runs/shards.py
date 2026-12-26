@@ -270,16 +270,17 @@ _DECODED_ROWS = 1_000
 def read_shard_vectors(
     source: Path | bytes,
     corpusids: Sequence[int],
+    config: RunConfig,
     *,
     precision: Precision = "int8",
     normalize: bool = True,
-    expected_run: str | None = None,
 ) -> tuple[dict[int, npt.NDArray[np.float32]], dict[int, TextSource]]:
     """The vectors and text sources of these papers in one ``ok-emb-v1`` shard, if it has them.
 
     Runs with ``normalise=False`` store the model's raw output, about 30 long for Granite R2, so
     vectors are normalized here unless ``normalize`` is off. Only row groups that hold a wanted
-    paper have their vectors decoded.
+    paper have their vectors decoded. A shard that is not tagged with the run and digest of
+    ``config`` is refused; ``vector_table`` puts both on every shard.
     """
     name = source.name if isinstance(source, Path) else "the shard"
     wanted = np.array(
@@ -291,9 +292,7 @@ def read_shard_vectors(
     sources: dict[int, TextSource] = {}
     try:
         with pq.ParquetFile(opened) as file:
-            run = (file.schema_arrow.metadata or {}).get(b"run")
-            if expected_run is not None and run is not None and run != expected_run.encode():
-                raise ShardInvalid(f"{name} is of run {run.decode()!r}, not {expected_run!r}")
+            _require_config(file.schema_arrow, config, name)
             _require_types(file.schema_arrow, _VECTOR_COLUMNS[precision])
             for piece, ids, rows in _rows_of(file, wanted, _VECTOR_COLUMNS[precision]):
                 found = _vectors_at(piece, rows, precision)
@@ -310,6 +309,18 @@ def read_shard_vectors(
     except (OSError, ValueError, KeyError, pa.ArrowException) as exc:
         raise ShardInvalid(f"{name} is not a readable {SCHEMA} Parquet file: {exc}") from None
     return vectors, sources
+
+
+def _require_config(held: pa.Schema, config: RunConfig, name: str) -> None:
+    """Vectors of two configs never mix, and an untagged file may be of any."""
+    tags = held.metadata or {}
+    for tag, wanted in (("run", config.run), ("config_sha256", config.sha256)):
+        value = tags.get(tag.encode())
+        if value != wanted.encode():
+            found = "missing" if value is None else value.decode(errors="replace")
+            raise ShardInvalid(
+                f"{name} is not of this run's config: its {tag} tag is {found}, not {wanted}"
+            )
 
 
 def _require_types(held: pa.Schema, columns: tuple[str, ...]) -> None:

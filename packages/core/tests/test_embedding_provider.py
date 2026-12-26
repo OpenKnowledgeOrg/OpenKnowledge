@@ -10,10 +10,12 @@ import numpy.typing as npt
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from pydantic import ValidationError
 
 from openknowledge_contracts.manifests import ObjectPath
 from openknowledge_core.embedding_runs import (
     GRANITE_R2_V1,
+    EmbeddingBatch,
     GraniteParquetProvider,
     InMemoryEmbeddingProvider,
     LocalDirShardCache,
@@ -78,13 +80,13 @@ class Source(LocalFileShardByteSource):
         self.reads: list[ObjectPath] = []
         self.active = self.peak = 0
 
-    async def read_shard(self, path: ObjectPath) -> bytes | None:
+    async def read_shard(self, path: ObjectPath, generation: int) -> bytes:
         self.reads.append(path)
         self.active += 1
         self.peak = max(self.peak, self.active)
         try:
             await asyncio.sleep(0.001)
-            return await super().read_shard(path)
+            return await super().read_shard(path, generation)
         finally:
             self.active -= 1
 
@@ -118,8 +120,8 @@ def test_normalizing_is_safe_for_zero_tiny_and_huge_rows() -> None:
 def test_a_shard_stores_raw_vectors_which_are_normalized_on_read(tmp_path: Path) -> None:
     corpusids, vectors = write_shard(tmp_path, 7)
     file = tmp_path / PATHS.vectors(7).name
-    raw, _ = read_shard_vectors(file, corpusids, normalize=False)
-    unit, sources = read_shard_vectors(file.read_bytes(), corpusids)
+    raw, _ = read_shard_vectors(file, corpusids, GRANITE_R2_V1, normalize=False)
+    unit, sources = read_shard_vectors(file.read_bytes(), corpusids, GRANITE_R2_V1)
     assert list(unit) == list(raw) == corpusids
     for row, corpusid in enumerate(corpusids):
         assert np.linalg.norm(raw[corpusid]) == pytest.approx(RAW_NORM, abs=0.1)
@@ -131,8 +133,8 @@ def test_a_shard_stores_raw_vectors_which_are_normalized_on_read(tmp_path: Path)
 def test_int8_and_fp16_agree(tmp_path: Path) -> None:
     corpusids, _ = write_shard(tmp_path, 7)
     file = tmp_path / PATHS.vectors(7).name
-    coarse, _ = read_shard_vectors(file, corpusids, precision="int8")
-    fine, _ = read_shard_vectors(file, corpusids, precision="fp16")
+    coarse, _ = read_shard_vectors(file, corpusids, GRANITE_R2_V1, precision="int8")
+    fine, _ = read_shard_vectors(file, corpusids, GRANITE_R2_V1, precision="fp16")
     assert all(coarse[corpusid] @ fine[corpusid] > 0.999 for corpusid in corpusids)
     assert any((coarse[corpusid] != fine[corpusid]).any() for corpusid in corpusids)
 
@@ -142,7 +144,7 @@ def test_papers_are_found_across_row_groups_and_decoded_pieces(tmp_path: Path) -
     file = tmp_path / "shard.parquet"
     pq.write_table(shard_table(range(2_500), vectors), file, row_group_size=1_200)  # pyright: ignore[reportUnknownMemberType]
     asked = [0, 999, 1_000, 1_199, 1_200, 2_200, 2_399, 2_400, 2_499]
-    found, sources = read_shard_vectors(file, [*reversed(asked), 5_000, -1, 2**64])
+    found, sources = read_shard_vectors(file, [*reversed(asked), 5_000, -1, 2**64], GRANITE_R2_V1)
     assert list(found) == asked
     for corpusid, vector in found.items():
         assert vector @ vectors[corpusid] / RAW_NORM > 0.999
@@ -153,21 +155,28 @@ def test_each_precision_needs_only_its_own_columns(tmp_path: Path) -> None:
     table = shard_table([1, 2], raw_vectors(2, seed=1))
     file = tmp_path / "shard.parquet"
     write_vectors(table.drop_columns(["vector_fp16", "n_tokens"]), file)
-    assert len(read_shard_vectors(file, [1, 2], precision="int8")[0]) == 2
+    assert len(read_shard_vectors(file, [1, 2], GRANITE_R2_V1, precision="int8")[0]) == 2
     with pytest.raises(ShardInvalid, match="not a readable"):
-        read_shard_vectors(file, [1, 2], precision="fp16")
+        read_shard_vectors(file, [1, 2], GRANITE_R2_V1, precision="fp16")
 
 
 def test_a_shard_of_another_run_or_of_garbage_is_refused(tmp_path: Path) -> None:
     write_shard(tmp_path, 7)
     file = tmp_path / PATHS.vectors(7).name
-    with pytest.raises(ShardInvalid, match="of run 'granite-r2-v1', not 'other'"):
-        read_shard_vectors(file, [7 * WIDTH], expected_run="other")
+    asked = [7 * WIDTH]
+    assert list(read_shard_vectors(file, asked, GRANITE_R2_V1)[0]) == asked
+    other_run = GRANITE_R2_V1.model_copy(update={"run": "other"})
+    with pytest.raises(ShardInvalid, match="run tag is granite-r2-v1, not other"):
+        read_shard_vectors(file, asked, other_run)
+    other_model = GRANITE_R2_V1.model_copy(update={"model_revision": "0" * 40})
+    with pytest.raises(ShardInvalid, match="config_sha256 tag is"):
+        read_shard_vectors(file, asked, other_model)
     with pytest.raises(ShardInvalid, match="not a readable"):
-        read_shard_vectors(file.read_bytes()[:-100], [7 * WIDTH])
+        read_shard_vectors(file.read_bytes()[:-100], asked, GRANITE_R2_V1)
     bare = tmp_path / "bare.parquet"
     write_vectors(shard_table([1], raw_vectors(1, 1)).replace_schema_metadata(None), bare)  # pyright: ignore[reportUnknownMemberType]
-    assert list(read_shard_vectors(bare, [1], expected_run="other")[0]) == [1]
+    with pytest.raises(ShardInvalid, match="run tag is missing"):
+        read_shard_vectors(bare, [1], GRANITE_R2_V1)
 
 
 def test_a_shard_that_would_shift_or_flip_vectors_is_refused(tmp_path: Path) -> None:
@@ -190,7 +199,7 @@ def test_a_shard_that_would_shift_or_flip_vectors_is_refused(tmp_path: Path) -> 
         changed = table.set_column(table.schema.get_field_index(name), name, column)
         pq.write_table(changed, file)  # pyright: ignore[reportUnknownMemberType]
         with pytest.raises(ShardInvalid, match=message):
-            read_shard_vectors(file, [1, 2])
+            read_shard_vectors(file, [1, 2], GRANITE_R2_V1)
 
 
 @pytest.mark.parametrize("precision", ["int8", "fp16"])
@@ -207,7 +216,7 @@ async def test_only_touched_shards_are_read_and_the_rest_is_missing(
     asked = [5 * WIDTH, absent_shard, 3, 2 * WIDTH + 3, absent_paper, 3, 0, -4, absent_shard]
     batch = await provider.fetch(asked)
 
-    assert source.reads == [PATHS.vectors(shard) for shard in (0, 2, 5, 2771)]
+    assert sorted(source.reads, key=str) == [PATHS.vectors(shard) for shard in (0, 2, 5)]
     assert list(batch.vectors) == [5 * WIDTH, 3, 2 * WIDTH + 3, 0]
     assert list(batch.text_sources) == list(batch.vectors)
     assert batch.missing == (absent_shard, absent_paper, -4)
@@ -219,9 +228,11 @@ async def test_only_touched_shards_are_read_and_the_rest_is_missing(
 
 
 async def test_the_last_id_of_a_shard_and_the_first_of_the_next_are_apart(tmp_path: Path) -> None:
+    write_shard(tmp_path, 0)
+    write_shard(tmp_path, 1)
     source = Source(tmp_path)
     await GraniteParquetProvider(PATHS, source).fetch([WIDTH - 1, WIDTH])
-    assert source.reads == [PATHS.vectors(0), PATHS.vectors(1)]
+    assert sorted(source.reads, key=str) == [PATHS.vectors(0), PATHS.vectors(1)]
 
 
 async def test_ids_that_no_shard_can_hold_read_nothing(tmp_path: Path) -> None:
@@ -250,15 +261,24 @@ async def test_a_wrong_local_directory_is_an_error_not_a_run_without_vectors(
 
 
 async def test_shard_reads_are_bounded(tmp_path: Path) -> None:
-    source = Source(tmp_path)
-    provider = GraniteParquetProvider(PATHS, source, max_concurrency=3)
-    await provider.fetch([shard * WIDTH for shard in range(20)])
-    assert (len(source.reads), source.peak) == (20, 3)
+    for shard in range(12):
+        write_shard(tmp_path, shard, rows=1)
+    default, lower = Source(tmp_path), Source(tmp_path)
+    for provider in (
+        GraniteParquetProvider(PATHS, default),
+        GraniteParquetProvider(PATHS, lower, max_concurrency=3),
+    ):
+        await provider.fetch([shard * WIDTH for shard in range(12)])
+    assert (len(default.reads), default.peak) == (12, 4)
+    assert (len(lower.reads), lower.peak) == (12, 3)
 
 
 async def test_a_store_failure_is_raised_as_itself() -> None:
     class Down:
-        async def read_shard(self, path: ObjectPath) -> bytes | None:
+        async def generation(self, path: ObjectPath) -> int | None:
+            return 1
+
+        async def read_shard(self, path: ObjectPath, generation: int) -> bytes:
             raise StoreUnavailable("GCS answered HTTP 503")
 
     with pytest.raises(StoreUnavailable, match="503"):
@@ -266,8 +286,10 @@ async def test_a_store_failure_is_raised_as_itself() -> None:
 
 
 async def test_vectors_of_another_dimension_are_refused(tmp_path: Path) -> None:
-    write_shard(tmp_path, 0)
     config = GRANITE_R2_V1.model_copy(update={"dim": 384})
+    tags = {"run": config.run, "config_sha256": config.sha256}
+    table = shard_table([0], raw_vectors(1, seed=0)).replace_schema_metadata(tags)  # pyright: ignore[reportUnknownMemberType]
+    write_vectors(table, tmp_path / "shard-000000.parquet")
     provider = GraniteParquetProvider(PATHS, LocalFileShardByteSource(tmp_path), config)
     with pytest.raises(ShardInvalid, match="vectors of 768, not 384"):
         await provider.fetch([0])
@@ -301,10 +323,37 @@ async def test_a_damaged_cached_shard_is_read_again_and_replaced(tmp_path: Path)
     write_shard(tmp_path, 0)
     source = Source(tmp_path)
     cache = LocalDirShardCache(tmp_path / "cache")
-    await cache.put(str(PATHS.vectors(0)), b"PAR1 cut short")
     provider = GraniteParquetProvider(PATHS, source, cache=cache)
+    await provider.fetch([0])
+    (cached,) = (tmp_path / "cache").iterdir()
+    cached.write_bytes(b"PAR1 cut short")
     counts = [(await provider.fetch([0])).cache_hits for _ in range(2)]
-    assert (counts, len(source.reads)) == ([0, 1], 1)
+    assert (counts, len(source.reads)) == ([0, 1], 2)
+
+
+async def test_a_shard_embedded_again_is_not_served_from_the_cache(tmp_path: Path) -> None:
+    write_shard(tmp_path, 0)
+    cache = LocalDirShardCache(tmp_path / "cache")
+    provider = GraniteParquetProvider(PATHS, LocalFileShardByteSource(tmp_path), cache=cache)
+    await provider.fetch([0])
+    again = raw_vectors(1, seed=99)
+    file = tmp_path / PATHS.vectors(0).name
+    written = file.stat().st_mtime_ns
+    write_vectors(shard_table([0], again), file)
+    os.utime(file, ns=(written + 1_000_000, written + 1_000_000))  # whatever the clock's step is
+    batch = await provider.fetch([0])
+    assert batch.cache_hits == 0
+    assert batch.vectors[0] @ again[0] / RAW_NORM > 0.999
+
+
+async def test_a_batch_is_a_frozen_model_of_the_arrays_it_was_given(tmp_path: Path) -> None:
+    write_shard(tmp_path, 0)
+    batch = await GraniteParquetProvider(PATHS, LocalFileShardByteSource(tmp_path)).fetch([0, 3])
+    copy = EmbeddingBatch.model_validate(dict(batch))
+    assert copy.vectors[0] is batch.vectors[0]
+    assert copy != batch  # and no error from comparing arrays
+    with pytest.raises(ValidationError, match="instance of ndarray"):
+        EmbeddingBatch.model_validate({**dict(batch), "vectors": {0: [1.0]}})
 
 
 async def test_an_unwritable_cache_does_not_fail_the_fetch(tmp_path: Path) -> None:

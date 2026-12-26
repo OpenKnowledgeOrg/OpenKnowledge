@@ -46,8 +46,8 @@ class GraniteParquetProvider:
     """An embedding run's vectors, read from its ``ok-emb-v1`` shards.
 
     A paper's shard follows from its ID, so no index is consulted. Each touched shard is read
-    whole, and up to ``max_concurrency`` of them are in memory at once. A store failure aborts the
-    fetch; a rerun takes the shards already read from the cache.
+    whole, and up to ``max_concurrency`` of them are in memory at once, about 0.2 GB each. A store
+    failure aborts the fetch; a rerun takes the shards already read from the cache.
     """
 
     def __init__(
@@ -57,7 +57,7 @@ class GraniteParquetProvider:
         config: RunConfig = GRANITE_R2_V1,
         precision: Precision = "int8",
         cache: ShardCache | None = None,
-        max_concurrency: int = 16,
+        max_concurrency: int = 4,
     ) -> None:
         if paths.run != config.run:
             raise ValueError(f"paths are of run {paths.run!r}, the config of {config.run!r}")
@@ -119,30 +119,32 @@ class GraniteParquetProvider:
         return await self.fetch(corpusids)
 
     async def _read(self, path: ObjectPath, corpusids: list[int]) -> _ShardRead:
-        cached = await self._cached(path)
+        generation = await self._source.generation(path)
+        if generation is None:
+            return _ShardRead({}, {})
+        key = f"{path}#{generation}"  # so a shard embedded again is not served from an old copy
+        cached = await self._cached(key)
         if cached is not None:
             try:
                 return await self._extract(path, cached, corpusids, cached=True)
             except ShardInvalid as exc:
                 log.warning("the cached copy is unusable, reading it again: %s", exc)
-        data = await self._source.read_shard(path)
-        if data is None:
-            return _ShardRead({}, {})
+        data = await self._source.read_shard(path, generation)
         found = await self._extract(path, data, corpusids)
         if self._cache is not None:
             try:
-                await self._cache.put(str(path), data)
+                await self._cache.put(key, data)
             except OSError as exc:  # such as a full disk, which does not make the vectors wrong
-                log.warning("could not cache %s: %s", path, exc)
+                log.warning("could not cache %s: %s", key, exc)
         return found
 
-    async def _cached(self, path: ObjectPath) -> bytes | None:
+    async def _cached(self, key: str) -> bytes | None:
         if self._cache is None:
             return None
         try:
-            return await self._cache.get(str(path))
+            return await self._cache.get(key)
         except OSError as exc:
-            log.warning("could not read %s from the cache: %s", path, exc)
+            log.warning("could not read %s from the cache: %s", key, exc)
             return None
 
     async def _extract(
@@ -153,8 +155,8 @@ class GraniteParquetProvider:
                 read_shard_vectors,
                 data,
                 corpusids,
+                self._config,
                 precision=self._precision,
-                expected_run=self._config.run,
             )
         except ShardInvalid as exc:
             raise ShardInvalid(f"{path}: {exc}") from None

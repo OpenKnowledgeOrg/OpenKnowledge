@@ -13,6 +13,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from openknowledge_contracts.manifests import ObjectPath
+from openknowledge_core.ingestion.errors import ObjectChanged
 
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
 _SUFFIX = ".shard"
@@ -24,8 +25,8 @@ _ABANDONED_SECONDS = 3600.0
 class LocalDirShardCache:
     """A ``ShardCache`` of one file per key, evicting the least recently used past ``max_bytes``.
 
-    Entries never expire: a run's shards are written once. After a shard is embedded again,
-    delete the directory.
+    Keys name the version of a shard, so entries never go stale. The copy of a version that was
+    replaced stays until it is evicted, or for good without ``max_bytes``.
     """
 
     def __init__(self, root: Path, *, max_bytes: int | None = None) -> None:
@@ -103,14 +104,30 @@ class LocalFileShardByteSource:
     def __init__(self, root: Path) -> None:
         self._root = root
 
-    async def read_shard(self, path: ObjectPath) -> bytes | None:
-        return await asyncio.to_thread(self._read, path)
+    async def generation(self, path: ObjectPath) -> int | None:
+        """The time the file was last written."""
+        return await asyncio.to_thread(self._generation, path)
 
-    def _read(self, path: ObjectPath) -> bytes | None:
+    async def read_shard(self, path: ObjectPath, generation: int) -> bytes:
+        return await asyncio.to_thread(self._read, path, generation)
+
+    def _files(self, path: ObjectPath) -> tuple[Path, Path]:
         # A wrong root would otherwise look like a run without any vectors.
         if not self._root.is_dir():
             raise NotADirectoryError(f"no shard directory {self._root}")
-        for file in (self._root / path.name, self._root / Path(path.name).name):
+        return self._root / path.name, self._root / Path(path.name).name
+
+    def _generation(self, path: ObjectPath) -> int | None:
+        for file in self._files(path):
             with suppress(FileNotFoundError):
-                return file.read_bytes()
+                return file.stat().st_mtime_ns
         return None
+
+    def _read(self, path: ObjectPath, generation: int) -> bytes:
+        for file in self._files(path):
+            with suppress(FileNotFoundError), file.open("rb") as source:
+                data = source.read()
+                if os.fstat(source.fileno()).st_mtime_ns == generation:
+                    return data
+                break
+        raise ObjectChanged(f"the local copy of {path} was replaced; rerun to read the new one")
