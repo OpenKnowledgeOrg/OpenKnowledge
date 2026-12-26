@@ -11,9 +11,11 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 from uuid import UUID, uuid4
 
+import numpy as np
+import numpy.typing as npt
 from pydantic import (
     AwareDatetime,
     BaseModel,
@@ -23,6 +25,7 @@ from pydantic import (
     NonNegativeInt,
     PositiveInt,
     StringConstraints,
+    model_validator,
 )
 
 from openknowledge_contracts.datasets import ReleaseId
@@ -378,3 +381,85 @@ class JobSummary(BaseModel):
     """Tasks per state."""
     run_seconds: float | None
     labels: dict[str, str]
+
+
+class EmbeddingBatch(BaseModel):
+    """Vectors of a list of papers. It compares by identity, as arrays have no single equality."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
+
+    model_id: str
+    run: str | None
+    dim: int
+    normalized: Literal[True] = True
+    """Every vector has length 1, or 0 where the model gave an all-zero one."""
+    vectors: dict[int, npt.NDArray[np.float32]]
+    """In the order first asked."""
+    missing: tuple[int, ...]
+    """IDs without a vector, in the order first asked."""
+    text_sources: dict[int, TextSource] = Field(default_factory=dict[int, TextSource])
+    """Which text gave each vector, where the provider knows."""
+    shards_touched: int = 0
+    """Shards the IDs fall in, whether or not those exist."""
+    cache_hits: int = 0
+    """Shards read from the cache."""
+
+    def __eq__(self, other: object) -> bool:
+        return self is other
+
+    def __hash__(self) -> int:
+        return id(self)
+
+
+class PaperMetadataPayload(BaseModel):
+    """What a vector store keeps beside a paper's vector to filter on; None is unknown."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    year: int | None = None
+    fields: tuple[str, ...] = ()
+    archetypes: tuple[str, ...] = ()
+    is_open_access: bool | None = None
+    has_abstract: bool | None = None
+
+
+class VectorFilter(BaseModel):
+    """Every condition that is set must hold; a paper whose value is unknown fails it."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    year_min: int | None = None
+    year_max: int | None = None
+    """Inclusive, like ``year_min``."""
+    fields: Annotated[tuple[str, ...], Field(min_length=1)] | None = None
+    """The paper has at least one of these."""
+    archetypes: Annotated[tuple[str, ...], Field(min_length=1)] | None = None
+    """The paper has at least one of these."""
+    is_open_access: bool | None = None
+    has_abstract: bool | None = None
+
+    @model_validator(mode="after")
+    def _years_in_order(self) -> Self:
+        if self.year_min is not None and self.year_max is not None:
+            if self.year_min > self.year_max:
+                raise ValueError(f"year_min {self.year_min} is after year_max {self.year_max}")
+        return self
+
+    def matches(self, paper: PaperMetadataPayload) -> bool:
+        year = paper.year
+        return (
+            (self.year_min is None or (year is not None and year >= self.year_min))
+            and (self.year_max is None or (year is not None and year <= self.year_max))
+            and (self.fields is None or not set(self.fields).isdisjoint(paper.fields))
+            and (self.archetypes is None or not set(self.archetypes).isdisjoint(paper.archetypes))
+            and (self.is_open_access is None or paper.is_open_access == self.is_open_access)
+            and (self.has_abstract is None or paper.has_abstract == self.has_abstract)
+        )
+
+
+class ScoredHit(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    corpusid: int
+    score: float
+    """Cosine similarity to the query, or to the vector ``recommend`` searched with."""

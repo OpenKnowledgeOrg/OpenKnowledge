@@ -269,6 +269,12 @@ folders and `OK_LIBRARY_SEARCHES` saved searches (100 each, up to 200). Beyond t
 filter of saved papers can hold words of a note, so it is sent in a request body: page addresses can
 still reach Cloudflare's security records and Google's small trace sample.
 
+Send `PUT /api/v1/library/papers/{id}/note` with `{"note":"new","previous":"old"}`. Both texts
+allow 20,000 characters each. Omitted `previous` means an empty note. If the stored text matches
+neither value, `409 note_changed` includes the current `note`. Otherwise the saved paper is returned.
+`DELETE /api/v1/library/papers/{id}` returns `409 has_note` for a nonempty note unless confirmed
+with `?discard_note=true`. Success and an already absent paper both give 204.
+
 An export is built in memory, 20 saved papers at a time with a short query each, and sent whole with
 its length, so that a download cut off shows as failed. Three exports may be in memory at once, one
 per person, and a fourth answers `429` at once. They are built one after the other. A file over
@@ -351,3 +357,26 @@ claimed it. Without lookup, acknowledged tasks can wait until expiry.
 `services/graph/tasks.py` holds the unwired Cloud Tasks REST client. Supply an
 OAuth access token. A lookup reports a task missing only after its queue reads back,
 which needs `cloudtasks.tasks.get` and `cloudtasks.queues.get` on `ok-graph`.
+
+### Graph exploration
+
+`services/graph/explore.py` turns the v1 request in `openknowledge_contracts/graph.py` into a
+clustered, scored graph. No route calls it yet. Exploration always starts from seed papers; for a
+topic, run the normal paper search first and use its top results as seeds.
+
+Still open before adding the route:
+
+- At the maximum size, the pipeline and its final validation hold the CPU without a pause: about 1
+  second on a laptop, and 3 to 6 seconds in a review of an earlier version. Run it off the event
+  loop, for example in the graph worker. The app needs more time to validate the response again.
+- Such a response is up to 10 MB of JSON, but `fetch` in `services/http.py` stops at 2 MB.
+- Each optional stage may take 2 seconds by default, and generated labels another 5. Fit both,
+  together with loading, into the deadline of the route.
+- Generated labels cost money, so the client cannot ask for them. The server switches them on with
+  `run(request, generate_labels=True)`, and `CachedClusterNamer` allows 20 model calls per request
+  by default. The route must also limit the calls per visitor.
+- Naming reads titles only. If it is to use abstracts or TLDRs, check first that the deployment may
+  show them (`OK_PUBLIC_ABSTRACTS`), since their words end up in public labels.
+- With duplicate groups, a seed's node is the paper that represents its group, and the provenance
+  maps one to the other. Similarity search does not know the groups, so `attach` must leave out
+  similar papers that do not represent theirs. A better way is to find their representatives.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import concurrent.futures
 import io
 import math
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import aiohttp
+import google_crc32c
 from gcloud.aio.storage import Storage
 from gcloud.aio.storage.storage import StreamResponse
 
@@ -260,15 +262,17 @@ class GcsArtifactStore:
         except Exception as exc:
             error = _unreachable("read", ref.path, exc)
         else:
-            chunks = self._chunks(response, ref)
+            chunks = self._chunks(response, before)
             await anext(chunks)  # started, so closing it unread still releases the response
             return ByteStream(expected_size=before.size, chunks=chunks)
         raise error
 
     async def _chunks(
-        self, response: StreamResponse, ref: ObjectRef
+        self, response: StreamResponse, stored: StoredObject
     ) -> AsyncGenerator[bytes, None]:
-        """A generation change by the end of the read means the bytes cannot be trusted."""
+        """Bytes with another checksum cannot be trusted, nor can any after a generation change."""
+        ref = stored.ref
+        checksum = cast(Any, google_crc32c).Checksum()
         error: IngestionError | None = None
         async with response:
             yield b""  # taken by open_read, which starts the generator
@@ -282,6 +286,7 @@ class GcsArtifactStore:
                     break
                 if not chunk:
                     break
+                checksum.update(chunk)
                 yield chunk
         if error is not None:
             raise error
@@ -290,6 +295,8 @@ class GcsArtifactStore:
             raise ObjectChanged(
                 f"{ref.path} changed generation while it was read; rerun to check it as it is"
             )
+        if base64.b64encode(checksum.digest()).decode() != stored.crc32c:
+            raise StoreUnavailable(f"{ref.path} arrived damaged, by its CRC32C; rerun later")
 
 
 def transfer_timeout(size: int, request_timeout: int, min_transfer_rate: int) -> int:

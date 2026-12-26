@@ -19,6 +19,7 @@ from openknowledge_contracts.library import (
     LibraryMeta,
     NewFolder,
     NewSavedSearch,
+    NoteChange,
     Reference,
     SavedPaper,
     SavedPapers,
@@ -228,26 +229,39 @@ class Library:
             raise LibraryFull("saved_papers")
         return _paper(row)
 
-    async def remove(self, account: UUID, paper: str) -> None:
+    async def remove(self, account: UUID, paper: str, *, discard_note: bool) -> None:
         async with self._engine.begin() as c:
-            await c.execute(
-                text("DELETE FROM app.saved_papers WHERE account_id = :a AND paper_id = :p"),
-                dict(a=account, p=paper),
+            removed = await _one(
+                c,
+                """
+                    DELETE FROM app.saved_papers WHERE account_id = :a AND paper_id = :p
+                    AND (:discard OR note = '') RETURNING 1
+                """,
+                a=account,
+                p=paper,
+                discard=discard_note,
             )
+            if removed is None and not discard_note:
+                sql = "SELECT 1 FROM app.saved_papers WHERE account_id = :a AND paper_id = :p"
+                if await _one(c, sql, a=account, p=paper):
+                    raise Problem(409, "has_note")
 
-    async def note(self, account: UUID, paper: str, note: str) -> SavedPaper | None:
+    async def note(self, account: UUID, paper: str, change: NoteChange) -> SavedPaper | None:
         async with self._engine.begin() as c:
             row = await _one(
                 c,
                 f"""
                     UPDATE app.saved_papers p SET note = :note
-                    WHERE account_id = :a AND paper_id = :p RETURNING {_PAPER}
+                    WHERE account_id = :a AND paper_id = :p AND note = :previous
+                    RETURNING {_PAPER}
                 """,
                 a=account,
                 p=paper,
-                note=note,
+                note=change.note,
+                previous=change.previous,
             )
-        return None if row is None else _paper(row)
+        # A miss can be a retry, a conflict or a removal. Never write based on this read.
+        return await self.find(account, paper) if row is None else _paper(row)
 
     async def papers(self, account: UUID, query: LibraryFilter) -> SavedPapers | None:
         """A page of saved papers, in one folder if one is given. None if it is missing."""

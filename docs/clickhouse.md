@@ -137,6 +137,9 @@ that bucket. Infra grants none of this yet.
 
 ## Duplicate detection outputs and publication
 
+If Batch stops after writing `attempt.json` but before `counts.json`, inspect the incomplete
+build and rerun manually with a fresh `--output-tag`. Files under `partial/` cannot resume a run.
+
 Migration `00054_create_duplicate_tables.sql` adds the three immutable duplicate-detection tables
 consumed by the reader and API:
 - `paper_groups` (`ORDER BY corpusid`, with `PROJECTION by_work (SELECT * ORDER BY (work_group, corpusid))` for fast work-group expansion without a full scan)

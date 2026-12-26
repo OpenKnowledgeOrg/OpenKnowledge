@@ -164,7 +164,10 @@ def test_reference_forms() -> None:
     assert Reference(doi="doi:10.1000/a%28b").doi == "10.1000/a%28b"
     preprint = Reference(doi="10.48550/ARXIV.2609.00001", title="T")
     assert (preprint.doi, preprint.arxiv) == (None, "2609.00001")
-    assert Reference(doi="10.48550/arXiv.2609.00001", arxiv="2609.00002").arxiv == "2609.00002"
+    with pytest.raises(ValueError, match="conflicting arXiv"):
+        Reference(doi="10.48550/arXiv.2609.00001", arxiv="2609.00002")
+    same = Reference(doi="10.48550/arXiv.math/0309136", arxiv="math.GT/0309136v1")
+    assert (same.doi, same.arxiv) == (None, "math.GT/0309136v1")
     assert Reference(arxiv="https://arxiv.org/abs/2609.00001v2/").arxiv == "2609.00001v2"
     for doi in ("10.1000/a\x01b", "10.1000/a\x7fb", "10.1000/a b"):
         with pytest.raises(ValueError):

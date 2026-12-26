@@ -5,6 +5,7 @@ from time import monotonic
 from uuid import UUID, uuid4
 
 from fastapi import Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from starlette.middleware.base import RequestResponseEndpoint
 
@@ -27,7 +28,7 @@ class Event(BaseModel):
     account: UUID | None
 
 
-def failure(request: Request, status: int, code: str) -> Response:
+def failure(request: Request, status: int, code: str, **extensions: str) -> Response:
     request.state.error = code
     problem = ProblemDetail(
         status=status,
@@ -35,7 +36,9 @@ def failure(request: Request, status: int, code: str) -> Response:
         title=code.replace("_", " ").capitalize(),
         request_id=request.state.request_id,
     )
-    return Response(problem.model_dump_json(), status, media_type="application/problem+json")
+    return JSONResponse(
+        problem.model_dump() | extensions, status, media_type="application/problem+json"
+    )
 
 
 def configure_logging() -> None:
