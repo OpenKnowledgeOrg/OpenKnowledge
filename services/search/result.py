@@ -10,7 +10,6 @@ from openknowledge_contracts.api import (
     MAX_CITED_AUTHORS,
     WINDOW,
     AuthorLookup,
-    AuthorMeta,
     AuthorPage,
     AuthorRequest,
     AuthorYear,
@@ -18,6 +17,7 @@ from openknowledge_contracts.api import (
     CitedPaper,
     Flow,
     Identifier,
+    PageMeta,
     Paper,
     PaperIds,
     SearchMeta,
@@ -162,7 +162,7 @@ class Suggest(BaseModel):
 
 class SampleSource(BaseModel):
     venue: str | None = None
-    s2fieldsofstudy: list[dict[str, str | None]] = Field(default_factory=list)
+    s2fieldsofstudy: list[dict[str, str | None]] | None = None
 
 
 class LabelBucket(BaseModel):
@@ -172,7 +172,7 @@ class LabelBucket(BaseModel):
     def label(self) -> str:
         if self.source.venue:
             return self.source.venue
-        values = (f.get("category") for f in self.source.s2fieldsofstudy)
+        values = (f.get("category") for f in self.source.s2fieldsofstudy or [])
         return next((v for v in values if v and v.lower() == self.key), self.key)
 
 
@@ -230,7 +230,7 @@ class Reply(BaseModel):
             raise Problem(503, "upstream_unavailable")
         return [papers[i] for i in ids if i in papers]
 
-    def _meta(self, request: SearchRequest | AuthorRequest) -> AuthorMeta:
+    def _meta(self, request: SearchRequest | AuthorRequest) -> PageMeta:
         self._complete()
         hits, total = self.hits.hits, self.hits.total
         indices = {hit.index for hit in hits}
@@ -240,7 +240,7 @@ class Reply(BaseModel):
             raise Problem(503, "upstream_unavailable")
         end = request.offset + len(hits)
         more = len(hits) == request.limit and (total.relation == "gte" or end < total.value)
-        return AuthorMeta(
+        return PageMeta(
             limit=request.limit,
             offset=request.offset,
             next_offset=end if more and end + request.limit <= WINDOW else None,

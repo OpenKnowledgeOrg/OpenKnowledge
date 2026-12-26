@@ -149,7 +149,7 @@ class Paper(BaseModel):
     def align_authors(self) -> Self:
         # Older search services send only names.
         if self.author_ids is None and self.authors is not None:
-            self.author_ids = [None] * len(self.authors)
+            self.author_ids = [None for _ in self.authors]
         elif self.author_ids is not None and (
             self.authors is None or len(self.author_ids) != len(self.authors)
         ):
@@ -215,15 +215,18 @@ class PaperBatch(BaseModel):
     data: list[CitedPaper] = Field(max_length=MAX_LOOKUP)
 
 
-class SearchMeta(BaseModel):
-    flow: Flow
-    interpretation: Flow | Identifier
-    total: NonNegativeInt
-    total_relation: Literal["eq", "gte"]
+class PageMeta(BaseModel):
     limit: int = Field(ge=1, le=MAX_PAGE)
     offset: NonNegativeInt
     next_offset: NonNegativeInt | None
     snapshot: str | None
+
+
+class SearchMeta(PageMeta):
+    flow: Flow
+    interpretation: Flow | Identifier
+    total: NonNegativeInt
+    total_relation: Literal["eq", "gte"]
 
 
 class SearchResponse(BaseModel):
@@ -251,13 +254,6 @@ class AuthorYear(BaseModel):
     count: NonNegativeInt
 
 
-class AuthorMeta(BaseModel):
-    limit: int
-    offset: int
-    next_offset: int | None
-    snapshot: str | None
-
-
 class AuthorPage(BaseModel):
     id: AuthorId
     name: str | None
@@ -267,11 +263,11 @@ class AuthorPage(BaseModel):
     citation_count: NonNegativeInt | None = None
     first_year: int | None = None
     last_year: int | None = None
-    years: list[AuthorYear] = Field(default_factory=list)
-    fields: list[str] = Field(default_factory=list, max_length=5)
-    venues: list[str] = Field(default_factory=list, max_length=5)
+    years: list[AuthorYear]
+    fields: list[str] = Field(max_length=5)
+    venues: list[str] = Field(max_length=5)
     papers: list[Paper] = Field(max_length=MAX_PAGE)
-    meta: AuthorMeta
+    meta: PageMeta
 
 
 class AuthorLookup(BaseModel):
