@@ -35,6 +35,9 @@ _CITATION_PRIOR = (
     "Math.max(0.0, (double) doc['citationcount'].value); "
     "return 1.0 + 0.5 * (c / (c + 100.0));"
 )
+# Added in the rescore when every word of a short search is in the title or the authors.
+_COVER_BOOST = 30
+_COVER_WORDS = 7
 # A word as the index splits it, about.
 _WORD = re.compile(r"\w+(?:['’]\w+)*")
 # Question words that the text fields keep, and Lucene's English stop words, which they drop.
@@ -203,6 +206,46 @@ def _best_field(
     }
 
 
+def _in_title_or_authors(text: str) -> JsonValue:
+    # Every term the analyzer makes of the text, all in the title or all in the authors.
+    return {"multi_match": {"query": text, "fields": ["title", "authors.name"], "operator": "and"}}
+
+
+def _cover(q: str, fixes: Mapping[str, str]) -> JsonValue | None:
+    """A bonus for papers whose title or authors hold every word of a short search.
+
+    A surname and a title word, or a few title words, then find the paper even when papers with
+    more citations match one of the words better. A corrected word counts as written or as
+    corrected, as the search looks for both.
+    """
+
+    def stop(word: str) -> bool:
+        return re.sub(r"['’]s$", "", word.lower()) in _STOP
+
+    def kept(word: str) -> bool:
+        # A word corrected to a stop word ("teh" to "the") counts as one, as the title drops it.
+        return not stop(word) and not stop(fixes.get(word.lower(), word))
+
+    # Some scripts split into many more words than they hold; the bonus stays at a short search.
+    if not 2 <= sum(map(kept, _WORD.findall(q))) <= _COVER_WORDS or is_title(q):
+        return None
+    every: list[JsonValue] = []
+    # One clause per piece between spaces, so the index's analyzer splits it as it split the
+    # title: "3.14" stays one term, and "神经" becomes two that must both be there.
+    for piece in q.split():
+        written = _WORD.sub(lambda m: m[0] if kept(m[0]) else " ", piece)
+        if not _WORD.search(written):
+            continue
+        fixed = _WORD.sub(lambda m: fixes.get(m[0].lower(), m[0]) if kept(m[0]) else " ", piece)
+        clause = _in_title_or_authors(written)
+        every.append(
+            clause
+            if fixed == written
+            else {"bool": {"should": [clause, _in_title_or_authors(fixed)]}}
+        )
+    return {"constant_score": {"filter": {"bool": {"must": every}}, "boost": _COVER_BOOST}}
+
+
 def _rescore(mode: str, query: JsonValue, *, keep: int = 1) -> JsonValue:
     rescore = {"rescore_query": query, "score_mode": mode, "query_weight": keep}
     # No page reaches past WINDOW, so paging never mixes two scores.
@@ -284,7 +327,9 @@ def build_query(
             for title in dict.fromkeys((q, fixed))
         ]
         text = _best_field(q, added, exact=True, options=options)
-        scored: JsonValue = {"bool": {"should": [text, *phrases, *clauses[1:]]}}
+        cover = _cover(q, fixes or {})
+        bonus = [cover] if cover is not None else []
+        scored: JsonValue = {"bool": {"should": [text, *phrases, *clauses[1:], *bonus]}}
         prior: JsonValue = {
             "function_score": {
                 "script_score": {"script": {"source": _CITATION_PRIOR}},

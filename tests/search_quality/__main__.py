@@ -16,6 +16,10 @@ with another outcome, or a narrow case), 0 off topic. A result without a grade c
 reported as unjudged; grade it before comparing. A topic query without any grades is left out of
 its row and counted there as ``ungraded``.
 
+Each result records the ranking and variant it measured, and ``report`` prints both. Files from
+before the cover bonus show ``before cover`` without their variant; they still compare, and the
+difference then holds the bonus too.
+
 Titles, identifiers and counts in ``queries.json`` come from the Semantic Scholar Academic Graph
 (ODC-By 1.0).
 """
@@ -40,6 +44,9 @@ from services.search.main import create_app
 from tests.search_quality.sample import PAUSE_SECONDS, sample
 from tests.search_quality.variants import VARIANTS, BuildArgs, Built
 
+# The service's ranking that a run measured; change it with the ranking. Files from before the
+# cover bonus have none and count as "before cover".
+RANKING = "cover"
 HERE = Path(__file__).parent
 QUERIES = HERE / "queries.json"
 JUDGMENTS = HERE / "judgments.json"
@@ -104,6 +111,8 @@ class Result(BaseModel):
     years: list[int | None] = []
     citations: list[int | None] = []
     rank: int | None = None
+    ranking: str = "before cover"
+    variant: str | None = None
 
 
 def _load() -> QuerySet:
@@ -131,7 +140,7 @@ async def _search(variant: str | None, items: list[Query]) -> list[Result]:
         change = VARIANTS[variant]
 
         def changed(request: SearchRequest, **args: Unpack[BuildArgs]) -> Built:
-            return change(request, build(request, **args), args)[1]
+            return change(request, build(request, **args), args)
 
         papers.build_query = changed
     os.environ["OK_SEARCH_TOKEN"] = token = secrets.token_urlsafe()
@@ -186,6 +195,7 @@ def run(variant: str | None, kinds: list[str]) -> None:
     for result, item in zip(asyncio.run(_search(variant, items)), items, strict=True):
         wanted = {c for key in item.expect for c in queries.papers[key].corpusids}
         result.rank = _rank(result, wanted) if wanted else None
+        result.ranking, result.variant = RANKING, variant
         print(result.model_dump_json())
 
 
@@ -288,7 +298,14 @@ def _read(path: str) -> list[Result]:
     results = [Result.model_validate_json(line) for line in Path(path).read_text().splitlines()]
     if len({_key(r) for r in results}) < len(results):
         sys.exit(f"{path} holds a query more than once; report one run per file")
+    if len({(r.ranking, r.variant) for r in results}) > 1:
+        sys.exit(f"{path} mixes runs of different rankings or variants; report one run per file")
     return results
+
+
+def _measured(results: list[Result]) -> str:
+    ranking, variant = results[0].ranking, results[0].variant
+    return f"{ranking} + {variant}" if variant else ranking
 
 
 def report(path: str, baseline: str | None) -> None:
@@ -304,6 +321,10 @@ def report(path: str, baseline: str | None) -> None:
         print("no query of this run is in queries.json; nothing to report")
         return
     old = {_key(r): r for r in _read(baseline)} if baseline else {}
+    print(f"run: {_measured(results)}")
+    if baseline and old:
+        # A baseline from an older ranking still compares, but the difference holds that change.
+        print(f"baseline: {_measured(list(old.values()))}")
     if baseline:
         # Compare only what both runs searched, for example a run on a few kinds.
         keys = {_key(r) for r in results}
