@@ -14,11 +14,13 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from openknowledge_contracts.api import SearchRequest
 from services.app.main import create_app as web
 from services.app.settings import Settings as AppSettings
 from services.observability import logger
 from services.search.main import create_app as search
 from services.search.papers import Settings as SearchSettings
+from services.search.query import build_query
 
 PAPERS = "/api/v1/papers"
 
@@ -84,10 +86,45 @@ async def search_client(origin: str) -> AsyncGenerator[httpx.AsyncClient]:
                 yield client
 
 
+def covered(body: dict[str, Any]) -> list[list[str]] | None:
+    """The words of a search's cover bonus, each with its accepted spellings, if it has one."""
+    scored = body["rescore"][0]["query"]["rescore_query"]["bool"]["should"]
+    bonus = [c["constant_score"] for c in scored if "constant_score" in c]
+    if not bonus:
+        return None
+    assert len(bonus) == 1 and bonus[0]["boost"] == 30
+    return [
+        [m["multi_match"]["query"] for m in word["bool"]["should"]]
+        if "bool" in word
+        else [word["multi_match"]["query"]]
+        for word in bonus[0]["filter"]["bool"]["must"]
+    ]
+
+
 def words(body: dict[str, Any]) -> dict[str, Any]:
     """What a paper search looks for in each field."""
     queries = body["query"]["bool"]["should"][0]["dis_max"]["queries"]
     return {field: match for query in queries for field, match in query["match"].items()}
+
+
+def test_cover_bonus_counts_only_the_words_a_title_keeps() -> None:
+    def bonus(request: SearchRequest | str) -> list[list[str]] | None:
+        request = SearchRequest(q=request) if isinstance(request, str) else request
+        _, body = build_query(request, fixes={"teh": "the", "smiht": "smith"})
+        return covered(body) if "rescore" in body else None
+
+    assert bonus("smiht graph") == [["smiht", "smith"], ["graph"]]
+    # Stop words, also with "'s" or after a correction, leave too few words for a bonus.
+    assert bonus("that's graph") is None
+    assert bonus("teh graph") is None
+    assert bonus("teh graph smiht") == [["graph"], ["smiht", "smith"]]
+    # At most seven words, also in scripts that split into more words than they hold.
+    assert bonus("one two three four five six seven")
+    assert bonus("x\u0301" * 250) is None
+    # Identifiers, other sorts and the topic flow get no bonus.
+    assert bonus("doi:10.1000/x") is None
+    assert bonus(SearchRequest(q="smith graph", sort="year_desc")) is None
+    assert bonus(SearchRequest(q="smith graph", flow="topic")) is None
 
 
 async def check_indexed_search(origin: str, index: str) -> None:
@@ -236,13 +273,18 @@ async def test_search(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCapture
         assert words(first)["title"]["query"] == "Tset the papr"
         assert words(second)["title"]["query"] == "Tset the papr test"
         scored = second["rescore"][0]["query"]["rescore_query"]["bool"]["should"]
-        phrases = [clause["match_phrase"]["title"]["query"] for clause in scored[1:]]
+        phrases = [clause["match_phrase"]["title"]["query"] for clause in scored[1:3]]
         assert phrases == ["Tset the papr", "test the papr"]
+        # A short search whose words are all in a title or the authors earns a bonus; a corrected
+        # word counts as written or as corrected, and stop words do not count.
+        assert covered(first) == [["Tset"], ["papr"]]
+        assert covered(second) == [["Tset", "test"], ["papr"]]
         # A whole title may miss one word, and one of each pair of a word and its correction.
         await client.post(PAPERS, json={"q": "How does tset work on one two three four"})
         fields = words(received[-1])
         assert fields["title"]["query"] == "How does tset work on one two three four test"
         assert fields["title"]["minimum_should_match"] == "-2"
+        assert covered(received[-1]) is None  # a whole title gets no bonus
         assert fields["abstract"]["query"].split() == "tset work on one two three four test".split()
         # Only title.exact finds a title of nothing but stop words.
         await client.post(PAPERS, json={"q": "That's it—or not?"})

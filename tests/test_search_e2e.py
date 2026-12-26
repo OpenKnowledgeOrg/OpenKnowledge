@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import date
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -20,6 +20,8 @@ from openknowledge_contracts.api import (
     PaperBatch,
     SearchRequest,
 )
+from openknowledge_contracts.search.contract import index_body
+from openknowledge_contracts.search.papers import PAPERS as PAPERS_CONTRACT
 from openknowledge_pipelines import cli
 from openknowledge_pipelines.index_deployment import search_index
 from services.search.query import build_lookup, build_query
@@ -241,3 +243,52 @@ def test_store_bounds_paper_text_before_transport(ports: dict[str, str]) -> None
         publication_date=date(2026, 1, 2),
         publication_types=["Review", *["Study"] * 15],
     )
+
+
+def test_cover_bonus_finds_the_paper_with_every_word(ports: dict[str, str]) -> None:
+    """A surname and a title word find the paper that has both over a better-cited near miss."""
+    url = f"http://127.0.0.1:{ports['OPENSEARCH_PORT']}/cover-papers"
+    created = index_body(PAPERS_CONTRACT, shards=1)
+    httpx.put(
+        url, json={"mappings": created.mappings, "settings": created.settings}
+    ).raise_for_status()
+    papers = [
+        # Both words, one in the authors, and no citations.
+        {"corpusid": "1", "title": "Graph theory", "authors": [{"name": "Ann Smith"}]},
+        # "graph" as well in its title, "smith" only in the abstract, and many citations.
+        {
+            "corpusid": "2",
+            "title": "Graph algorithms",
+            "abstract": "Smith normal forms of graph matrices.",
+            "authors": [{"name": "Bo Lee"}],
+            "citationcount": 100_000,
+        },
+        # Other papers by Smiths, so that the surname is common, as it is in the real index.
+        *(
+            {"corpusid": str(i), "title": f"Protein folding {i}", "authors": [{"name": "J. Smith"}]}
+            for i in range(3, 11)
+        ),
+    ]
+    rows = [line for paper in papers for line in ('{"index":{}}', json.dumps(paper))]
+    bulk = httpx.post(
+        f"{url}/_bulk?refresh=true",
+        content="\n".join(rows) + "\n",
+        headers={"Content-Type": "application/x-ndjson"},
+    )
+    assert not bulk.raise_for_status().json()["errors"]
+
+    def ranked(body: dict[str, Any]) -> list[str]:
+        payload = httpx.post(f"{url}/_search", json=body).raise_for_status().content
+        ids = [hit.paper().id for hit in Reply.model_validate_json(payload).hits.hits]
+        return [i for i in ids if i in ("1", "2")]
+
+    _, body = build_query(SearchRequest(q="smith graph"))
+    assert ranked(body) == ["1", "2"]
+    # Without the bonus the citations win, so the bonus is what puts the first paper first.
+    rescore = cast(list[Any], body["rescore"])
+    scored: list[dict[str, Any]] = rescore[0]["query"]["rescore_query"]["bool"]["should"]
+    scored[:] = [clause for clause in scored if "constant_score" not in clause]
+    assert ranked(body) == ["2", "1"]
+    # A corrected word counts too, as written or as corrected.
+    _, body = build_query(SearchRequest(q="smiht graph"), fixes={"smiht": "smith"})
+    assert ranked(body) == ["1", "2"]
