@@ -191,13 +191,19 @@ removed and is invited again gets a new, empty account.
 ## Public search
 
 Search is `POST /api/v1/papers` with a JSON search request, so the search text never appears in
-a URL. A query string there is refused. Paper pages are `GET /api/v1/papers/{id}`.
-`OK_PUBLIC_SEARCH=true` opens both without login, and `public_search` in `GET /api/v1/session`
-tells the web client so. These two routes then never read a session or call WorkOS or Postgres,
+a URL. A query string there is refused. Paper pages are `GET /api/v1/papers/{id}` and author pages are
+`GET /api/v1/authors/{id}`. Author pages allow up to 6 seconds for papers, then up to 2.5 seconds
+for statistics on the first page. If the statistics time out, the page still returns the papers.
+`OK_PUBLIC_SEARCH=true` opens these routes without login, and `public_search` in `GET /api/v1/session`
+tells the web client so. These routes then never read a session or call WorkOS or Postgres,
 and results end at `PUBLIC_WINDOW` in `services/app/papers.py`. The switch is off by default, needs
 an HTTPS `OK_APP_ORIGIN`, works with login `disabled` or `workos`, and is refused in `dev`.
 Abstracts and TLDRs stay null there, with `text_hidden` true, until `OK_PUBLIC_ABSTRACTS=true`.
 The TLS, `FORWARDED_ALLOW_IPS` and Host rules for WorkOS apply here too.
+
+To suppress author links, set `OK_HIDDEN_AUTHOR_IDS` on the app to a JSON array of 1–12 digit
+strings, e.g. `["123","456"]`. The default is `[]`. Hidden pages return 404. The app keeps names
+but replaces those IDs with null, including in library responses and new saves.
 
 ### Public edge
 

@@ -5,10 +5,10 @@ import re
 import ssl
 from collections.abc import AsyncGenerator, Callable, Coroutine
 from contextlib import asynccontextmanager
-from typing import Any, Self
+from typing import Annotated, Any, Self
 
 import httpx
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.routing import APIRoute
 from pydantic import Field, JsonValue, SecretStr, ValidationError, model_validator
 
@@ -19,6 +19,9 @@ from openknowledge_contracts.api import (
     MAX_SEARCH_BODY,
     MAX_TLDR,
     READ_SECONDS,
+    AuthorId,
+    AuthorLookup,
+    AuthorRequest,
     CorpusId,
     PaperBatch,
     PaperBatchRequest,
@@ -36,7 +39,7 @@ from openknowledge_contracts.resolve import (
 from openknowledge_contracts.search.papers import PAPERS
 from services.http import Origin, Problem, RateLimited, connected, fetch, read_json
 from services.search import resolve
-from services.search.query import build_lookup, build_query, is_title
+from services.search.query import author_query, author_summary, build_lookup, build_query, is_title
 from services.search.result import Reply, excerpt
 from services.service_auth import CallerSettings, require_caller
 
@@ -46,6 +49,9 @@ _STORE_SHARE = 0.8
 _SHORTEST_SECONDS = 2
 # Kept back from a second search, to still answer with what the first one found.
 _FALLBACK_SECONDS = 0.5
+# Separate budgets for the required papers and optional first-page statistics.
+_AUTHOR_SECONDS = 6
+_SUMMARY_SECONDS = 2.5
 # One search of a reference list, so that a slow one leaves time for the others.
 _RESOLVE_SECONDS = 3
 # If a browser leaves, the app gives its slot to the next search at once, but the one here is free
@@ -194,6 +200,36 @@ def routes(config: Settings) -> APIRouter:
                 return await ask(query, auth, deadline - _FALLBACK_SECONDS, fixes=fixes)
             except Problem:
                 return first
+
+    @router.get("/authors/{author_id}")
+    async def author(
+        request: Request, author_id: AuthorId, query: Annotated[AuthorRequest, Query()]
+    ) -> AuthorLookup:
+        auth = store_auth()
+        loop = asyncio.get_running_loop()
+        async with connected(request), slot():
+            # Leave room to return papers even if the optional aggregation times out.
+            deadline = min(
+                request.state.deadline - _FALLBACK_SECONDS, loop.time() + _AUTHOR_SECONDS
+            )
+            reply = await send(author_query(author_id, query), auth, deadline)
+            try:
+                result = reply.author(author_id, query)
+            except ValidationError:
+                raise Problem(503, "upstream_unavailable") from None
+            page = result.data
+            if page and not query.offset and page.meta.snapshot:
+                deadline = min(
+                    request.state.deadline - _FALLBACK_SECONDS, loop.time() + _SUMMARY_SECONDS
+                )
+                try:
+                    body = author_summary(author_id)
+                    summary = await send(body, auth, deadline)
+                    summary.add_summary(page)
+                except Problem as error:
+                    request.state.outcome = f"author_summary_{error.code}"
+                    request.state.warning = True
+            return result
 
     @router.post("/papers")
     async def papers(request: Request) -> SearchResponse:
