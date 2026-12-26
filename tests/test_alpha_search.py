@@ -151,6 +151,7 @@ async def check_indexed_search(origin: str, index: str) -> None:
             assert page["meta"]["interpretation"] == interpretation
             assert [item["id"] for item in page["data"]] == ["101"]
             assert page["data"][0]["authors"] == ["A. Doe", "B. Roe"]
+            assert page["data"][0]["author_ids"] == ["1001", None]
         for query in ({"q": "synthetci", "flow": "topic"}, {"q": "doi:10.1000/example.2"}):
             result = await client.post(PAPERS, json=query)
             assert result.raise_for_status().json()["data"] == []
@@ -172,6 +173,7 @@ async def test_search(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCapture
         "abstract": "withheld without a known source",
         "externalids": {"ArXiv": "2401.12345"},
         "authors": ["Test Author"],
+        "author_ids": ["12", "34"],
         "author_count": 1,
     }
     hit = {"_index": "papers-v3-test", "fields": {"paper": [source]}}
@@ -222,6 +224,7 @@ async def test_search(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCapture
         paper = result.json()["data"][0]
         assert paper["release"] == "2026-11-01" and paper["source"] == "s2"
         assert paper["citation_count"] == 0 and paper["authors"] == ["Test Author"]
+        assert not any(paper["author_ids"] or [])
         assert paper["open_access"] is None and paper["retracted"] is None
         clauses = received.pop()["query"]["bool"]["should"]
         assert (

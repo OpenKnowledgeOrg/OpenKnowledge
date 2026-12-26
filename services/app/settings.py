@@ -3,7 +3,7 @@ from typing import Annotated, Self
 from cryptography.fernet import Fernet
 from pydantic import AfterValidator, Field, SecretStr, model_validator
 
-from openknowledge_contracts.api import LoginMode
+from openknowledge_contracts.api import AuthorId, LoginMode
 from openknowledge_contracts.library import MAX_FOLDERS, MAX_SAVED_PAPERS, MAX_SAVED_SEARCHES
 from services.http import Origin, Token
 from services.service_auth import CallerSettings
@@ -23,6 +23,7 @@ class Settings(CallerSettings):
     # Cloudflare adds it to every request, so nobody else reaches a hosted app.
     ok_edge_secret: Annotated[Token, Field(min_length=32)] | None = None
     ok_search_url: Origin | None = None
+    ok_hidden_author_ids: frozenset[AuthorId] = frozenset()
     ok_public_search: bool = False
     ok_public_abstracts: bool = False
     workos_client_id: str | None = Field(default=None, pattern=r"^client_[A-Za-z0-9]+$")

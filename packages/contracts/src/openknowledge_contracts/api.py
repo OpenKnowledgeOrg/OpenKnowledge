@@ -120,6 +120,9 @@ def _uint64(value: str) -> str:
 CorpusId = Annotated[str, Field(pattern=r"^(0|[1-9][0-9]{0,19})$"), AfterValidator(_uint64)]
 
 
+AuthorId = Annotated[str, Field(pattern=r"^[0-9]{1,12}$")]
+
+
 class Paper(BaseModel):
     id: CorpusId
     ids: PaperIds
@@ -131,6 +134,8 @@ class Paper(BaseModel):
     text_hidden: bool = False
     reference_count: NonNegativeInt | None
     authors: list[str | None] | None = Field(max_length=5)
+    author_ids: list[AuthorId | None] | None = Field(default=None, max_length=5)
+    matched_author_name: str | None = None
     author_count: NonNegativeInt | None
     venue: str | None
     year: int | None
@@ -140,6 +145,17 @@ class Paper(BaseModel):
     source: Literal["s2"]
     release: ReleaseId | None
     licence: str | None
+
+    @model_validator(mode="after")
+    def align_authors(self) -> Self:
+        # Older search services send only names.
+        if self.author_ids is None and self.authors is not None:
+            self.author_ids = [None for _ in self.authors]
+        elif self.author_ids is not None and (
+            self.authors is None or len(self.author_ids) != len(self.authors)
+        ):
+            self.author_ids = None
+        return self
 
 
 MAX_ABSTRACT = 65_536
@@ -155,11 +171,18 @@ class Citation(BaseModel):
     """What a reference needs beyond a search hit. Unknown values are null or empty."""
 
     authors: list[str | None] = Field(max_length=MAX_CITED_AUTHORS)
+    author_ids: list[AuthorId | None] | None = Field(default=None, max_length=MAX_CITED_AUTHORS)
     journal: str | None = Field(max_length=512)
     volume: str | None = Field(max_length=64)
     pages: str | None = Field(max_length=64)
     publication_date: date | None
     publication_types: list[Annotated[str, Field(max_length=64)]] = Field(max_length=16)
+
+    @model_validator(mode="after")
+    def align_authors(self) -> Self:
+        if self.author_ids is not None and len(self.author_ids) != len(self.authors):
+            self.author_ids = None
+        return self
 
 
 class CitedPaper(Paper):
@@ -200,21 +223,63 @@ class PaperBatch(BaseModel):
     data: list[CitedPaper] = Field(max_length=MAX_LOOKUP)
 
 
-class SearchMeta(BaseModel):
-    flow: Flow
-    interpretation: Flow | Identifier
-    total: NonNegativeInt
-    total_relation: Literal["eq", "gte"]
+class PageMeta(BaseModel):
     limit: int = Field(ge=1, le=MAX_PAGE)
     offset: NonNegativeInt
     next_offset: NonNegativeInt | None
     snapshot: str | None
 
 
+class SearchMeta(PageMeta):
+    flow: Flow
+    interpretation: Flow | Identifier
+    total: NonNegativeInt
+    total_relation: Literal["eq", "gte"]
+
+
 class SearchResponse(BaseModel):
     data: list[Paper] = Field(max_length=MAX_PAGE)
     meta: SearchMeta
     links: dict[str, str] = Field(default_factory=dict)
+
+
+class AuthorRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    sort: Literal["citations", "year"] = "citations"
+    limit: int = Field(default=10, ge=1, le=MAX_PAGE)
+    offset: int = Field(default=0, ge=0, lt=WINDOW)
+
+    @model_validator(mode="after")
+    def bounds(self) -> Self:
+        if self.limit + self.offset > WINDOW:
+            raise ValueError("page outside search window")
+        return self
+
+
+class AuthorYear(BaseModel):
+    year: int
+    count: NonNegativeInt
+
+
+class AuthorPage(BaseModel):
+    id: AuthorId
+    name: str | None
+    names: list[str]
+    paper_count: NonNegativeInt
+    # Summary statistics are only computed on the first page.
+    citation_count: NonNegativeInt | None = None
+    first_year: int | None = None
+    last_year: int | None = None
+    years: list[AuthorYear]
+    fields: list[str] = Field(max_length=5)
+    venues: list[str] = Field(max_length=5)
+    papers: list[Paper] = Field(max_length=MAX_PAGE)
+    meta: PageMeta
+
+
+class AuthorLookup(BaseModel):
+    data: AuthorPage | None
 
 
 type LoginMode = Literal["disabled", "dev", "workos"]

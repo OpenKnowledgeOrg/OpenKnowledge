@@ -217,6 +217,57 @@ async def test_slow_bodies_hold_few_places_and_no_search() -> None:
         assert await find("192.0.2.1") == 503
 
 
+async def test_public_author_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = FastAPI()
+    monkeypatch.setenv("OK_HIDDEN_AUTHOR_IDS", '["bad"]')
+    with pytest.raises(ValidationError):
+        web()
+    monkeypatch.setenv("OK_HIDDEN_AUTHOR_IDS", '["456"]')
+    monkeypatch.setattr("services.app.papers.SEARCH", replace(SEARCH, burst=1, per_minute=1))
+    summary_requests = 0
+
+    @store.post("/papers/_search")
+    async def read(request: Request) -> JSONResponse:
+        nonlocal summary_requests
+        body = await request.json()
+        if "citations" in body["aggs"]:
+            summary_requests += 1
+            return JSONResponse({}, 503)
+        source = {
+            "corpusid": "42",
+            "authors": ["A", "B"],
+            "author_ids": ["123", "456"],
+            "author_name": "A",
+            "abstract_source": "s2",
+            "abstract": "private",
+            "tldr": "private",
+        }
+        hit = {"_index": "papers-test", "fields": {"paper": [source]}}
+        return JSONResponse(
+            {
+                **NOTHING,
+                "hits": {"total": {"relation": "eq", "value": 201}, "hits": [hit]},
+                "aggregations": {"names": {"hits": {"hits": [hit]}}},
+            }
+        )
+
+    async with chain(monkeypatch, store) as c:
+        path = "/api/v1/authors/123?limit=1"
+        c.headers.update(sender("192.0.2.1"))
+        hidden = await c.get("/api/v1/authors/456")
+        assert hidden.status_code == 404 and hidden.json()["code"] == "author_not_found"
+        page = (await c.get(path)).raise_for_status().json()
+        assert page["citation_count"] is None and page["paper_count"] == 201
+        paper = page["papers"][0]
+        assert paper["text_hidden"] and paper["abstract"] is paper["tldr"] is None
+        assert paper["matched_author_name"] == "A" and paper["author_ids"] == ["123", None]
+        assert (await c.post(PAPERS, json={"q": "x"})).status_code == 429
+        c.headers.update(sender("192.0.2.2"))
+        assert (await c.get(path + "&offset=200")).status_code == 400
+        last = (await c.get(path + "&offset=199")).raise_for_status().json()
+        assert last["meta"]["next_offset"] is None and summary_requests == 1
+
+
 async def test_one_client_cannot_starve_another(monkeypatch: pytest.MonkeyPatch) -> None:
     store = FastAPI()
     arrived = asyncio.Queue[None]()
@@ -487,6 +538,7 @@ async def test_public_text_needs_its_own_switch(
         tldr_truncated=True,
         reference_count=1,
         authors=["A. Doe"],
+        author_ids=["123"],
         author_count=1,
         venue="Venue",
         year=2026,
@@ -547,13 +599,18 @@ async def test_public_text_needs_its_own_switch(
 
     # A search service older than the app sends no citation, and the paper page still opens.
     async def older(request: httpx.Request, **_: object) -> bytes:
-        return json.dumps({"data": detail.model_dump(mode="json", exclude={"citation"})}).encode()
+        old = detail.model_dump(mode="json", exclude={"citation", "author_ids"})
+        return json.dumps({"data": old}).encode()
 
     monkeypatch.setattr("services.app.papers.fetch", older)
     async with browser() as c:
         c.headers.update(sender("192.0.2.2"))
         opened = await c.get(PAPERS + "/42")
+        for path in ("1234567890123", "１", "123?offset=191", "123?q=name", "123?sort=name"):
+            refused = await c.get(f"/api/v1/authors/{path}")
+            assert refused.status_code == 400 and refused.json()["code"] == "invalid_parameter"
     assert opened.status_code == 200 and opened.json()["citation"] is None
+    assert opened.json()["author_ids"] == [None]
 
 
 async def test_resolve_route(monkeypatch: pytest.MonkeyPatch) -> None:

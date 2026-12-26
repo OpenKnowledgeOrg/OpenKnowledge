@@ -3,11 +3,16 @@
 from typing import Annotated
 
 import httpx
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ValidationError
 
 from openknowledge_contracts.api import (
     MAX_SEARCH_BODY,
+    AuthorId,
+    AuthorLookup,
+    AuthorPage,
+    AuthorRequest,
+    Citation,
     CorpusId,
     Paper,
     PaperDetail,
@@ -41,6 +46,8 @@ _METADATA = {
     "title",
     "reference_count",
     "authors",
+    "author_ids",
+    "matched_author_name",
     "author_count",
     "venue",
     "year",
@@ -61,6 +68,12 @@ _NO_TEXT = {
     "tldr_truncated": False,
     "text_hidden": True,
 }
+
+
+def hide_author_ids(paper: Paper | Citation, config: Settings) -> None:
+    hidden = config.ok_hidden_author_ids
+    if hidden and paper.author_ids:
+        paper.author_ids = [None if value in hidden else value for value in paper.author_ids]
 
 
 def _without_text[T: Paper](paper: T) -> T:
@@ -102,8 +115,36 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
     router = APIRouter(dependencies=[Depends(admitted)])
 
     def visible[T: Paper](paper: T) -> T:
+        hide_author_ids(paper, config)
+        if isinstance(paper, PaperDetail) and paper.citation:
+            hide_author_ids(paper.citation, config)
         hidden = config.ok_public_search and not config.ok_public_abstracts
         return _without_text(paper) if hidden else paper
+
+    @router.get("/authors/{author_id}")
+    async def author(
+        request: Request,
+        client: Annotated[Client, Depends(admitted)],
+        author_id: AuthorId,
+        query: Annotated[AuthorRequest, Query()],
+    ) -> AuthorPage:
+        if author_id in config.ok_hidden_author_ids:
+            raise Problem(404, "author_not_found")
+        if config.ok_public_search and query.offset + query.limit > PUBLIC_WINDOW:
+            raise Problem(400, "invalid_parameter")
+        path = f"authors/{author_id}?{httpx.QueryParams(query.model_dump())}"
+        async with connected(request), limiter.admit(client, SEARCH):
+            result = await search(config, request, path, AuthorLookup)
+        page = result.data
+        if page is None:
+            raise Problem(404, "author_not_found")
+        if page.id != author_id:
+            raise Problem(503, "upstream_unavailable")
+        page.papers = [visible(paper) for paper in page.papers]
+        following = page.meta.next_offset
+        if config.ok_public_search and following and following + query.limit > PUBLIC_WINDOW:
+            page.meta.next_offset = None
+        return page
 
     @router.post("/papers")
     async def papers(
