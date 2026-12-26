@@ -108,6 +108,7 @@ class WorkOS:
             verifier=started["code_verifier"],
             expires=int(time()) + ATTEMPT_SECONDS,
             remember=query.remember,
+            library=query.library,
         )
         return started["url"], attempt
 

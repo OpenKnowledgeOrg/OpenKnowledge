@@ -34,3 +34,4 @@ class Attempt(BaseModel, strict=True, frozen=True, extra="forbid"):
     verifier: str
     expires: int
     remember: bool = False
+    library: bool = False

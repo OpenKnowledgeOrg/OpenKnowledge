@@ -39,6 +39,7 @@ _SIGN_OUT_SECONDS = 3
 # The only places a sign-in can end, apart from the sign-out page of WorkOS. "retry": start again,
 # "unavailable": try again later.
 _HOME = "/"
+_LIBRARY = "/library/"
 _RETRY = "/?sign_in=retry"
 _UNAVAILABLE = "/?sign_in=unavailable"
 
@@ -177,7 +178,7 @@ class Sessions:
             pass
 
     async def _finish(self, request: Request, hosted: _Hosted, response: Response) -> str:
-        """Complete a sign-in and return where to go. Nothing in the request can choose that."""
+        """Complete a sign-in and return where to go. The request can only choose the library."""
         client = identify(request, self._config)
         try:
             self._limiter.spend(client, LOGIN)
@@ -214,7 +215,7 @@ class Sessions:
             return _RETRY
         request.state.outcome = "signed_in"
         request.state.account = account.id
-        return _HOME
+        return _LIBRARY if attempt.library else _HOME
 
     async def _end(self, request: Request, hosted: _Hosted, grant: Grant) -> str:
         """End the session here and at WorkOS, or at least at one of them. Return where to go."""
@@ -288,7 +289,7 @@ class Sessions:
                     refresh_token="",
                 )
                 self.cookies.keep(request, grant)
-                return RedirectResponse(_HOME, 303)
+                return RedirectResponse(_LIBRARY if query.library else _HOME, 303)
             # Other sites may link here, but only our own page can ask to stay signed in.
             if request.headers.get("sec-fetch-site") != "same-origin":
                 query = query.model_copy(update={"remember": False})
