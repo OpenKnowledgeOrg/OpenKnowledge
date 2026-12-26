@@ -273,6 +273,16 @@ async def test_shard_reads_are_bounded(tmp_path: Path) -> None:
     assert (len(lower.reads), lower.peak) == (12, 3)
 
 
+async def test_fetches_at_the_same_time_share_the_bound(tmp_path: Path) -> None:
+    for shard in range(12):
+        write_shard(tmp_path, shard, rows=1)
+    source = Source(tmp_path)
+    provider = GraniteParquetProvider(PATHS, source)
+    fetches = (provider.fetch([shard * WIDTH for shard in range(12)]) for _ in range(4))
+    await asyncio.gather(*fetches)
+    assert (len(source.reads), source.peak) == (48, 4)
+
+
 async def test_a_store_failure_is_raised_as_itself() -> None:
     class Down:
         async def generation(self, path: ObjectPath) -> int | None:
@@ -340,7 +350,7 @@ async def test_a_shard_embedded_again_is_not_served_from_the_cache(tmp_path: Pat
     file = tmp_path / PATHS.vectors(0).name
     written = file.stat().st_mtime_ns
     write_vectors(shard_table([0], again), file)
-    os.utime(file, ns=(written + 1_000_000, written + 1_000_000))  # whatever the clock's step is
+    os.utime(file, ns=(written, written))  # as a copy that keeps the original's times
     batch = await provider.fetch([0])
     assert batch.cache_hits == 0
     assert batch.vectors[0] @ again[0] / RAW_NORM > 0.999
