@@ -168,8 +168,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
             )
             return Authorization(url=OAUTH + "authorize?" + query)
 
-    @router.get("/callback")
-    async def callback(request: Request) -> RedirectResponse:
+    def accept_verifier(request: Request) -> RedirectResponse | None:
         grant = sessions.grant(request, change=False)
         limiter.spend(grant.subject, LIBRARY)
         attempt = sessions.cookies.opened(request, _COOKIE, Attempt)
@@ -184,10 +183,24 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
             or "denied" in query
             or "error" in query
         ):
-            return RedirectResponse("/library/?zotero=cancelled", 303)
+            return None
         response = RedirectResponse("/library/?zotero=finish", 303)
         attempt.verifier = verifier
         sessions.cookies.seal(response, _COOKIE, attempt, attempt.expires - int(time()))
+        return response
+
+    @router.get("/callback")
+    async def callback(request: Request) -> RedirectResponse:
+        try:
+            response = accept_verifier(request)
+            if response is not None:
+                return response
+        except Exception as error:
+            if not isinstance(error, Problem) or error.status >= 500:
+                request.state.trouble = type(error).__name__
+
+        response = RedirectResponse("/library/?zotero=cancelled", 303)
+        sessions.cookies.clear(response, _COOKIE)
         return response
 
     @router.post("/finish")
