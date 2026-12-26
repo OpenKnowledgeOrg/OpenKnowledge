@@ -17,6 +17,7 @@ from openknowledge_core.ingestion.errors import BatchRejected
 
 # Batch's exit code for a task whose Spot VM was preempted.
 PREEMPTED = 50001
+FULL_MACHINE: DetectMachineType = "n2-highmem-48"
 
 
 class DetectBatchConfig(BaseModel):
@@ -29,8 +30,8 @@ class DetectBatchConfig(BaseModel):
     subnetwork: str
     image_repository: str
     """The pipelines image's repository; each job names its digest."""
-    machine_type: DetectMachineType = "n2-highmem-16"
-    """128 GB RAM default for full-corpus DuckDB detection; restricted to approved highmem types."""
+    machine_type: DetectMachineType | None = None
+    """Override the machine selected by detection mode."""
     provisioning_model: Literal["SPOT", "STANDARD"] = "SPOT"
     max_run_seconds: PositiveInt = 12 * 60 * 60
     max_retries: Annotated[int, Field(ge=0, le=10)] = 3
@@ -102,8 +103,9 @@ def detect_spec(config: DetectBatchConfig, job: DetectJob) -> dict[str, Any]:
         "volumes": [f"{config.scratch_mount_path}:{config.scratch_mount_path}:rw"],
     }
 
+    default_machine: DetectMachineType = FULL_MACHINE if job.mode == "full" else "n2-highmem-16"
     policy: dict[str, Any] = {
-        "machineType": config.machine_type,
+        "machineType": config.machine_type or default_machine,
         "provisioningModel": config.provisioning_model,
         "bootDisk": {"type": "pd-balanced", "sizeGb": str(config.boot_disk_gb)},
         "disks": [
@@ -183,7 +185,7 @@ class CloudDetectJobs(CloudBatchJobs):
             network=config.network,
             subnetwork=config.subnetwork,
             image=config.image_repository,
-            machine_type=config.machine_type,
+            machine_type=config.machine_type or FULL_MACHINE,
             parallelism=1,
             provisioning_model=config.provisioning_model,
             max_run_seconds=config.max_run_seconds,
