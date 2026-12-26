@@ -28,6 +28,12 @@ _ARXIV_PREFIX = re.compile(r"^(https?://arxiv\.org/abs/|arxiv:\s*)", re.I)
 _ARXIV_DOI = re.compile(r"10\.48550/arxiv\.(.+)", re.I)
 
 
+def arxiv_id(value: str | None) -> str | None:
+    """The identifier without version, case or the subject class of an old one."""
+    match = ARXIV.fullmatch(value or "")
+    return re.sub(r"\..*/", "/", match[1]).casefold() if match else None
+
+
 class Reference(BaseModel):
     """What a reference says about its paper. ``author`` is the first author's family name."""
 
@@ -77,8 +83,10 @@ class Reference(BaseModel):
     def findable(self) -> Self:
         if self.doi and (preprint := _ARXIV_DOI.fullmatch(self.doi)):
             # Compared as a DOI it would differ from the article's and hide a sure title match.
-            if self.arxiv is None and ARXIV.fullmatch(preprint[1]):
-                self.arxiv = preprint[1]
+            if identifier := arxiv_id(preprint[1]):
+                if self.arxiv and arxiv_id(self.arxiv) != identifier:
+                    raise ValueError("conflicting arXiv identifiers")
+                self.arxiv = self.arxiv or preprint[1]
             self.doi = None
         if not (self.doi or self.arxiv or self.title):
             raise ValueError("a reference needs a DOI, an arXiv identifier or a title")

@@ -263,6 +263,12 @@ folders and `OK_LIBRARY_SEARCHES` saved searches (100 each, up to 200). Beyond t
 filter of saved papers can hold words of a note, so it is sent in a request body: page addresses can
 still reach Cloudflare's security records and Google's small trace sample.
 
+Send `PUT /api/v1/library/papers/{id}/note` with `{"note":"new","previous":"old"}`. Both texts
+allow 20,000 characters each. Omitted `previous` means an empty note. If the stored text matches
+neither value, `409 note_changed` includes the current `note`. Otherwise the saved paper is returned.
+`DELETE /api/v1/library/papers/{id}` returns `409 has_note` for a nonempty note unless confirmed
+with `?discard_note=true`. Success and an already absent paper both give 204.
+
 An export is built in memory, 20 saved papers at a time with a short query each, and sent whole with
 its length, so that a download cut off shows as failed. Three exports may be in memory at once, one
 per person, and a fourth answers `429` at once. They are built one after the other. A file over

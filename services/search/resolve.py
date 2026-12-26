@@ -13,11 +13,11 @@ from pydantic import JsonValue, ValidationError
 
 from openknowledge_contracts.api import Paper
 from openknowledge_contracts.resolve import (
-    ARXIV,
     MAX_CANDIDATES,
     Reference,
     Resolution,
     ResolveResponse,
+    arxiv_id,
 )
 from services.http import Problem
 from services.search.query import paper_fields
@@ -47,19 +47,13 @@ def _similarity(a: tuple[str, ...], b: tuple[str, ...]) -> float:
     return len(left & right) / len(left | right) if left and right else 0.0
 
 
-def _arxiv(value: str | None) -> str | None:
-    """The identifier without version, case or the subject class of an old one."""
-    match = ARXIV.fullmatch(value or "")
-    return re.sub(r"\..*/", "/", match[1]).casefold() if match else None
-
-
 def search(reference: Reference, seconds: float) -> dict[str, JsonValue]:
     """One search ranked in tiers: the same identifier, the same title and year, then the rest.
 
     The middle tier lets ``judge`` tell when it has seen every paper with that title and year.
     """
     tiers: list[JsonValue] = []
-    for field, value in (("DOI", reference.doi), ("ArXiv", _arxiv(reference.arxiv))):
+    for field, value in (("DOI", reference.doi), ("ArXiv", arxiv_id(reference.arxiv))):
         if value:
             term: JsonValue = {f"externalids.{field}": {"value": value, "case_insensitive": True}}
             tiers.append({"constant_score": {"filter": {"term": term}, "boost": _ID_TIER}})
@@ -97,18 +91,18 @@ def _first_author(reference: Reference, paper: Paper) -> bool:
 
 def _conflict(reference: Reference, paper: Paper) -> bool:
     """Both name a DOI or an arXiv ID and they differ, as for a preprint and its article."""
-    doi, arxiv = reference.doi, _arxiv(reference.arxiv)
+    doi, arxiv = reference.doi, arxiv_id(reference.arxiv)
     return bool(
         (doi and paper.ids.doi and doi.casefold() != paper.ids.doi.casefold())
-        or (arxiv and paper.ids.arxiv and arxiv != _arxiv(paper.ids.arxiv))
+        or (arxiv and paper.ids.arxiv and arxiv != arxiv_id(paper.ids.arxiv))
     )
 
 
 def judge(reference: Reference, papers: list[Paper], *, more: bool) -> Resolution:
     """Judge by the hits of ``search``. ``more``: the store has hits beyond ``papers``."""
-    doi, arxiv = (reference.doi or "").casefold(), _arxiv(reference.arxiv)
+    doi, arxiv = (reference.doi or "").casefold(), arxiv_id(reference.arxiv)
     by_doi = [p for p in papers if doi and (p.ids.doi or "").casefold() == doi]
-    by_arxiv = [p for p in papers if arxiv and _arxiv(p.ids.arxiv) == arxiv]
+    by_arxiv = [p for p in papers if arxiv and arxiv_id(p.ids.arxiv) == arxiv]
     found = list({p.id: p for p in by_doi + by_arxiv}.values())
     # An identifier is sure only if it names one paper and the reference's other one does not
     # differ from that paper's, nor name another paper.
