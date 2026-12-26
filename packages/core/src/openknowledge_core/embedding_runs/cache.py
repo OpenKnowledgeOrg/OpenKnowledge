@@ -13,6 +13,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from openknowledge_contracts.manifests import ObjectPath
+from openknowledge_core.embedding_runs.threads import finish_in_thread
 from openknowledge_core.ingestion.errors import ObjectChanged
 
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -37,11 +38,11 @@ class LocalDirShardCache:
         self._evicting = threading.Lock()
 
     async def get(self, key: str) -> bytes | None:
-        return await asyncio.to_thread(self._get, key)
+        return await finish_in_thread(self._get, key)
 
     async def put(self, key: str, data: bytes) -> None:
         """Store ``data``, unless it alone is over ``max_bytes``."""
-        await asyncio.to_thread(self._put, key, data)
+        await finish_in_thread(self._put, key, data)
 
     def _file(self, key: str) -> Path:
         """A readable name; the digest keeps keys apart that look alike once sanitized."""
@@ -109,7 +110,7 @@ class LocalFileShardByteSource:
         return await asyncio.to_thread(self._generation, path)
 
     async def read_shard(self, path: ObjectPath, generation: int) -> bytes:
-        return await asyncio.to_thread(self._read, path, generation)
+        return await finish_in_thread(self._read, path, generation)
 
     def _files(self, path: ObjectPath) -> tuple[Path, Path]:
         # A wrong root would otherwise look like a run without any vectors.

@@ -1,5 +1,6 @@
 import asyncio
 import os
+import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -281,6 +282,40 @@ async def test_fetches_at_the_same_time_share_the_bound(tmp_path: Path) -> None:
     fetches = (provider.fetch([shard * WIDTH for shard in range(12)]) for _ in range(4))
     await asyncio.gather(*fetches)
     assert (len(source.reads), source.peak) == (48, 4)
+
+
+async def test_a_cancelled_fetch_keeps_its_slot_until_its_shard_is_decoded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_shard(tmp_path, 0)
+    decoding, release = threading.Event(), threading.Event()
+    active = peak = 0
+
+    def decode(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        decoding.set()
+        assert release.wait(5)
+        try:
+            return read_shard_vectors(*args, **kwargs)
+        finally:
+            active -= 1
+
+    monkeypatch.setattr("openknowledge_core.embedding_runs.provider.read_shard_vectors", decode)
+    provider = GraniteParquetProvider(PATHS, LocalFileShardByteSource(tmp_path), max_concurrency=1)
+    first = asyncio.create_task(provider.fetch([0]))
+    assert await asyncio.to_thread(decoding.wait, 5)
+    first.cancel()
+    await asyncio.sleep(0)
+    first.cancel()
+    second = asyncio.create_task(provider.fetch([0]))
+    await asyncio.sleep(0.05)  # long enough for the second to start decoding if it could
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert list((await second).vectors) == [0]
+    assert peak == 1
 
 
 async def test_a_store_failure_is_raised_as_itself() -> None:

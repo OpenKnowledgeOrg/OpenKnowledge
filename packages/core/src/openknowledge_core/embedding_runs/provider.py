@@ -26,6 +26,7 @@ from openknowledge_core.embedding_runs.shards import (
     l2_normalize,
     read_shard_vectors,
 )
+from openknowledge_core.embedding_runs.threads import finish_in_thread
 
 log = logging.getLogger(__name__)
 
@@ -151,7 +152,7 @@ class GraniteParquetProvider:
         self, path: ObjectPath, data: bytes, corpusids: list[int], *, cached: bool = False
     ) -> _ShardRead:
         try:
-            vectors, sources = await asyncio.to_thread(
+            vectors, sources = await finish_in_thread(
                 read_shard_vectors,
                 data,
                 corpusids,
