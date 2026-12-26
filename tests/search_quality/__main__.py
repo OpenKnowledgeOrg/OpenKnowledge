@@ -21,6 +21,7 @@ Titles, identifiers and counts in ``queries.json`` come from the Semantic Schola
 """
 
 import asyncio
+import contextlib
 import json
 import os
 import secrets
@@ -28,7 +29,7 @@ import statistics
 import sys
 import time
 from pathlib import Path
-from typing import Any, Literal, Unpack
+from typing import Any, Literal, Unpack, get_args
 
 import httpx
 from pydantic import BaseModel
@@ -115,13 +116,14 @@ async def _search(variant: str | None, items: list[Query]) -> list[Result]:
 
     async def timed(request: httpx.Request, **kwargs: Any) -> bytes:  # noqa: ANN401
         start = time.perf_counter()
-        payload = await fetch(request, **kwargs)
+        took = -1  # No answer, or one without a time: the service decides what it means.
         try:
-            took = int(json.loads(payload)["took"])
-        except (ValueError, TypeError, KeyError):
-            took = -1  # The service decides what an unreadable reply means.
-        calls.append(((time.perf_counter() - start) * 1000, took))
-        return payload
+            payload = await fetch(request, **kwargs)
+            with contextlib.suppress(ValueError, TypeError, KeyError):
+                took = int(json.loads(payload)["took"])
+            return payload
+        finally:
+            calls.append(((time.perf_counter() - start) * 1000, took))
 
     papers.fetch = timed
     if variant:
@@ -129,7 +131,7 @@ async def _search(variant: str | None, items: list[Query]) -> list[Result]:
         change = VARIANTS[variant]
 
         def changed(request: SearchRequest, **args: Unpack[BuildArgs]) -> Built:
-            return change(request, build(request, **args), args)
+            return change(request, build(request, **args), args)[1]
 
         papers.build_query = changed
     os.environ["OK_SEARCH_TOKEN"] = token = secrets.token_urlsafe()
@@ -175,6 +177,10 @@ def _rank(result: Result, wanted: set[str]) -> int | None:
 
 
 def run(variant: str | None, kinds: list[str]) -> None:
+    if variant is not None and variant not in VARIANTS:
+        sys.exit(f"unknown variant {variant!r}; known: {', '.join(VARIANTS)}")
+    if unknown := set(kinds) - set(get_args(Kind)):
+        sys.exit(f"unknown kinds {sorted(unknown)}; known: {', '.join(get_args(Kind))}")
     queries = _load()
     items = [q for q in queries.queries if not kinds or q.kind in kinds]
     for result, item in zip(asyncio.run(_search(variant, items)), items, strict=True):
@@ -203,8 +209,9 @@ def _percentile(values: list[float], share: float) -> float:
 
 
 def _store(result: Result) -> float:
-    """Time inside the store, without the network to it; the whole time if it never answered."""
-    return sum(result.took_ms) if result.took_ms else result.ms
+    """Time inside the store, without the network to it; the whole time if a search has none."""
+    known = result.took_ms and all(t >= 0 for t in result.took_ms)
+    return sum(result.took_ms) if known else result.ms
 
 
 type Key = tuple[str, str]
@@ -278,7 +285,10 @@ def _summary(
 
 
 def _read(path: str) -> list[Result]:
-    return [Result.model_validate_json(line) for line in Path(path).read_text().splitlines()]
+    results = [Result.model_validate_json(line) for line in Path(path).read_text().splitlines()]
+    if len({_key(r) for r in results}) < len(results):
+        sys.exit(f"{path} holds a query more than once; report one run per file")
+    return results
 
 
 def report(path: str, baseline: str | None) -> None:

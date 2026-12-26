@@ -26,8 +26,11 @@ class BuildArgs(TypedDict, total=False):
     authors: int
 
 
-type Change = Callable[[SearchRequest, Built, BuildArgs], Built]
-_YEAR = re.compile(r"\b(1[89][0-9]{2}|20[0-4][0-9])\b")
+# A change returns the request the next change reads too: ``year`` takes the year out of it.
+type Changed = tuple[SearchRequest, Built]
+type Change = Callable[[SearchRequest, Built, BuildArgs], Changed]
+# Not part of a number such as the arXiv ID 1810.04805.
+_YEAR = re.compile(r"(?<!\w)(?<!\d\.)(1[89][0-9]{2}|20[0-4][0-9])(?!\w)(?!\.\d)")
 
 
 def _nodes(value: Any, key: str) -> Iterator[dict[str, Any]]:  # noqa: ANN401
@@ -54,11 +57,11 @@ def _rescore_should(body: dict[str, JsonValue]) -> list[JsonValue]:
 def tie_breaker(share: float) -> Change:
     """A paper's other fields count too, so an author and a title word add up."""
 
-    def change(request: SearchRequest, built: Built, args: BuildArgs) -> Built:
+    def change(request: SearchRequest, built: Built, args: BuildArgs) -> Changed:
         if built[0] == "paper":
             for node in _nodes(built[1], "dis_max"):
                 node["tie_breaker"] = share
-        return built
+        return request, built
 
     return change
 
@@ -66,38 +69,48 @@ def tie_breaker(share: float) -> Change:
 def year(boost: float) -> Change:
     """A year next to other words in a short search is the paper's year, not a title word."""
 
-    def change(request: SearchRequest, built: Built, args: BuildArgs) -> Built:
+    def change(request: SearchRequest, built: Built, args: BuildArgs) -> Changed:
         found = _YEAR.findall(request.q)
         rest = _YEAR.sub(" ", request.q).strip()
         if not (_ranked(built) and found and _WORD.search(rest) and not is_title(request.q)):
-            return built
-        rebuilt = build_query(request.model_copy(update={"q": rest}), **args)
+            return request, built
+        shorter = request.model_copy(update={"q": rest})
+        rebuilt = build_query(shorter, **args)
         # Without the year the rest can be an identifier, which has no ranking to add to.
         if not _ranked(rebuilt):
-            return built
-        built = rebuilt
+            return request, built
         bonus: JsonValue = {
             "constant_score": {"filter": {"terms": {"year": found}}, "boost": boost}
         }
-        _rescore_should(built[1]).append(bonus)
-        return built
+        _rescore_should(rebuilt[1]).append(bonus)
+        return shorter, rebuilt
 
     return change
+
+
+def _in_title_or_authors(word: str) -> JsonValue:
+    return {"multi_match": {"query": word, "fields": ["title", "authors.name"]}}
 
 
 def cover(boost: float) -> Change:
     """A bonus when every word of a short search is in the title or the authors."""
 
-    def change(request: SearchRequest, built: Built, args: BuildArgs) -> Built:
-        words = [w for w in _WORD.findall(request.q) if w.lower() not in _STOP]
+    def change(request: SearchRequest, built: Built, args: BuildArgs) -> Changed:
+        raw: list[str] = _WORD.findall(request.q)
+        words = [w for w in raw if w.lower() not in _STOP]
         if not _ranked(built) or len(words) < 2 or is_title(request.q):
-            return built
+            return request, built
+        # On a second search a word counts as written or as corrected: the service looks for both.
+        fixes: Mapping[str, str] = args.get("fixes") or {}
         every: JsonValue = [
-            {"multi_match": {"query": w, "fields": ["title", "authors.name"]}} for w in words
+            {"bool": {"should": [_in_title_or_authors(w), _in_title_or_authors(fixes[w.lower()])]}}
+            if w.lower() in fixes
+            else _in_title_or_authors(w)
+            for w in words
         ]
         bonus: JsonValue = {"constant_score": {"filter": {"bool": {"must": every}}, "boost": boost}}
         _rescore_should(built[1]).append(bonus)
-        return built
+        return request, built
 
     return change
 
@@ -107,11 +120,11 @@ def prior(weight: float, pivot: float) -> Change:
     source = _CITATION_PRIOR.replace("0.5 * (c / (c + 100.0))", f"{weight} * (c / (c + {pivot}))")
     assert source != _CITATION_PRIOR
 
-    def change(request: SearchRequest, built: Built, args: BuildArgs) -> Built:
+    def change(request: SearchRequest, built: Built, args: BuildArgs) -> Changed:
         for node in _nodes(built[1], "script"):
             if node.get("source") == _CITATION_PRIOR:
                 node["source"] = source
-        return built
+        return request, built
 
     return change
 
@@ -119,10 +132,10 @@ def prior(weight: float, pivot: float) -> Change:
 def both(
     *changes: Change,
 ) -> Change:
-    def change(request: SearchRequest, built: Built, args: BuildArgs) -> Built:
+    def change(request: SearchRequest, built: Built, args: BuildArgs) -> Changed:
         for c in changes:
-            built = c(request, built, args)
-        return built
+            request, built = c(request, built, args)
+        return request, built
 
     return change
 

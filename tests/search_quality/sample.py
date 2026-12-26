@@ -125,7 +125,11 @@ def _search(client: httpx.Client, body: dict[str, Any]) -> list[dict[str, Any]]:
     reply = client.post("/papers/_search", json=body | {"timeout": "10s", "_source": _SOURCE})
     reply.raise_for_status()
     time.sleep(PAUSE_SECONDS)
-    return [h["_source"] for h in reply.json()["hits"]["hits"]]
+    found = reply.json()
+    # A partial answer would draw other papers than a full one.
+    if found.get("timed_out") or found.get("_shards", {}).get("failed"):
+        sys.exit("the store answered only in part; draw again later")
+    return [h["_source"] for h in found["hits"]["hits"]]
 
 
 def draw(client: httpx.Client) -> dict[str, list[dict[str, Any]]]:
@@ -213,8 +217,13 @@ def sample(data: dict[str, Any]) -> dict[str, Any]:
             added += queries(key, doc)
     for famous, doc in overlaps:
         key = f"o{doc['corpusid']}"
+        if key in papers:
+            sys.exit(f"{key} is both drawn and an overlap, or two overlaps; check by hand")
         papers[key] = _paper(doc, f"overlap:{famous}", None)
         added.append({"q": doc["title"].strip(), "kind": "overlap", "expect": [key]})
+    every = [(q["q"], q["kind"]) for q in kept + added]
+    if twice := {k for k in every if every.count(k) > 1}:
+        sys.exit(f"queries that two papers share, check by hand: {sorted(twice)}")
     return {"papers": papers, "queries": kept + added}
 
 
