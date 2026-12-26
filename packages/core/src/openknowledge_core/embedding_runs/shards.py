@@ -350,9 +350,7 @@ def write_lookup_rows(source: Path, file: Path, config: RunConfig, shard: int) -
     try:
         with pq.ParquetFile(source) as parquet, pq.ParquetWriter(file, schema) as sink:
             held = parquet.schema_arrow
-            metadata = held.metadata or {}
-            if metadata.get(b"config_sha256") != config.sha256.encode():
-                raise ShardInvalid(f"shard {shard} is not of run {config.run} and its config")
+            _require_config(held, config, f"shard {shard}")
             if held.field("vector_int8").type != pa.list_(pa.int8(), config.dim):
                 raise ShardInvalid(f"shard {shard} does not hold {config.dim} int8 values per row")
             for piece in parquet.iter_batches(batch_size=20_000, columns=schema.names):  # pyright: ignore[reportUnknownMemberType]

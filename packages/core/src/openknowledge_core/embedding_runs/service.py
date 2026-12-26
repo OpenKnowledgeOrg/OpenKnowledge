@@ -55,6 +55,7 @@ from openknowledge_core.embedding_runs.models import (
     SourceMetrics,
     TextSource,
     VectorReceipt,
+    compact,
     pilot_shards,
     select_shards,
 )
@@ -143,7 +144,10 @@ def _binding(stored: StoredObject) -> ObjectBinding:
 
 
 async def download(store: RunStore, path: ObjectPath, binding: ObjectBinding, file: Path) -> None:
-    """The object at its receipt's generation; a retry starts the file over."""
+    """The object at its receipt's generation; a retry starts the file over.
+
+    ``open_read`` checks the CRC32C, so a damaged transfer never becomes a file of the right size.
+    """
     stream = await store.open_read(ObjectRef(path=path, generation=binding.generation))
     size = 0
     with file.open("wb") as sink:
@@ -833,6 +837,39 @@ class RunValidation:
         )
 
 
+async def require_validated(
+    store: RunStore, command: RunCommand, name: str, shards: int, states: Sequence[ShardState]
+) -> None:
+    """Refuse unless validation ``name`` passed for all ``shards`` and ``states`` are as it saw."""
+    path = command.paths.report(f"validation-{name}.json")
+    stored = await store.stat(path)
+    data = None if stored is None else await read_small(store, stored, DOCUMENT_LIMIT)
+    report = cast(dict[str, object], json.loads(data)) if data else {}
+    covered = cast(list[int], report.get("shards", []))
+    if (
+        report.get("passed") is not True
+        or report.get("config_sha256") != command.config.sha256
+        or sorted(covered) != list(range(shards))
+    ):
+        raise RunRefused(
+            f"{path} is missing, failed or does not cover every shard; run "
+            f"okp embeddings validate --shards all --name {name} first"
+        )
+    checked = {
+        cast(int, check["shard"]): check.get("vectors_generation")
+        for check in cast(list[dict[str, object]], report.get("checks", []))
+    }
+    changed = tuple(
+        state.shard
+        for state in states
+        if state.status not in ("done", "empty")
+        or checked.get(state.shard)
+        != (None if state.vectors is None else state.vectors.vectors.generation)
+    )
+    if changed:
+        raise RunRefused(f"shards {compact(changed)} changed since {path}; validate again")
+
+
 class InputCleanup:
     def __init__(self, store: RunStore) -> None:
         self._store = store
@@ -841,31 +878,10 @@ class InputCleanup:
         """Delete every shard's exported text, keeping the receipts, after a full validation."""
         documents = RunDocuments(self._store, command)
         plan = await documents.plan()
-        path = command.paths.report(f"validation-{command.validation}.json")
-        stored = await self._store.stat(path)
-        data = None if stored is None else await read_small(self._store, stored, DOCUMENT_LIMIT)
-        report = cast(dict[str, object], json.loads(data)) if data else {}
-        shards = cast(list[int], report.get("shards", []))
-        if (
-            report.get("passed") is not True
-            or report.get("config_sha256") != command.config.sha256
-            or sorted(shards) != list(range(plan.shards))
-        ):
-            raise RunRefused(
-                f"{path} is missing, failed or does not cover every shard; run "
-                f"okp embeddings validate --shards all --name {command.validation} first"
-            )
         lock = await documents.lock()
         image = None if lock is None else lock.image_digest
-        checked = {
-            cast(int, check["shard"]): check.get("vectors_generation")
-            for check in cast(list[dict[str, object]], report.get("checks", []))
-        }
         states = await documents.states(range(plan.shards), image)
-        for state in states:
-            generation = None if state.vectors is None else state.vectors.vectors.generation
-            if state.status not in ("done", "empty") or checked.get(state.shard) != generation:
-                raise RunRefused(f"shard {state.shard} changed since {path}; validate again")
+        await require_validated(self._store, command, command.validation, plan.shards, states)
 
         async def delete(state: ShardState) -> bool:
             source = state.input
@@ -892,4 +908,5 @@ __all__ = [
     "ShardState",
     "bounded",
     "download",
+    "require_validated",
 ]

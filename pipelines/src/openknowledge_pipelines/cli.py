@@ -994,9 +994,10 @@ def validate_run(run_id: str, bucket: str, shards: str, name: str) -> None:
 @_run_options
 @click.option("--shards", required=True, help=SHARDS_HELP)
 @click.option(
-    "--allow-incomplete",
-    is_flag=True,
-    help="Load although selected shards have no vectors; lookups report their papers as missing.",
+    "--validation",
+    default="all",
+    show_default=True,
+    help="The name of a validation of every shard, which must have passed.",
 )
 @click.option(
     "--max-disk-share",

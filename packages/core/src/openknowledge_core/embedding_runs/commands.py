@@ -91,8 +91,8 @@ class LoadVectors(RunCommand):
     """Load the selected shards' int8 vectors into the table that lookups read."""
 
     shards: Selector
-    allow_incomplete: bool = False
-    """Load although selected shards have no vectors."""
+    validation: ReportName = "all"
+    """A validation of every shard of the run, which must have passed."""
     max_disk_share: float = Field(MAX_DISK_SHARE, gt=0, le=MAX_DISK_SHARE)
     dry_run: bool = False
 

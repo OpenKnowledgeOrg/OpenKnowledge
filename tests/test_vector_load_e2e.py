@@ -20,6 +20,8 @@ from openknowledge_core.embedding_runs import (
     ClickHouseVectorLookup,
     EmbeddingBatch,
     RunPaths,
+    RunValidation,
+    ValidateRun,
     vector_load,
 )
 from openknowledge_core.embedding_runs.shards import l2_normalize, write_lookup_rows
@@ -35,6 +37,7 @@ from tests.fakes.embedding_run import (
     raw_vectors,
     write_shard,
 )
+from tests.fakes.ports import clock
 
 # The same compose stack, started once more for this module, and the same skip without Docker.
 ports = load_e2e.ports
@@ -99,7 +102,7 @@ def sql(ports: dict[str, str]) -> Iterator[Callable[[str], str]]:
 def run_of_five(
     ports: dict[str, str], on_gcs: Callable[[Callable[[gcs.GcsArtifactStore], Any]], None]
 ) -> None:
-    """Shards 0, 1 and 3 are done, 2 was never embedded and 4 has no text."""
+    """Shards 0 to 3 are done and 4 has no text; a validation of all five has passed."""
     httpx.post(
         f"http://127.0.0.1:{ports['GCS_PORT']}/storage/v1/b",
         params={"project": "e2e"},
@@ -108,9 +111,11 @@ def run_of_five(
 
     async def work(store: gcs.GcsArtifactStore) -> None:
         await put_plan(store, PATHS, 5)
-        for shard in (0, 1, 3):
+        for shard in range(4):
             await put_shard(store, PATHS, shard, papers(shard))
         await put_shard(store, PATHS, 4, {})
+        command = ValidateRun(bucket=PATHS.bucket, run=CONFIG.run, shards="all", name="all")
+        assert (await RunValidation(store, clock).validate(command)).passed
 
     on_gcs(work)
 
@@ -120,8 +125,8 @@ def okp(ports: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> Callable[...,
     # Sized for the production table; on a CI runner's disk it alone would pass the limit.
     monkeypatch.setattr(vector_load, "MERGE_HEADROOM", 0)
 
-    def call(*args: str) -> tuple[int, str]:
-        command = ["embeddings", "load-vectors", "--run", CONFIG.run, "--bucket", PATHS.bucket]
+    def call(*args: str, name: str = "load-vectors") -> tuple[int, str]:
+        command = ["embeddings", name, "--run", CONFIG.run, "--bucket", PATHS.bucket]
         env = {
             "OKP_CLICKHOUSE_URL": f"http://127.0.0.1:{ports['CLICKHOUSE_PORT']}",
             "CLICKHOUSE_PASSWORD": "openknowledge",
@@ -161,30 +166,48 @@ def assert_found(batch: EmbeddingBatch, wanted: dict[int, Vectors]) -> None:
 
 
 @pytest.mark.usefixtures("run_of_five")
-def test_an_incomplete_run_is_refused_then_loaded_with_the_flag_and_not_twice(
-    ports: dict[str, str], sql: Callable[[str], str], okp: Callable[..., tuple[int, str]]
+def test_an_incomplete_run_is_refused_then_loaded_once_it_is_whole_and_not_twice(
+    ports: dict[str, str],
+    sql: Callable[[str], str],
+    okp: Callable[..., tuple[int, str]],
+    on_gcs: Callable[[Callable[[gcs.GcsArtifactStore], Any]], None],
 ) -> None:
+    async def lose(store: gcs.GcsArtifactStore) -> None:
+        stored = await store.stat(PATHS.vector_receipt(2))
+        assert stored is not None
+        assert await store.delete(stored.ref.path, stored.ref.generation)
+
+    async def embed(store: gcs.GcsArtifactStore) -> None:
+        await put_shard(store, PATHS, 2, papers(2))
+
+    on_gcs(lose)
+    code, output = okp()
+    assert code == 1
+    assert "shards 2 changed since" in output
+    assert '"passed":false' in okp("--name", "all", name="validate")[1]
     code, output = okp("--dry-run")
     planned = report(output)
     assert (code, planned["to_load"], planned["missing"]) == (0, 3, "2")
     code, output = okp()
     assert code == 1
-    assert "1 of 5 selected shards have no current vectors (2)" in output
-    assert "--allow-incomplete" in output
+    assert "okp embeddings validate --shards all --name all first; nothing was loaded" in output
     assert sql("SELECT count() FROM paper_vectors") == "0"
 
-    code, output = okp("--allow-incomplete")
+    on_gcs(embed)
+    code, output = okp("--name", "all", name="validate")
     assert code == 0, output
-    assert report(output)["to_load_rows"] == 3 * ROWS
+    code, output = okp()
+    assert code == 0, output
+    assert report(output)["to_load_rows"] == 4 * ROWS
     held = sql("SELECT count(), uniqExact(corpusid) FROM paper_vectors")
-    assert held.split() == [str(3 * ROWS)] * 2
-    code, output = okp("--allow-incomplete")
-    assert (code, report(output)["already_loaded"], report(output)["to_load"]) == (0, 3, 0)
-    assert sql("SELECT count() FROM paper_vectors") == str(3 * ROWS)
+    assert held.split() == [str(4 * ROWS)] * 2
+    code, output = okp()
+    assert (code, report(output)["already_loaded"], report(output)["to_load"]) == (0, 4, 0)
+    assert sql("SELECT count() FROM paper_vectors") == str(4 * ROWS)
 
     wanted = {**papers(3), **papers(0)}
     assert_found(look_up(ports, list(wanted)), wanted)
-    assert look_up(ports, [1, 2 * WIDTH]).missing == (1, 2 * WIDTH)
+    assert look_up(ports, [1, 4 * WIDTH]).missing == (1, 4 * WIDTH)
 
 
 @pytest.mark.usefixtures("run_of_five")
@@ -209,7 +232,7 @@ def test_a_load_that_broke_off_resumes_where_it_stopped(
         await store.replace(receipt, kept[0], content_type="application/json")
 
     on_gcs(damage)
-    code, output = okp("--allow-incomplete")
+    code, output = okp()
     assert code == 1
     assert f"shard 1 has {ROWS} rows, but its receipt says {ROWS + 1}" in output
     shards = f"SELECT DISTINCT intDiv(corpusid, {WIDTH}) AS shard FROM paper_vectors ORDER BY shard"
@@ -218,13 +241,13 @@ def test_a_load_that_broke_off_resumes_where_it_stopped(
     on_gcs(repair)
     # Part of a shard, as a hand-made or damaged insert would leave it.
     sql(f"ALTER TABLE paper_vectors DELETE WHERE corpusid = {7 * 5} SETTINGS mutations_sync = 1")
-    code, output = okp("--allow-incomplete")
+    code, output = okp()
     assert code == 0, output
-    assert (report(output)["already_loaded"], report(output)["to_load"]) == (0, 3)
+    assert (report(output)["already_loaded"], report(output)["to_load"]) == (0, 4)
     # Shard 0 now has every paper but one twice until a merge; a lookup returns each once.
     wanted = papers(0) | papers(1)
     assert_found(look_up(ports, list(wanted)), wanted)
-    assert report(okp("--allow-incomplete")[1])["to_load"] == 0
+    assert report(okp()[1])["to_load"] == 0
 
 
 @pytest.mark.usefixtures("run_of_five")
@@ -232,11 +255,11 @@ def test_a_disk_that_would_pass_the_limit_is_refused_before_any_insert(
     sql: Callable[[str], str], okp: Callable[..., tuple[int, str]]
 ) -> None:
     # The share ClickHouse reports of the machine's own disk is always above this.
-    code, output = okp("--allow-incomplete", "--max-disk-share", "0.0001")
+    code, output = okp("--max-disk-share", "0.0001")
     assert code == 1
     assert "above 0%; nothing was loaded" in output
     assert sql("SELECT count() FROM paper_vectors") == "0"
-    code, output = okp("--allow-incomplete", "--max-disk-share", "0.9")
+    code, output = okp("--max-disk-share", "0.9")
     assert code == 2
     assert "0.9 is not in the range" in output
 

@@ -14,7 +14,9 @@ from openknowledge_core.embedding_runs import (
     LoadVectorsResult,
     RunPaths,
     RunRefused,
+    RunValidation,
     ShardInvalid,
+    ValidateRun,
     VectorLoad,
 )
 from openknowledge_core.embedding_runs.shards import write_lookup_rows
@@ -28,6 +30,7 @@ from tests.fakes.embedding_run import (
     raw_vectors,
     write_shard,
 )
+from tests.fakes.ports import clock
 
 PATHS = RunPaths(bucket="curated", run=CONFIG.run)
 GIB = 2**30
@@ -83,7 +86,13 @@ async def a_run(shards: int = 5, *, missing: tuple[int, ...] = ()) -> FakeRunSto
         if shard not in missing:
             papers = {shard * WIDTH + row: raw_vectors(3, shard)[row] for row in range(3)}
             await put_shard(store, PATHS, shard, {} if shard == shards - 1 else papers)
+    await validate(store)
     return store
+
+
+async def validate(store: FakeRunStore, **options: str) -> None:
+    command = {"bucket": "curated", "run": CONFIG.run, "shards": "all", "name": "all", **options}
+    await RunValidation(store, clock).validate(ValidateRun.model_validate(command))
 
 
 async def load(store: FakeRunStore, table: Table, **options: Any) -> LoadVectorsResult:  # noqa: ANN401
@@ -109,28 +118,45 @@ async def test_a_rerun_loads_shards_that_are_partial_or_were_embedded_again() ->
     await load(store, table)
     del table.rows[1 * WIDTH + 2]
     await put_shard(store, PATHS, 3, {3 * WIDTH + row: raw_vectors(3, 9)[row] for row in range(3)})
+    await validate(store)
     table.inserted.clear()
     assert (await load(store, table)).to_load == 2
     assert table.inserted == [1, 3]
 
 
-async def test_an_incomplete_run_needs_the_flag() -> None:
+async def test_only_a_run_that_passed_validation_as_a_whole_is_loaded() -> None:
     store, table = await a_run(missing=(1, 2)), Table()
-    with pytest.raises(RunRefused, match=r"2 of 5 selected .*\(1-2\).*--allow-incomplete"):
+    refused = r"validation-all.json is missing, failed or .* --shards all --name all first; nothing"
+    with pytest.raises(RunRefused, match=refused):
+        await load(store, table, shards="0")
+    await validate(store, shards="0,3-4")  # passes, but says nothing of the other shards
+    with pytest.raises(RunRefused, match=refused):
+        await load(store, table, shards="0")
+    for shard in (1, 2):
+        await put_shard(store, PATHS, shard, {shard * WIDTH: raw_vectors(1)[0]})
+    await validate(store, name="again")
+    with pytest.raises(RunRefused, match=refused):
         await load(store, table)
     assert table.inserted == []
-    assert (await load(store, table, allow_incomplete=True)).missing == "1-2"
-    assert table.inserted == [0, 3]
-    # Only the shards asked for count.
-    assert (await load(store, table, shards="0,3-4")).already_loaded == 2
+    assert (await load(store, table, validation="again")).to_load == 4
+
+
+async def test_a_shard_embedded_again_needs_another_validation() -> None:
+    store, table = await a_run(), Table()
+    await put_shard(store, PATHS, 3, {3 * WIDTH: raw_vectors(1)[0]})
+    with pytest.raises(RunRefused, match=r"shards 3 changed since .*; validate again"):
+        await load(store, table)
+    assert (await load(store, table, shards="0-2")).to_load == 3
+    await validate(store)
+    assert (await load(store, table)).to_load == 1
 
 
 async def test_a_dry_run_reports_every_refusal_and_writes_nothing() -> None:
     store, table = await a_run(missing=(2,)), Table(used=1_150 * GIB)
     result = await load(store, table, dry_run=True)
     assert (result.to_load, result.missing, table.inserted) == (3, "2", [])
-    incomplete, full = result.refusals
-    assert "incomplete" in incomplete
+    unvalidated, full = result.refusals
+    assert "does not cover every shard" in unvalidated
     assert "from 77.9% to 81.5%, above 80%" in full
 
 
@@ -168,6 +194,7 @@ async def test_papers_of_a_shard_without_text_any_more_are_refused() -> None:
     store, table = await a_run(), Table()
     await load(store, table)
     await put_shard(store, PATHS, 1, {})
+    await validate(store)
     assert "shards 1 have no text" in (await load(store, table, dry_run=True)).refusals[0]
     with pytest.raises(RunRefused, match="shards 1 have no text .* delete those rows"):
         await load(store, table)
@@ -208,6 +235,7 @@ async def test_papers_left_from_an_earlier_version_of_a_shard_fail_the_load() ->
     store, table = await a_run(), Table()
     await load(store, table)
     await put_shard(store, PATHS, 0, {0: raw_vectors(1)[0]})
+    await validate(store)
     with pytest.raises(ShardInvalid, match="1 of the 1 papers of shard 0 and 2 of an earlier"):
         await load(store, table)
 
@@ -242,7 +270,7 @@ def test_a_shard_that_breaks_its_contract_is_refused(tmp_path: Path) -> None:
     table = pq.read_table(source)  # pyright: ignore[reportUnknownMemberType]
     scale = table.schema.get_field_index("scale")
     for changed, message in (
-        (table.replace_schema_metadata({}), "is not of run granite-r2-v1"),
+        (table.replace_schema_metadata({}), "run tag is missing"),
         (table.set_column(scale, "scale", pa.array([1.0, 0.0], pa.float32())), "a scale"),
         (table.drop_columns(["vector_int8"]), "is not a readable"),
     ):

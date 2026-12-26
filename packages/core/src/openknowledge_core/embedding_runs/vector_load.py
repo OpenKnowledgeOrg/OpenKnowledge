@@ -23,7 +23,12 @@ from openknowledge_core.embedding_runs.models import (
     select_shards,
 )
 from openknowledge_core.embedding_runs.ports import PaperVectorTable, RunStore
-from openknowledge_core.embedding_runs.service import RunDocuments, download
+from openknowledge_core.embedding_runs.service import (
+    RunDocuments,
+    ShardState,
+    download,
+    require_validated,
+)
 from openknowledge_core.embedding_runs.shards import write_lookup_rows
 from openknowledge_core.ingestion.exports import retried
 
@@ -54,11 +59,12 @@ class VectorLoad:
     async def load(self, command: LoadVectors) -> LoadVectorsResult:
         """Insert each selected shard the table does not hold yet, in ascending ID order.
 
-        Refuses before the first insert if a shard has no vectors, unless ``allow_incomplete``,
-        if the table holds papers of a shard that has none any more, or if the disk would pass
-        ``max_disk_share``. The disk is checked again before every shard, as other loads and
-        merges use it too, and the load waits there for merges to finish and their old parts to
-        go. A dry run only reports, with what would be refused in ``refusals``.
+        Refuses before the first insert unless a validation of the whole run has passed and the
+        selected shards are still the ones it checked, if the table holds papers of a shard that
+        has none any more, or if the disk would pass ``max_disk_share``. The disk is checked again
+        before every shard, as other loads and merges use it too, and the load waits there for
+        merges to finish and their old parts to go. A dry run only reports, with what would be
+        refused in ``refusals``.
         """
         dim = await self._table.dim()
         if command.config.dim != dim:
@@ -96,7 +102,7 @@ class VectorLoad:
             disk_share_before=disk.used / disk.total,
             disk_share_at_most=(disk.used + needed) / disk.total,
             refusals=(
-                *_incomplete(command, absent, len(selected)),
+                *await self._unvalidated(command, plan.shards, states),
                 *_emptied(emptied),
                 *_too_full(command, disk, rows, needed),
             ),
@@ -117,6 +123,16 @@ class VectorLoad:
             for receipt in receipts:
                 _require_whole(receipt, held.get(receipt.shard, {}))
         return result
+
+    async def _unvalidated(
+        self, command: LoadVectors, shards: int, states: Sequence[ShardState]
+    ) -> tuple[str, ...]:
+        check = partial(require_validated, self._store, command, command.validation, shards, states)
+        try:
+            await retried(check, self._delays)
+        except RunRefused as exc:
+            return (str(exc),)
+        return ()
 
     async def _held(self, command: LoadVectors, shards: range) -> dict[int, dict[int, int]]:
         return await retried(
@@ -186,16 +202,6 @@ def _require_whole(receipt: VectorReceipt, found: dict[int, int]) -> None:
         f"the table holds {found.get(generation, 0)} of the {receipt.rows} papers of shard "
         f"{receipt.shard}"
         + (f" and {others} of an earlier version of it; delete those rows" if others else "")
-    )
-
-
-def _incomplete(command: LoadVectors, absent: tuple[int, ...], selected: int) -> tuple[str, ...]:
-    if not absent or command.allow_incomplete:
-        return ()
-    return (
-        f"the run is incomplete: {len(absent)} of {selected} selected shards have no current "
-        f"vectors ({compact(absent)}). Embed them first, or pass --allow-incomplete to load the "
-        "others; lookups then report the papers of those shards as missing",
     )
 
 

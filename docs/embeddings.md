@@ -221,14 +221,17 @@ reads papers from anywhere in the corpus without downloading their shards.
 
 ```sh
 okp embeddings load-vectors --run granite-r2-v1 --bucket openknowledge-508216-curated --shards all --dry-run
-okp embeddings load-vectors --run granite-r2-v1 --bucket openknowledge-508216-curated --shards all --allow-incomplete
+okp embeddings load-vectors --run granite-r2-v1 --bucket openknowledge-508216-curated --shards all
 ```
 
 - **Resuming:** rerun the same command. Every row carries the GCS generation of its shard, so
   shards that are whole are skipped, and shards that are partial or were embedded again are loaded.
-- **Incomplete runs** are refused, with the missing shards named. `granite-r2-v1` lacks shard 2771;
-  `--allow-incomplete` loads the others, and lookups report the papers of that shard as missing.
-- **Checks:** each shard's papers are counted after its insert and once more at the end.
+- **Validation first:** the load is refused unless `okp embeddings validate --shards all --name all`
+  has passed, also for a load of a few shards, so an incomplete run cannot be loaded.
+  `--validation` takes another report name. A selected shard that was embedded again since then
+  needs a new validation.
+- **Checks:** each download must match its CRC32C and the run's config. Each shard's papers are
+  counted after its insert and once more at the end.
 - **Shards with fewer papers than before:** the load stops until the old rows are deleted, since
   lookups would still return them. See [Removing a shard](#removing-a-shard).
 - **One loader at a time:** the Prefect limit `clickhouse` ensures it. Two loaders would insert the
@@ -237,6 +240,10 @@ okp embeddings load-vectors --run granite-r2-v1 --bucket openknowledge-508216-cu
 - **After a refused or interrupted load** its admission slot stays held, as for
   [every load](deployment.md#deployment-admission). A dry run takes none and reports the same
   refusals, so do one first.
+- **Schedule:** a full load holds the only ClickHouse loader slot for hours. Run it apart from #190,
+  #199, the import nights and the ClickHouse upgrade in Infra #100.
+- **Go-ahead:** the migration, the grants and the load each wait for their own go from the owner of
+  the ClickHouse server.
 - **Grants:** `SELECT, INSERT` on `paper_vectors` and `SELECT` on `system.disks`.
 
 ### Disk use of a load
@@ -246,16 +253,18 @@ same reserve for merges, and waits up to 30 minutes for merges to finish and the
 If that does not help, it stops, and a rerun continues.
 
 ClickHouse keeps the parts that a merge replaced for 8 minutes by default, and they count as used.
-This table keeps them for 30 seconds. The disk has 1,477 GiB, 919 GiB of them used when this was
-written, and 80% is 1,181 GiB:
+This table keeps them for 30 seconds. The disk has 1,477 GiB, and 80% of it is 1,181 GiB. The
+919 GiB were read before #190, so before the load take a new reading once #190 and #199 are done,
+and a dry run, whose `disk_share_at_most` is the figure to compare:
 
 | | GiB | Basis |
 |---|---|---|
-| Used before | 919 | measured on the server |
+| Used before #190 | 919 | measured on the server |
+| Added by #190 | about 13 | estimated |
 | 242.2 million rows at 790 bytes | 178 | calculated; 774 to 778 bytes measured on generated vectors |
 | Merges running at once: 32, ClickHouse's default limit, of 1 GiB each | 32 | calculated |
 | Parts already replaced: 560 MiB/s for 40 s | 22 | calculated |
-| Highest use | 1,151 (77.9%) | calculated |
+| Highest use | about 1,164 (78.8%) | calculated; about 17 GiB below the limit |
 
 - **560 MiB/s** is the most a 1,500 GB `pd-balanced` disk writes, by Google's formula. Merges cannot
   replace parts faster than they write new ones. The 40 s are the 30 s the parts are kept, up to 5 s
