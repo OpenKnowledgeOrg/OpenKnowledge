@@ -94,7 +94,9 @@ token runs out.
 
 `GET /api/v1/session` always answers and calls it `unavailable` in the last case. The log names the
 kind of error, and for a sign-in or a full library the account ID, but never an address, token or
-WorkOS ID.
+WorkOS ID. Find the route template by the response’s `X-Request-ID` (`request_id`). For database
+failures the log includes `sqlstate` and the constraint name (`constraint`) when available, never
+the database message, statement, parameters or key values. Server errors leave `account` empty.
 If WorkOS renews a session but its new access token is unusable, the cookie keeps the new refresh
 token and the next request renews again.
 
@@ -203,8 +205,8 @@ holds the account's ID. A session that is over stores nothing and answers 401 `s
 Deleting an account deletes the feedback linked to it. Entries are deleted after 365 days: at
 every start of the app, then once a day while it runs, and a few with each new entry. This also
 happens while `OK_FEEDBACK` is off. If it fails, the log shows `feedback purge failed`, and the next
-start or day tries again. The app can add and delete entries but not read them, and the logs name
-only the route and the status.
+start or day tries again. The app can add and delete entries but not read them, and the request log
+never includes the entry.
 
 Before migration `00005`, run this once as `postgres` in the database:
 

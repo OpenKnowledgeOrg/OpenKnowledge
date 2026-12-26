@@ -115,6 +115,23 @@ async def test_anyone_sends_feedback_that_the_app_cannot_read_back(
     assert "private" not in caplog.text
 
 
+async def test_rejected_feedback_logs_only_the_constraint_and_code(
+    database: tuple[FastAPI, Database],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app, db = database
+    await db.run("ALTER TABLE feedback.entries ADD CONSTRAINT reject_entry CHECK (false)")
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
+    async with visitor(app) as browser:
+        refused = await browser.post(FEEDBACK, json=ENTRY)
+    assert refused.status_code == 503
+    [event] = [json.loads(r.getMessage()) for r in caplog.records if r.name == logger.name]
+    assert event["route"] == FEEDBACK and event["request_id"] == refused.headers["X-Request-ID"]
+    assert event["sqlstate"] == "23514" and event["constraint"] == "reject_entry"
+    assert "private" not in caplog.text + refused.text
+
+
 async def test_feedback_is_off_by_default() -> None:
     async with visitor(create_app()) as browser:
         assert (await browser.get("/api/v1/session")).json()["feedback"] is False

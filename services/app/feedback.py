@@ -2,9 +2,10 @@
 
 import asyncio
 from collections.abc import AsyncGenerator
+from contextvars import ContextVar
 
 from fastapi import APIRouter, Depends, Request
-from feedback_kit import Store, router
+from feedback_kit import Entry, Store, router
 
 from services.app.ingress import identify, require_origin
 from services.app.limits import FEEDBACK, Limiter
@@ -12,11 +13,23 @@ from services.app.settings import Settings
 from services.app.user.library import unmigrated
 from services.app.user.sessions import Sessions
 from services.http import Problem
-from services.observability import logger
+from services.observability import logger, record_error
 
 # The name the Web sends. Entries of other apps are refused.
 APP = "openknowledge"
 PURGE_SECONDS = 24 * 3600
+
+_request = ContextVar[Request]("feedback_request")
+
+
+class FeedbackStore(Store):
+    async def add(self, entry: Entry) -> bool:
+        # The kit catches the failure and returns a 503 itself.
+        try:
+            return await super().add(entry)
+        except Exception as error:
+            record_error(_request.get(), error)
+            raise
 
 
 async def purge(store: Store) -> None:
@@ -40,7 +53,11 @@ def routes(config: Settings, sessions: Sessions, store: Store, limiter: Limiter)
             raise Problem(404, "not_found")
         require_origin(request, config)
         async with limiter.hold(identify(request, config), FEEDBACK):
-            yield
+            token = _request.set(request)
+            try:
+                yield
+            finally:
+                _request.reset(token)
 
     # Only for a person who ticks that we may contact them: the check of every account route, with
     # its own place and time, before the entry waits for the database.
