@@ -231,6 +231,8 @@ class LoginRequest(BaseModel):
     invitation_token: str | None = Field(default=None, min_length=1, max_length=512, repr=False)
     # Stay signed in after the browser closes.
     remember: bool = False
+    # Come back to the library instead of the home page.
+    library: bool = False
 
 
 class LogoutResponse(BaseModel):

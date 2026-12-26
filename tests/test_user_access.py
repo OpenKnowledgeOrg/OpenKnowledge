@@ -116,7 +116,9 @@ async def test_explicit_dev_login(monkeypatch: pytest.MonkeyPatch) -> None:
             {"Sec-Fetch-Site": "cross-site"},
         ):
             assert (await c.get(LOGIN, headers={**browser, **headers})).status_code == 403
-        assert (await c.get(LOGIN, headers=browser)).status_code == 303
+        for query, target in (("?library=true", "/library/"), ("", "/")):
+            login = await c.get(LOGIN + query, headers=browser)
+            assert (login.status_code, login.headers["location"]) == (303, target)
         session = (await c.get(SESSION)).json()
         assert session["authenticated"] and session["mode"] == "dev"
         # Authorized, but no search is configured.
@@ -729,6 +731,24 @@ async def test_only_a_remembered_session_outlives_the_browser(
         assert renewed == pytest.approx(13 * day, abs=60)
     else:
         assert first is None and renewed is None
+
+
+@pytest.mark.parametrize(
+    ("query", "status", "target"),
+    [
+        ("?library=true", 303, "/library/"),
+        ("?library=false", 303, "/"),
+        # An address is not a choice.
+        ("?library=https://other.example/", 400, None),
+    ],
+)
+async def test_a_sign_in_can_only_come_back_to_the_home_page_or_the_library(
+    hosted: Hosted, query: str, status: int, target: str | None
+) -> None:
+    started = await hosted.browser.get(LOGIN + query)
+    assert started.status_code == status
+    if target:
+        assert await hosted.finish(await hosted.start(LOGIN + query)) == target
 
 
 async def test_a_person_deleted_at_workos_is_signed_out(hosted: Hosted) -> None:
