@@ -147,8 +147,9 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
             if temporary(request, sid, cipher):
                 raise Problem(409, "zotero_connected")
             attempt = uuid4()
-            await store.start(attempt)
-            tokens = await client.exchange(config)
+            async with limiter.hold(grant.subject, ZOTERO):
+                await store.start(attempt)
+                tokens = await client.exchange(config)
             if tokens.get("oauth_callback_confirmed", "true") != "true":
                 raise Problem(502, "zotero_bad_response")
             data = Attempt(
@@ -221,39 +222,42 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
                 or not attempt.verifier
             ):
                 raise Problem(409, "zotero_expired")
-            await store.consume(attempt.id)
-            try:
-                tokens = await client.exchange(
-                    config, attempt.token, attempt.secret, attempt.verifier
-                )
-            except (
-                TimeoutError,
-                httpx.HTTPError,
-                ValueError,
-                Problem,
-                asyncio.CancelledError,
-            ) as error:
-                if isinstance(error, Problem) and error.status < 500:
+            async with limiter.hold(grant.subject, ZOTERO):
+                await store.consume(attempt.id)
+                try:
+                    tokens = await client.exchange(
+                        config, attempt.token, attempt.secret, attempt.verifier
+                    )
+                except (
+                    TimeoutError,
+                    httpx.HTTPError,
+                    ValueError,
+                    Problem,
+                    asyncio.CancelledError,
+                ) as error:
+                    if isinstance(error, Problem) and error.status < 500:
+                        raise
+                    raise Problem(502, "zotero_key_may_remain") from None
+                key = tokens["oauth_token_secret"]
+                try:
+                    credentials = Credentials(
+                        user=int(tokens.get("userID", "")), key=SecretStr(key)
+                    )
+                    client.credentials = credentials
+                    username = await client.check()
+                    await store.finish(credentials if attempt.stay_connected else None, client.wait)
+                    if not attempt.stay_connected:
+                        Temporary(
+                            sid=sid,
+                            generation=store.lease,
+                            user=credentials.user,
+                            key=credentials.key.get_secret_value(),
+                        ).keep(response, cipher)
+                except (Exception, asyncio.CancelledError) as error:
+                    if not await revoke(client, key):
+                        wait = error.retry_after if isinstance(error, Problem) else None
+                        raise Problem(502, "zotero_key_may_remain", retry_after=wait) from None
                     raise
-                raise Problem(502, "zotero_key_may_remain") from None
-            key = tokens["oauth_token_secret"]
-            try:
-                credentials = Credentials(user=int(tokens.get("userID", "")), key=SecretStr(key))
-                client.credentials = credentials
-                username = await client.check()
-                await store.finish(credentials if attempt.stay_connected else None, client.wait)
-                if not attempt.stay_connected:
-                    Temporary(
-                        sid=sid,
-                        generation=store.lease,
-                        user=credentials.user,
-                        key=credentials.key.get_secret_value(),
-                    ).keep(response, cipher)
-            except (Exception, asyncio.CancelledError) as error:
-                if not await revoke(client, key):
-                    wait = error.retry_after if isinstance(error, Problem) else None
-                    raise Problem(502, "zotero_key_may_remain", retry_after=wait) from None
-                raise
             sessions.cookies.clear(response, _COOKIE)
             return Connection(
                 connection=store.lease,
@@ -267,19 +271,21 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
     @router.post("/disconnect")
     async def disconnect(request: Request, response: Response) -> Disconnected:
         async with remote() as client:
-            store, _ = await checked(request)
+            store, grant = await checked(request)
             body = await read_body(request, limit=1024)
             try:
                 connection = Ending.model_validate_json(body).connection if body else None
             except ValidationError:
                 raise Problem(422, "invalid_parameter") from None
-            client.credentials = await store.disconnect(connection)
-            if connection is None or (store.temp and store.temp.generation == connection):
-                sessions.cookies.clear(response, TEMP)
-                sessions.cookies.clear(response, _COOKIE)
-            revoked = client.credentials is not None and await revoke(
-                client, client.credentials.key.get_secret_value()
-            )
+            # First, because a refusal must leave the connection as it is, to be ended later.
+            async with limiter.hold(grant.subject, ZOTERO):
+                client.credentials = await store.disconnect(connection)
+                if connection is None or (store.temp and store.temp.generation == connection):
+                    sessions.cookies.clear(response, TEMP)
+                    sessions.cookies.clear(response, _COOKIE)
+                revoked = client.credentials is not None and await revoke(
+                    client, client.credentials.key.get_secret_value()
+                )
             return Disconnected(revoked=revoked, remaining=store.remaining)
 
     @router.get("/collections")

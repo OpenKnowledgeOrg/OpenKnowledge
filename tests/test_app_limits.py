@@ -22,6 +22,7 @@ from services.app.limits import (
     SEARCH_BODY,
     SIGN_INS,
     SIGN_OUT,
+    ZOTERO,
     Limiter,
     Rate,
     Work,
@@ -67,14 +68,14 @@ def test_policies() -> None:
     assert [
         (p.slots, p.slots_per_client, p.waiting, p.waiting_per_client)
         for p in (SEARCH, DETAIL, SEARCH_BODY)
-    ] == [(3, 2, 8, 6), (1, 1, 16, 6), (12, 4, 16, 6)]
+    ] == [(3, 2, 5, 5), (1, 1, 16, 6), (12, 4, 16, 6)]
     # Of the 40 requests of an instance.
     assert sum(p.slots + p.waiting for p in (CHECKS, RENEWALS, SIGN_INS)) == 30
     # Every place of an instance, which takes 100 requests at once.
     places = (
         *(SEARCH, DETAIL, SEARCH_BODY, CHECKS, RENEWALS, SIGN_INS),
         # Building an export happens in the place of its download.
-        *(LIBRARY, LIBRARY_READS, DOWNLOADS, FEEDBACK),
+        *(LIBRARY, LIBRARY_READS, DOWNLOADS, ZOTERO, FEEDBACK),
     )
     # A resolve request runs in a search place, so only the one waiting for it comes on top.
     assert sum(p.slots + p.waiting for p in places) + RESOLVING.waiting == 100
@@ -140,13 +141,14 @@ async def test_running_client_survives_a_flood_of_addresses() -> None:
 async def test_slots_are_shared_in_turn_and_never_leak() -> None:
     start, served, finish = requests(SEARCH)
     async with asyncio.timeout(1):
-        greedy = start(*(f"a{n}" for n in range(9)))
+        greedy = start(*(f"a{n}" for n in range(8)))
         await turn()
-        # Two run, six wait, the ninth is refused at once.
-        assert served == ["a0", "a1"] and isinstance(greedy[8].exception(), RateLimited)
+        # Two run, five wait, the eighth is refused at once.
+        assert served == ["a0", "a1"] and isinstance(greedy[7].exception(), RateLimited)
         others = start("b0", "b1", "c0")
         await turn()
-        assert served[2:] == ["b0"]
+        # The queue was full, so b1 and c0 took the places of a6 and a5.
+        assert served[2:] == ["b0"] and [t.done() for t in greedy[2:]] == [False] * 3 + [True] * 3
         finish["a0"].set()
         await turn()
         assert served[3:] == ["b1"]
@@ -161,12 +163,14 @@ async def test_slots_are_shared_in_turn_and_never_leak() -> None:
         finish["a1"].set()
         await turn()
         assert greedy[3].cancelled() and served[6:] == ["a4"]
-        # a5 leaves while it still waits, so the next slot goes to a6.
-        greedy[5].cancel()
+        # a8 leaves while it still waits, so the next slot goes to a9.
+        greedy += start("a8", "a9")
+        await turn()
+        greedy[8].cancel()
         await turn()
         finish["a2"].set()
         await turn()
-        assert greedy[5].cancelled() and served[7:] == ["a6"]
+        assert greedy[8].cancelled() and served[7:] == ["a9"]
         for task in (*greedy, *others):
             task.cancel()
         await asyncio.gather(*greedy, *others, return_exceptions=True)

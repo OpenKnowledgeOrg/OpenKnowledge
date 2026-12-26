@@ -269,18 +269,23 @@ queue, which only limits at the public edge can prevent.
 Receiving a search body has its own slots, so slow senders never take search slots. Cloudflare
 documents only the `Full` mode of [Request Body Buffering](https://developers.cloudflare.com/rules/configuration-rules/settings/#request-body-buffering)
 as holding a request back until its body is complete, and that is not the default. Searches, paper
-pages and matching references together run or wait with at most 26 requests per client, 45 for two
-clients and 57 in total. With at most 30 account requests, 6 library bodies, 3 exports and 4 for
-feedback that makes 100, the Cloud Run concurrency. Not counted are the first part of a sign-out,
-which writes to Postgres, a request in the moment between two of its places, such as a library
-change whose body has arrived and that now asks for the place of its check, and a download cut off
-while its client stops reading. Requests beyond the places are answered at once.
+pages and matching references together run or wait with at most 25 requests per client, 42 for two
+clients and 54 in total. With at most 30 account requests, 6 library bodies, 3 exports, 3 for Zotero
+and 4 for feedback that makes 100, the Cloud Run concurrency. Not counted are two parts of a
+sign-out, which write to Postgres and end a temporary Zotero key, a request in the moment between two
+of its places, such as a library change whose body has arrived and that now asks for the place of its
+check, and a download cut off while its client stops reading. Requests beyond the places are answered
+at once.
+
+Connecting to Zotero, disconnecting, reading collections and sending each hold a Zotero place while
+they call it: one per person, three in all, and none waits. A refusal is `429 rate_limited` and
+changes nothing, so the same request can be repeated.
 
 Account requests have places of their own, separate for each thing they wait for, so a WorkOS that
 hangs or a flood of callbacks does not take the places of people whose access token is still valid.
 A new instance is the exception: it needs the signing keys from WorkOS before its first check. A
 request uses one kind of place at a time, and together they never take more than 30 places of the
-instance, apart from logouts that are writing to Postgres. A library request reads and writes
+instance, apart from the two parts of a logout named above. A library request reads and writes
 Postgres in the place of its check. Saving a paper looks it up first in the place of a paper page,
 and a body is received in places of its own, so a slow sender holds no check: 4 for changes, 2 of
 them running, and 2 running for filters and the question which results are saved, which never wait.

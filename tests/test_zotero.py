@@ -49,6 +49,8 @@ class Fake:
         self.check_status = 200
         self.backoff = 0
         self.slow = False
+        # A call to this path waits like a write, until ready.
+        self.gate = ""
         self.posted = asyncio.Event()
         self.ready = asyncio.Event()
         self.ready.set()
@@ -62,6 +64,9 @@ class Fake:
     async def answer(self, r: httpx.Request) -> httpx.Response:
         assert all(key not in str(r.url) for key in self.keys)
         path = r.url.path
+        if path == self.gate:
+            self.posted.set()
+            await self.ready.wait()
         if r.url.host == "www.zotero.org":
             form = parse_qs(r.content.decode())
             assert form["oauth_signature"] and form["oauth_consumer_key"] == ["test-client"]
@@ -151,6 +156,54 @@ async def connect(
     callback = await c.get(Z + "callback?oauth_token=temp&oauth_verifier=verified&stay_connected=1")
     assert callback.headers["location"] == "/library/?zotero=finish"
     return await c.post(Z + "finish")
+
+
+@pytest.mark.parametrize(
+    ("route", "gate", "body"),
+    [
+        ("start", "/oauth/request", {}),
+        ("finish", "/oauth/access", None),
+        ("disconnect", "/keys/current", {"connection": None}),
+    ],
+)
+async def test_one_request_per_person_waits_for_zotero(
+    hosted: Hosted, fake: Fake, route: str, gate: str, body: dict[str, None] | None
+) -> None:
+    c = hosted.browser
+    if route == "finish":
+        assert (await c.post(Z + "start", json={})).is_success
+        await c.get(Z + "callback?oauth_token=temp&oauth_verifier=verified")
+    elif route == "disconnect":
+        assert (await connect(c)).is_success
+    fake.gate = gate
+    fake.ready.clear()
+    async with asyncio.timeout(10):
+        first = asyncio.create_task(c.post(Z + route, json=body))
+        await fake.posted.wait()
+        fake.gate = ""
+        second = await c.post(Z + route, json=body)
+        assert second.status_code == 429 and second.json()["code"] == "rate_limited"
+        async with person(hosted, "user_other") as other:
+            assert (await connect(other)).is_success
+            assert (await other.post(Z + "disconnect")).json()["revoked"]
+        fake.ready.set()
+        assert (await first).is_success
+
+
+async def test_sign_out_ends_the_key_during_a_batch(hosted: Hosted, fake: Fake) -> None:
+    c = hosted.browser
+    assert (await connect(c)).is_success
+    fake.ready.clear()
+    async with asyncio.timeout(10):
+        batch = asyncio.create_task(c.post(BATCH, json={"user": 42}))
+        await fake.posted.wait()
+        # Refused before anything changed, so the key can still be ended.
+        assert (await c.post(Z + "disconnect")).status_code == 429
+        assert TEMP in c.cookies and not fake.revoked
+        assert (await c.post(access.LOGOUT)).is_success
+        assert fake.key in fake.revoked and TEMP not in c.cookies
+        fake.ready.set()
+        assert (await batch).is_success
 
 
 @pytest.mark.parametrize("failure", ["signed_out", "other_account", "server"])
