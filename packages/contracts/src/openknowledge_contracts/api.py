@@ -153,7 +153,7 @@ class Paper(BaseModel):
         elif self.author_ids is not None and (
             self.authors is None or len(self.author_ids) != len(self.authors)
         ):
-            raise ValueError("author IDs must match names")
+            self.author_ids = None
         return self
 
 
