@@ -79,7 +79,7 @@ class Database:
             user=RUNTIME,
             database="ok_graph_test",
             ssl=False,
-            password="",
+            password="private-password",
             **{"host": socket_directory(), **options},
         )
 

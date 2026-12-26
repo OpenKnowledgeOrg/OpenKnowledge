@@ -31,6 +31,7 @@ from services.app.user.database import CloudSQL, Connect, pool
 from services.app.user.identity import Account, Grant
 from services.app.user.workos import WorkOS
 from services.http import Problem, RateLimited
+from services.observability import record_error
 
 # For everything one request needs from WorkOS and Postgres.
 _CHECK_SECONDS = 6
@@ -53,7 +54,7 @@ def _failure_logged(request: Request) -> Generator[None]:
         yield
     except Exception as error:
         if not hasattr(request.state, "trouble"):
-            request.state.trouble = type(error).__name__
+            record_error(request, error)
 
 
 @dataclass(frozen=True)
@@ -122,12 +123,12 @@ class Sessions:
             async with asyncio.timeout(_CHECK_SECONDS), self._limiter.hold(client, places):
                 yield
         except Exception as error:
-            cause = type(error).__name__
             if isinstance(error, Problem):
                 if error.status not in (429, 503):
                     raise
-                cause = error.code
-            request.state.trouble = cause
+                request.state.trouble = error.code
+            else:
+                record_error(request, error)
             raise Problem(503, "accounts_unavailable") from None
 
     @asynccontextmanager
