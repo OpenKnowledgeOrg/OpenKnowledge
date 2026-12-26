@@ -16,9 +16,13 @@ from click.testing import CliRunner
 from pydantic import HttpUrl, SecretStr
 
 from openknowledge_adapters import clickhouse, gcs
-from openknowledge_core.embedding_runs import ClickHouseVectorLookup, EmbeddingBatch, RunPaths
+from openknowledge_core.embedding_runs import (
+    ClickHouseVectorLookup,
+    EmbeddingBatch,
+    RunPaths,
+    vector_load,
+)
 from openknowledge_core.embedding_runs.shards import l2_normalize, write_lookup_rows
-from openknowledge_core.embedding_runs.vector_load import MERGE_HEADROOM
 from openknowledge_pipelines import cli
 from tests import test_load_e2e as load_e2e
 from tests.clickhouse_local import MIGRATIONS
@@ -47,7 +51,7 @@ def test_the_merge_headroom_follows_from_the_tables_own_limits() -> None:
     # What the 1,500 GB pd-balanced disk can write until replaced parts are found and removed.
     stay = int(settings["old_parts_lifetime"]) + int(settings["max_cleanup_delay_period"]) + 5
     replaced = 560 * 2**20 * stay
-    assert merging + replaced <= MERGE_HEADROOM <= merging + replaced + 2**30
+    assert merging + replaced <= vector_load.MERGE_HEADROOM <= merging + replaced + 2**30
 
 
 def papers(shard: int, *, seed: int | None = None) -> dict[int, Vectors]:
@@ -112,7 +116,10 @@ def run_of_five(
 
 
 @pytest.fixture
-def okp(ports: dict[str, str]) -> Callable[..., tuple[int, str]]:
+def okp(ports: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> Callable[..., tuple[int, str]]:
+    # Sized for the production table; on a CI runner's disk it alone would pass the limit.
+    monkeypatch.setattr(vector_load, "MERGE_HEADROOM", 0)
+
     def call(*args: str) -> tuple[int, str]:
         command = ["embeddings", "load-vectors", "--run", CONFIG.run, "--bucket", PATHS.bucket]
         env = {
