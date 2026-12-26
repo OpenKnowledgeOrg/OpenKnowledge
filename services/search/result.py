@@ -292,6 +292,8 @@ class Reply(BaseModel):
             not isinstance(summary, Summary)
             or self.hits.total.relation != "eq"
             or self.hits.total.value != page.paper_count
+            or not self.hits.hits
+            or self.hits.hits[0].index != page.meta.snapshot
         ):
             raise Problem(503, "upstream_unavailable")
         page.years = [AuthorYear(year=int(b.key), count=b.doc_count) for b in summary.years.buckets]

@@ -223,7 +223,7 @@ def routes(config: Settings) -> APIRouter:
                     request.state.deadline - _FALLBACK_SECONDS, loop.time() + _SUMMARY_SECONDS
                 )
                 try:
-                    body = author_summary(author_id, page.meta.snapshot)
+                    body = author_summary(author_id)
                     summary = await send(body, auth, deadline)
                     summary.add_summary(page)
                 except Problem as error:

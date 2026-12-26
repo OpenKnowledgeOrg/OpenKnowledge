@@ -230,7 +230,7 @@ async def test_public_author_page(monkeypatch: pytest.MonkeyPatch) -> None:
     async def read(request: Request) -> JSONResponse:
         nonlocal summary_requests
         body = await request.json()
-        if body["size"] == 0:
+        if "citations" in body["aggs"]:
             summary_requests += 1
             return JSONResponse({}, 503)
         source = {

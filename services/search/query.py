@@ -396,14 +396,7 @@ def author_query(author_id: str, query: AuthorRequest) -> dict[str, JsonValue]:
         "size": 5,
         "sort": [{"citationcount": {"order": "desc", "missing": "_last"}}, {"corpusid": "asc"}],
         "_source": False,
-        "script_fields": {
-            "paper": {
-                "script": {
-                    "source": _PROJECT,
-                    "params": {"author_id": author_id, "name_only": True},
-                }
-            }
-        },
+        "script_fields": _name_fields(author_id),
     }
     return {
         "query": {"bool": {"filter": {"term": {"authors.authorId": author_id}}}},
@@ -416,17 +409,19 @@ def author_query(author_id: str, query: AuthorRequest) -> dict[str, JsonValue]:
     }
 
 
-def author_summary(author_id: str, snapshot: str) -> dict[str, JsonValue]:
+def _name_fields(author_id: str) -> JsonValue:
+    params: dict[str, JsonValue] = {"author_id": author_id, "name_only": True}
+    return {"paper": {"script": {"source": _PROJECT, "params": params}}}
+
+
+def author_summary(author_id: str) -> dict[str, JsonValue]:
     return {
-        "query": {
-            "bool": {
-                "filter": [
-                    {"term": {"authors.authorId": author_id}},
-                    {"term": {"_index": snapshot}},
-                ]
-            }
-        },
-        "size": 0,
+        "query": {"bool": {"filter": {"term": {"authors.authorId": author_id}}}},
+        # OpenSearch 3.9 can flag size zero as terminated_early. One small hit also
+        # tells us whether the papers alias changed between the two requests.
+        "size": 1,
+        "_source": False,
+        "script_fields": _name_fields(author_id),
         "track_total_hits": True,
         "aggs": {
             "citations": {"sum": {"field": "citationcount"}},
