@@ -1,7 +1,9 @@
 """Sign-in, sessions and accounts, with a fake WorkOS and a real Postgres."""
 
 import asyncio
+import json
 import os
+import re
 import secrets
 import threading
 from collections.abc import AsyncIterator
@@ -31,6 +33,7 @@ from services.app.main import create_app
 from services.app.settings import Settings
 from services.app.user.database import CloudSQL, pool
 from services.app.user.identity import Grant
+from services.http import api
 from services.observability import logger
 from tests.accounts import (
     CLIENT,
@@ -115,7 +118,9 @@ async def test_explicit_dev_login(monkeypatch: pytest.MonkeyPatch) -> None:
             {"Sec-Fetch-Site": "cross-site"},
         ):
             assert (await c.get(LOGIN, headers={**browser, **headers})).status_code == 403
-        assert (await c.get(LOGIN, headers=browser)).status_code == 303
+        for query, target in (("?library=true", "/library/"), ("", "/")):
+            login = await c.get(LOGIN + query, headers=browser)
+            assert (login.status_code, login.headers["location"]) == (303, target)
         session = (await c.get(SESSION)).json()
         assert session["authenticated"] and session["mode"] == "dev"
         # Authorized, but no search is configured.
@@ -180,9 +185,9 @@ class Hosted:
     workos: FakeWorkOS
     database: Database
 
-    async def start(self) -> dict[str, str]:
+    async def start(self, login: str = LOGIN) -> dict[str, str]:
         """Go to WorkOS and sign in there. Return what the callback then gets."""
-        response = await self.browser.get(LOGIN)
+        response = await self.browser.get(login)
         query = parse_qs(urlsplit(response.headers["location"]).query)
         return {
             "code": self.workos.sign_in(query["code_challenge"][0]),
@@ -246,6 +251,7 @@ async def test_a_person_signs_in_and_out(
     assert await hosted.session() == dict(
         mode="workos",
         public_search=False,
+        feedback=False,
         authenticated=False,
         account="anonymous",
         introduction=False,
@@ -483,22 +489,83 @@ async def test_a_token_that_is_not_for_this_person_and_app_is_refused(
     assert await hosted.database.run("SELECT 1 FROM app.accounts") == []
 
 
+async def test_a_sign_in_needs_a_verified_address(hosted: Hosted) -> None:
+    hosted.workos.email_verified = False
+    assert await hosted.sign_in() == "/?sign_in=retry"
+    assert SESSION_COOKIE not in hosted.browser.cookies
+    assert await hosted.database.run("SELECT 1 FROM app.accounts") == []
+
+
+async def test_a_token_that_is_valid_for_too_long_is_an_outage(hosted: Hosted) -> None:
+    workos = hosted.workos
+    workos.lifetime = 3600
+    assert await hosted.sign_in() == "/?sign_in=unavailable"
+    assert SESSION_COOKIE not in hosted.browser.cookies
+    assert await hosted.database.run("SELECT 1 FROM app.accounts") == []
+    # The same after a renewal. The session goes on once the setting is right again.
+    workos.lifetime = 0
+    await hosted.sign_in()
+    for lifetime, status in ((3600, 503), (300, 404)):
+        workos.lifetime = lifetime
+        assert (await hosted.browser.get(PAPER)).status_code == status
+
+
 async def test_a_session_too_large_for_a_cookie_is_an_outage(hosted: Hosted) -> None:
     hosted.workos.claims = {"extra": "x" * 3000}
     assert await hosted.sign_in() == "/?sign_in=unavailable"
     assert SESSION_COOKIE not in hosted.browser.cookies
 
 
+async def test_deadlock_is_logged_under_the_clients_reference(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    app = api("test")
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
+    engine = connect()
+    ready = asyncio.Barrier(2)
+
+    @app.get("/lock/{first}")
+    async def lock(first: int) -> None:
+        async with engine.begin() as connection:
+            await connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": first})
+            await ready.wait()
+            await connection.execute(
+                text("SELECT pg_advisory_xact_lock(:key), 'private-statement'"), {"key": 3 - first}
+            )
+
+    try:
+        async with client(app) as browser, asyncio.timeout(10):
+            answers = await asyncio.gather(browser.get("/lock/1"), browser.get("/lock/2"))
+    finally:
+        await engine.dispose()
+    assert sorted(r.status_code for r in answers) == [200, 500]
+    [failed] = [r for r in answers if r.status_code == 500]
+    [event] = [json.loads(r.getMessage()) for r in caplog.records if r.levelname == "ERROR"]
+    assert event["request_id"] == failed.headers["X-Request-ID"] == failed.json()["request_id"]
+    assert event["route"] == "/lock/{first}" and event["sqlstate"] == "40P01"
+    assert "private-statement" not in caplog.text + failed.text
+
+
 async def test_without_the_database_nobody_gets_in_or_loses_the_session(
-    hosted: Hosted, monkeypatch: pytest.MonkeyPatch
+    hosted: Hosted, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     browser = hosted.browser
     await hosted.sign_in()
     session = browser.cookies[SESSION_COOKIE]
     csrf = await hosted.csrf()
     await hosted.database.reachable(False)
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
     refused = await browser.get(PAPER)
     assert refused.status_code == 503 and refused.json()["code"] == "accounts_unavailable"
+    event = json.loads(caplog.messages[-1])
+    assert (
+        event["sqlstate"] == "28000"
+        and event["exception"] == "InvalidAuthorizationSpecificationError"
+    )
+    assert all(
+        value not in caplog.text + refused.text
+        for value in (RUNTIME, "postgresql", "private-password")
+    )
     state = await hosted.session()
     assert state["account"] == "unavailable" and state["authenticated"]
     assert (await browser.post(INTRODUCTION, headers=csrf)).status_code == 503
@@ -617,6 +684,11 @@ async def test_the_app_has_only_its_rights_in_the_database(hosted: Hosted) -> No
             "INSERT INTO app.ended_sessions (issuer, sid) VALUES ('i', 's')",
             "DELETE FROM app.ended_sessions",
             "TRUNCATE app.accounts",
+            "UPDATE app.saved_papers SET citation = '{}', saved_at = now()",
+            "UPDATE app.library_folders SET account_id = gen_random_uuid()",
+            "UPDATE app.folder_papers SET paper_id = '1'",
+            "UPDATE app.saved_searches SET request = '{}'",
+            "TRUNCATE app.saved_papers",
             "CREATE TABLE app.shadow (id int)",
             "SET ROLE app_owner",
         ):
@@ -670,6 +742,58 @@ async def test_renewal_keeps_the_session(hosted: Hosted) -> None:
     assert SESSION_COOKIE not in browser.cookies
 
 
+@pytest.mark.parametrize(
+    ("login", "site", "remember"),
+    [
+        (LOGIN, "same-origin", False),
+        (f"{LOGIN}?remember=true", "same-origin", True),
+        # A link on another site cannot choose this for somebody.
+        (f"{LOGIN}?remember=true", "cross-site", False),
+    ],
+)
+async def test_only_a_remembered_session_outlives_the_browser(
+    hosted: Hosted, monkeypatch: pytest.MonkeyPatch, login: str, site: str, remember: bool
+) -> None:
+    def lifetime(response: httpx.Response) -> int | None:
+        cookies = response.headers.get_list("set-cookie")
+        [kept] = [cookie for cookie in cookies if cookie.startswith(SESSION_COOKIE)]
+        assert "expires=" not in kept.lower()
+        age = re.search(r"Max-Age=(\d+)", kept)
+        return int(age[1]) if age else None
+
+    # Every request has to renew this session.
+    hosted.workos.lifetime = 0
+    hosted.browser.headers["sec-fetch-site"] = site
+    params = await hosted.start(login)
+    first = lifetime(await hosted.browser.get(CALLBACK, params=params))
+    day = 24 * 3600
+    monkeypatch.setattr("services.app.user.cookies.time", lambda: time() + day)
+    renewed = lifetime(await hosted.browser.get(PAPER))
+    if remember:
+        assert first == pytest.approx(14 * day, abs=60)
+        assert renewed == pytest.approx(13 * day, abs=60)
+    else:
+        assert first is None and renewed is None
+
+
+@pytest.mark.parametrize(
+    ("query", "status", "target"),
+    [
+        ("?library=true", 303, "/library/"),
+        ("?library=false", 303, "/"),
+        # An address is not a choice.
+        ("?library=https://other.example/", 400, None),
+    ],
+)
+async def test_a_sign_in_can_only_come_back_to_the_home_page_or_the_library(
+    hosted: Hosted, query: str, status: int, target: str | None
+) -> None:
+    started = await hosted.browser.get(LOGIN + query)
+    assert started.status_code == status
+    if target:
+        assert await hosted.finish(await hosted.start(LOGIN + query)) == target
+
+
 async def test_a_person_deleted_at_workos_is_signed_out(hosted: Hosted) -> None:
     browser, workos = hosted.browser, hosted.workos
     workos.lifetime = 0
@@ -690,9 +814,32 @@ async def test_a_person_deleted_at_workos_is_signed_out(hosted: Hosted) -> None:
     assert workos.calls == ["authenticate"] * 2
 
 
-async def test_a_session_without_an_account_row_is_signed_out(hosted: Hosted) -> None:
+async def test_an_operator_can_only_delete_accounts(hosted: Hosted) -> None:
     await hosted.sign_in()
-    await hosted.database.run("DELETE FROM app.accounts")
+    engine = connect()
+
+    async def operate(sql: str) -> int:
+        async with engine.begin() as connection:
+            await connection.execute(text("SET LOCAL ROLE app_operator"))
+            return (await connection.execute(text(sql))).rowcount
+
+    try:
+        for sql in (
+            "TABLE app.accounts",
+            "UPDATE app.accounts SET subject = 'user_Other'",
+            "INSERT INTO app.accounts (issuer, subject) VALUES ('i', 's')",
+            "TRUNCATE app.accounts",
+            "TABLE app.ended_sessions",
+            "DELETE FROM app.ended_sessions",
+            "SELECT app.end_session('i', 's')",
+            "CREATE TABLE app.shadow (id int)",
+        ):
+            with pytest.raises(DBAPIError, match="permission denied"):
+                await operate(sql)
+        assert await operate("DELETE FROM app.accounts WHERE subject = 'user_Invited'") == 1
+    finally:
+        await engine.dispose()
+    # The token is still valid.
     assert (await hosted.browser.get(PAPER)).status_code == 401
     assert SESSION_COOKIE not in hosted.browser.cookies
 
@@ -770,8 +917,11 @@ async def test_waiting_for_workos_stops_neither_signed_in_people_nor_search(
             ]
         else:
             flood = [browser.get(SESSION, headers=expired(f"user_{n}", n)) for n in range(40)]
-        waiting = [asyncio.create_task(request) for request in flood]
-        _, held = await asyncio.wait(waiting, timeout=0.5)
+        held = {asyncio.create_task(request) for request in flood}
+        # Until all others are refused, however slow the machine is.
+        async with asyncio.timeout(places.wait_seconds):
+            while len(held) > places.slots + places.waiting:
+                _, held = await asyncio.wait(held, return_when=asyncio.FIRST_COMPLETED)
         assert len(held) == places.slots + places.waiting
         async with asyncio.timeout(1):
             # Several tabs, whose token is still valid.
@@ -807,7 +957,12 @@ async def test_one_person_with_many_sessions_keeps_nobody_out(hosted: Hosted) ->
         return asyncio.create_task(browser.get(SESSION, headers=expired(subject, session)))
 
     greedy = [check("user_Greedy", n) for n in range(16)]
-    refused, held = await asyncio.wait(greedy, timeout=0.5)
+    held = set(greedy)
+    # Until all others are refused, however slow the machine is.
+    async with asyncio.timeout(RENEWALS.wait_seconds):
+        while len(held) > RENEWALS.slots + RENEWALS.waiting:
+            _, held = await asyncio.wait(held, return_when=asyncio.FIRST_COMPLETED)
+    refused = set(greedy) - held
     answers = [task.result().json() for task in refused]
     assert {answer["account"] for answer in answers} == {"unavailable"}
     # A sign-out that gets no place for WorkOS still ends the session here.
@@ -820,7 +975,9 @@ async def test_one_person_with_many_sessions_keeps_nobody_out(hosted: Hosted) ->
     assert ended == [(f"session_{n}",)] and "revoke" not in workos.calls
     # Somebody else takes the place of the greedy person's newest request.
     other = check("user_Other", 99)
-    done, _ = await asyncio.wait([other, *held], timeout=0.5)
+    done, _ = await asyncio.wait(
+        [other, *held], timeout=RENEWALS.wait_seconds, return_when=asyncio.FIRST_COMPLETED
+    )
     assert len(done) == 1 and other not in done
     workos.trouble["authenticate"] = httpx.Response(500)
     workos.reachable.set()

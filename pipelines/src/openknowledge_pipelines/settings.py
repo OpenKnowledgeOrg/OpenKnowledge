@@ -84,8 +84,8 @@ class DetectBatchSettings(CommonSettings):
     """A subnet with NAT: tasks run without external IPs."""
     detect_batch_image_repository: str
     """The pipelines image's repository; each job names its digest."""
-    detect_batch_machine_type: DetectMachineType = "n2-highmem-16"
-    """128 GB RAM default for full-corpus DuckDB detection; restricted to approved highmem types."""
+    detect_batch_machine_type: DetectMachineType | None = None
+    """Override the machine selected by detection mode."""
     detect_batch_provisioning_model: Literal["SPOT", "STANDARD"] = "SPOT"
     detect_batch_max_run_seconds: PositiveInt = 12 * 60 * 60
     detect_batch_max_retries: int = Field(3, ge=0, le=10)
@@ -222,3 +222,12 @@ class ScheduleSettings(CommonSettings):
     sync_schedule_enabled: bool = False
     openalex_check_schedule_enabled: bool = False
     """Each check downloads about 800 GB and reindexes every paper when a release is new."""
+
+
+class CitationIntentSettings(CommonSettings):
+    """``okp citation-intent score``: local or GPU packaged citation-intent scoring."""
+
+    citation_intent_device: Literal["auto", "cpu", "mps", "cuda"] = "auto"
+    citation_intent_batch_size: int = Field(default=32, ge=1, le=1024)
+    citation_intent_require_gpu: bool = False
+    citation_intent_allow_unapproved: bool = False

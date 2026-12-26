@@ -218,15 +218,14 @@ def primary_block_surnames(first_author: str | None) -> list[str]:
     return sorted(extract_surname_keys(first_author))
 
 
+def _author_keys(authors: Sequence[str]) -> list[set[str]]:
+    selected = list(authors[:10]) + (list(authors[-2:]) if len(authors) > 12 else [])
+    return [keys for name in selected if (keys := extract_surname_keys(name))]
+
+
 def author_jaccard(authors_a: Sequence[str], authors_b: Sequence[str]) -> float | None:
     """Symmetric surname Jaccard over first 10 + last 2 authors using PubMed-safe keys."""
-
-    def _slice(xs: Sequence[str]) -> list[set[str]]:
-        sub = list(xs[:10]) + (list(xs[-2:]) if len(xs) > 12 else [])
-        out = [extract_surname_keys(x) for x in sub]
-        return [k for k in out if k]
-
-    ka, kb = _slice(authors_a), _slice(authors_b)
+    ka, kb = _author_keys(authors_a), _author_keys(authors_b)
     if not ka or not kb:
         return None
     ua = set[str]().union(*ka)
@@ -236,6 +235,29 @@ def author_jaccard(authors_a: Sequence[str], authors_b: Sequence[str]) -> float 
     c = min(ca, cb)
     denom = len(ka) + len(kb) - c
     return c / denom if denom > 0 else 0.0
+
+
+def has_hide_support(
+    *,
+    title_a: str,
+    title_b: str,
+    authors_a: Sequence[str],
+    authors_b: Sequence[str],
+    year_gap: int | None,
+    independent_id: bool,
+) -> bool:
+    """Require corroboration for hiding an ID-backed match with normalized titles."""
+    if not title_a or not title_b:
+        return False
+    if title_a != title_b:
+        numbers = r"\b\w*\d\w*|\b[ivx]{1,4}\b"
+        if re.findall(numbers, title_a) != re.findall(numbers, title_b):
+            return False
+    left, right = _author_keys(authors_a), _author_keys(authors_b)
+    if left and right:
+        # A partial intersection of two ambiguous keys can be just initials (Smith Ja / Brown Ja).
+        return any(a <= b or b <= a for a in left for b in right)
+    return independent_id or year_gap in (0, 1)
 
 
 # --- Title n-gram distance & Fix 3: MinHash LSH blocking ---------------------

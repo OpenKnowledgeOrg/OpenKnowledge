@@ -2,8 +2,11 @@
 
 Build from the repository root with `docker build -f services/alpha.Dockerfile --target search .`
 or use `--target app` for the web API.
-Only grant read access to the papers alias. Use `POST /v1/papers` with a JSON search request
-and `GET /v1/papers/{id}` for details. Requests require service authentication. Keep
+Only grant read access to the papers alias. Use `POST /v1/papers` with a JSON search request,
+`GET /v1/papers/{id}` for details, `POST /v1/papers/batch` with `{"ids": [...]}` for up to 10
+papers with what a reference needs, and `POST /v1/papers/resolve` to match references. A reference
+keeps the first `OK_CITED_AUTHORS` authors, 50 by default and at most 100. Requests require service
+authentication. Keep
 credentials separate from user sessions and never enable URL or request-body logging.
 
 ## Private search
@@ -55,7 +58,8 @@ OK_APP_MODE=dev uv run --locked --only-group services --only-group app uvicorn s
 
 Dev requires direct loopback HTTP with a matching numeric host and port. Do not proxy or
 tunnel it. Leave app origin, WorkOS, cookie and database settings unset. **Dev login** always uses
-the same built-in account without a database, and a restart signs you out. Search is optional and
+the same built-in account without a database, and a restart signs you out. Without a database, the
+library under `/api/v1/library` answers `503 library_unavailable`. Search is optional and
 must use a loopback IP in this mode. Keep proxy header handling disabled for dev.
 
 For `OK_APP_MODE=workos`, set `OK_APP_ORIGIN` to the external HTTPS origin and
@@ -68,17 +72,20 @@ Set `WORKOS_CLIENT_ID`, `WORKOS_API_KEY` and the exact `WORKOS_ISSUER` from the 
 RS256 access token with `client_id` and no custom audience. Register the app origin plus
 `/api/v1/auth/callback` as the redirect URI, plus `/api/v1/auth/login` as the initiate login URI
 and plus `/` as the sign-out URI. Set the maximum session length there to 14 days, the inactivity
-limit to 335 hours, because it must be shorter, and the access token to 5 minutes. Allow Google,
-GitHub, Apple, passkeys and the email code as sign-in methods, keep passwords off and
-[switch sign-up off](#who-has-an-account). The other required settings are under
-[accounts](#accounts).
+limit to 335 hours, because it must be shorter, and the access token to 5 minutes, because the app
+refuses one that is valid for longer. Allow Google, GitHub, Apple, passkeys and the email code as
+sign-in methods, keep passwords off and [switch sign-up off](#who-has-an-account). The other required
+settings are under [accounts](#accounts).
 
 WorkOS holds the session and ends it after 14 days at the latest. The browser keeps its tokens in an
-encrypted cookie, and the app stores only which sessions were signed out, so a restart signs nobody
-out. The app checks the access token itself and renews it at WorkOS once it has run out. Every
-account route also reads the account from Postgres, so a session that was signed out here is refused
-on its next request, even with a copied cookie. A session that was ended only at WorkOS stays usable
-until its access token runs out.
+encrypted cookie, which ends when the browser closes. If our own page opened the login address with
+`remember=true`, it lasts for those 14 days instead; the parameter is ignored in links from elsewhere.
+A sign-in ends on the home page, or in the library if the login address had `library=true`.
+The app stores only which sessions were signed out, so a restart signs nobody out. The app checks
+the access token itself and renews it at WorkOS once it has run out. Every account route also reads
+the account from Postgres, so a session that was signed out here is refused on its next request,
+even with a copied cookie. A session that was ended only at WorkOS stays usable until its access
+token runs out.
 
 | Answer | Meaning |
 | --- | --- |
@@ -86,7 +93,10 @@ until its access token runs out.
 | `503 accounts_unavailable` | WorkOS or Postgres cannot answer, WorkOS sent an unusable token, or there are too many [account requests](#limits). The cookie stays |
 
 `GET /api/v1/session` always answers and calls it `unavailable` in the last case. The log names the
-kind of error, and for a sign-in the account ID, but never an address, token or WorkOS ID.
+kind of error, and for a sign-in or a full library the account ID, but never an address, token or
+WorkOS ID. Find the route template by the response’s `X-Request-ID` (`request_id`). For database
+failures the log includes `sqlstate` and the constraint name (`constraint`) when available, never
+the database message, statement, parameters or key values. Server errors leave `account` empty.
 If WorkOS renews a session but its new access token is unusable, the cookie keeps the new refresh
 token and the next request renews again.
 
@@ -120,7 +130,8 @@ connects on the first use and starts without a database. An account check ends a
 If the connection breaks at that moment, giving it up can take 4.5 seconds more.
 
 The first sign-in creates the account. It holds the ID of the WorkOS user and a few dates. Names and
-addresses stay in WorkOS.
+addresses stay in WorkOS. The account's library, with its saved papers, notes, folders and saved
+searches, is deleted with it. A sign-in whose address WorkOS has not verified is refused.
 
 The schema is in `migrations/postgres`, for [goose](https://github.com/pressly/goose). Before the
 first migration, run this once as `postgres` in the database:
@@ -128,7 +139,8 @@ first migration, run this once as `postgres` in the database:
 ```sql
 CREATE ROLE app_owner NOLOGIN;
 CREATE ROLE app_runtime NOLOGIN;
-GRANT app_owner TO CURRENT_USER;
+CREATE ROLE app_operator NOLOGIN;
+GRANT app_owner, app_operator TO CURRENT_USER;
 CREATE SCHEMA app AUTHORIZATION app_owner;
 REVOKE CONNECT ON DATABASE openknowledge FROM PUBLIC;
 GRANT CONNECT ON DATABASE openknowledge TO app_owner, app_runtime;
@@ -138,7 +150,10 @@ The `REVOKE` cuts off every role that only had `CONNECT` through `PUBLIC`. Prefe
 other databases and are not affected.
 
 Then make the app's database user a member of `app_runtime` only. The app can end a session with
-`app.end_session`, but not undo that, and it cannot delete accounts.
+`app.end_session`, but not undo that, and it cannot delete accounts. `app_operator` can do only
+that, for [cutting somebody off](#who-has-an-account). Whoever does it must be a member of it, as the
+statements above make `postgres`. A database from before this role needs its `CREATE ROLE` and `GRANT`
+once before the next migration.
 
 Whoever migrates must be a member of `app_owner`. Migrate before the deployment that needs it, with
 `GOOSE_DBSTRING` holding the connection and `options='-c role=app_owner'`:
@@ -159,30 +174,72 @@ invitation. The team manages people in the WorkOS dashboard, in the environment 
 - **Resend:** do this on the invitation, as long as nobody has used it.
 - **Withdraw:** withdraw the invitation, then delete the user with that address if WorkOS has one.
   They may be able to sign in without the invitation. Do the same after an invitation expired.
-- **Remove:** withdraw any other open invitation that the person could use, then delete the user.
-  The app signs them out when their access token runs out, after at most the 5 minutes set in the
-  dashboard.
-- **Cut off at once:** remove the person as above, wait 30 seconds, and only then delete their account
-  row. In the other order, or without the wait, a sign-in that is still running creates the row again.
+- **Remove:** note the user ID, withdraw any other open invitation that the person could use, then
+  delete the user. The app signs them out within 5 minutes. Wait at least 30 seconds, then delete their
+  account row, which signs them out at once. In the other order, or without the wait, a sign-in that is
+  still running creates the row again. The privacy page promises this step within 30 days. The row of
+  somebody in the user study may stay until the study ends.
 
   ```sql
-  SET ROLE app_owner;
+  SET ROLE app_operator;
   DELETE FROM app.accounts WHERE subject = 'user_...'; -- the user ID in WorkOS
   ```
 
-Without that last step, our database keeps the row with the WorkOS ID and its dates, but no name or
-address. Somebody who was removed and is invited again gets a new, empty account.
+The row holds the WorkOS ID and a few dates, but no name or address. It also holds the person's
+library: saved papers, notes, folders and saved searches, also for somebody in the user study whose
+row stays until the study ends. Deleting the row deletes the library with it, and the feedback the
+person allowed us to answer through the account. Somebody who was
+removed and is invited again gets a new, empty account.
+
+### Feedback
+
+`OK_FEEDBACK=true` mounts the `feedback-kit` package at `POST /api/v1/feedback` for everybody,
+signed in or not. It shares the database of `OK_APP_MODE=workos` and needs migration `00005`, so it
+is off by default and an image without the table starts. `feedback` in `GET /api/v1/session` tells
+the web client whether it is on. The edge, origin and client address checks of search apply. An
+entry holds the topic, the message, the page path, what the form showed with it, such as the page
+title or a paper ID, and an email address only if one was given. Signed in, the form offers a tick
+instead of the address, "You may contact me about this". Only then does the browser send its
+cookie and `X-CSRF-Token`. A missing token or one from a different session gives 403 and stores
+nothing. The usual account check runs with its place and 6 seconds, and the entry holds the
+account's ID. A session that is over stores nothing and answers 401 `signed_out`.
+Deleting an account deletes the feedback linked to it. Entries are deleted after 365 days: at
+every start of the app, then once a day while it runs, and a few with each new entry. This also
+happens while `OK_FEEDBACK` is off. If it fails, the log shows `feedback purge failed`, and the next
+start or day tries again. The app can add and delete entries but not read them, and the request log
+never includes the entry.
+
+Before migration `00005`, run this once as `postgres` in the database:
+
+```sql
+CREATE ROLE feedback_writer NOLOGIN;
+CREATE ROLE feedback_reader NOLOGIN;
+CREATE SCHEMA feedback AUTHORIZATION app_owner;
+GRANT feedback_writer TO app_runtime;
+```
+
+Whoever reads feedback needs `feedback_reader`, which lists entries, marks them and deletes them,
+and reads `id` and `subject` of an account, the WorkOS user with the address. A login of its own
+also needs `CONNECT` on the database. One address can send 5 at once and then one every 6 minutes,
+and everybody together 1,000 a day. Both counts are in the app's memory, so a restart sets them back
+to zero.
 
 ## Public search
 
 Search is `POST /api/v1/papers` with a JSON search request, so the search text never appears in
-a URL. A query string there is refused. Paper pages are `GET /api/v1/papers/{id}`.
-`OK_PUBLIC_SEARCH=true` opens both without login, and `public_search` in `GET /api/v1/session`
-tells the web client so. These two routes then never read a session or call WorkOS or Postgres,
+a URL. A query string there is refused. Paper pages are `GET /api/v1/papers/{id}` and author pages are
+`GET /api/v1/authors/{id}`. Author pages allow up to 6 seconds for papers, then up to 2.5 seconds
+for statistics on the first page. If the statistics time out, the page still returns the papers.
+`OK_PUBLIC_SEARCH=true` opens these routes without login, and `public_search` in `GET /api/v1/session`
+tells the web client so. These routes then never read a session or call WorkOS or Postgres,
 and results end at `PUBLIC_WINDOW` in `services/app/papers.py`. The switch is off by default, needs
 an HTTPS `OK_APP_ORIGIN`, works with login `disabled` or `workos`, and is refused in `dev`.
 Abstracts and TLDRs stay null there, with `text_hidden` true, until `OK_PUBLIC_ABSTRACTS=true`.
 The TLS, `FORWARDED_ALLOW_IPS` and Host rules for WorkOS apply here too.
+
+To suppress author links, set `OK_HIDDEN_AUTHOR_IDS` on the app to a JSON array of 1–12 digit
+strings, e.g. `["123","456"]`. The default is `[]`. Hidden pages return 404. The app keeps names
+but replaces those IDs with null, including in library responses and new saves.
 
 ### Public edge
 
@@ -208,16 +265,26 @@ queue, which only limits at the public edge can prevent.
 
 Receiving a search body has its own slots, so slow senders never take search slots. Cloudflare
 documents only the `Full` mode of [Request Body Buffering](https://developers.cloudflare.com/rules/configuration-rules/settings/#request-body-buffering)
-as holding a request back until its body is complete, and that is not the default. Searches and
-paper pages together run or wait with at most 25 requests per client, 48 for two clients and 64
-in total. With at most 30 account requests that makes 94, which fit into a Cloud Run
-concurrency of 100.
+as holding a request back until its body is complete, and that is not the default. Searches, paper
+pages and matching references together run or wait with at most 26 requests per client, 45 for two
+clients and 57 in total. With at most 30 account requests, 6 library bodies, 3 exports and 4 for
+feedback that makes 100, the Cloud Run concurrency. Not counted are the first part of a sign-out,
+which writes to Postgres, a request in the moment between two of its places, such as a library
+change whose body has arrived and that now asks for the place of its check, and a download cut off
+while its client stops reading. Requests beyond the places are answered at once.
 
 Account requests have places of their own, separate for each thing they wait for, so a WorkOS that
 hangs or a flood of callbacks does not take the places of people whose access token is still valid.
 A new instance is the exception: it needs the signing keys from WorkOS before its first check. A
-request uses one kind of place only, and together they never take more than 30 places of the instance,
-apart from logouts that are writing to Postgres.
+request uses one kind of place at a time, and together they never take more than 30 places of the
+instance, apart from logouts that are writing to Postgres. A library request reads and writes
+Postgres in the place of its check. Saving a paper looks it up first in the place of a paper page,
+and a body is received in places of its own, so a slow sender holds no check: 4 for changes, 2 of
+them running, and 2 running for filters and the question which results are saved, which never wait.
+The instance shares them, and one person takes at most one running and one waiting. One account
+saves one paper at a time, counted per account and not per address. Every change is committed
+before its answer, and the web client sends each person's changes one after the other, repeating
+them after a `429` or a lost answer.
 
 | Kind | Run | Wait | Counted per |
 | --- | --- | --- | --- |
@@ -226,10 +293,31 @@ apart from logouts that are writing to Postgres.
 | Sign-in callbacks | 4 | 4 | client address |
 
 One session can cause 20 renewals at once and then 10 a minute, and apart from these 5 calls that end
-it at WorkOS. Beyond these limits a check answers `503 accounts_unavailable` instead of `429`, a
+it at WorkOS. Beyond these limits a check answers `503 accounts_unavailable` instead of `429`, except in a
+library request, which gets `429` so that the web client sends it again later. A
 logout skips WorkOS but still ends the session here, and a callback ends in
 `/?sign_in=unavailable`. Many addresses together can still keep others from signing in, which only
 limits at the public edge can prevent.
+
+Each library holds at most `OK_LIBRARY_PAPERS` papers (5000, up to 10000), `OK_LIBRARY_FOLDERS`
+folders and `OK_LIBRARY_SEARCHES` saved searches (100 each, up to 200). Beyond that a change answers
+`409 limit_reached`, and the log shows a warning with the kind that is full and the account ID. A
+filter of saved papers can hold words of a note, so it is sent in a request body: page addresses can
+still reach Cloudflare's security records and Google's small trace sample.
+
+Send `PUT /api/v1/library/papers/{id}/note` with `{"note":"new","previous":"old"}`. Both texts
+allow 20,000 characters each. Omitted `previous` means an empty note. If the stored text matches
+neither value, `409 note_changed` includes the current `note`. Otherwise the saved paper is returned.
+`DELETE /api/v1/library/papers/{id}` returns `409 has_note` for a nonempty note unless confirmed
+with `?discard_note=true`. Success and an already absent paper both give 204.
+
+An export is built in memory, 20 saved papers at a time with a short query each, and sent whole with
+its length, so that a download cut off shows as failed. Three exports may be in memory at once, one
+per person, and a fourth answers `429` at once. They are built one after the other. A file over
+24 MiB answers `422 export_too_large` and a warning with the account ID: Cloud Run sends at most
+32 MiB in an answer of known length. One folder at a time or no notes make it smaller. Building may
+take 20 seconds, then `503 export_timeout`, and sending 40, after which the download is cut off and
+its place is free: Cloud Run ends the request after 60.
 
 The limits also apply to signed-in and dev use. Every `429` carries `Retry-After` in
 seconds. A request keeps its slot until the search service has answered or timed out. That service
@@ -237,6 +325,22 @@ stops first, after `READ_SECONDS`, and closing its connection cancels the work i
 the browser leaves earlier, the request gives up its slot or its place in the queue, and the app,
 the search service and OpenSearch stop in turn. The limits count within one process, so they need
 the single instance and worker described above.
+
+`POST /api/v1/papers/resolve` matches up to 25 references (DOI, arXiv ID, title, first author, year)
+with one small search each, two at a time, each looking at ten hits with no rescoring and stopping
+after 3 seconds. It follows the rules of search: who may call it, which text is shown, its body
+slots and its search places. Only one resolve request of all clients at a time takes or waits for a
+search place. One request of another client may wait up to 15 seconds and goes before the next part
+of the list that held the place; any more get `429` with `Retry-After` at once. So lists leave the
+other places to searches and OpenSearch runs at most one search more than the search service has
+slots. A reference whose search fails or runs out of time is answered as `not_checked`, never as not
+found, and the request fails only if none could be checked. Its own rate, `RESOLVE`, takes a list of
+300 references, sent as 12 requests one after another, within its burst; a longer list waits for
+`Retry-After`. A title alone never matches: the year and first author must agree, no other paper may
+have that title and year, and no DOI or arXiv ID of the reference may differ from the paper's. The
+same holds for a DOI or arXiv ID: it matches only one paper whose other identifier does not differ,
+and arXiv's own DOIs (`10.48550/arXiv.…`) count as the arXiv ID. Anything less is uncertain, with up
+to three papers it may be. The search, unlike this comparison, does not ignore accents.
 
 A search has `READ_SECONDS` in total. If it finds nothing or notices a likely misspelling, it looks
 once more in the time left, on the same slot. If that second search fails or has too little time, the
@@ -289,3 +393,26 @@ claimed it. Without lookup, acknowledged tasks can wait until expiry.
 `services/graph/tasks.py` holds the unwired Cloud Tasks REST client. Supply an
 OAuth access token. A lookup reports a task missing only after its queue reads back,
 which needs `cloudtasks.tasks.get` and `cloudtasks.queues.get` on `ok-graph`.
+
+### Graph exploration
+
+`services/graph/explore.py` turns the v1 request in `openknowledge_contracts/graph.py` into a
+clustered, scored graph. No route calls it yet. Exploration always starts from seed papers; for a
+topic, run the normal paper search first and use its top results as seeds.
+
+Still open before adding the route:
+
+- At the maximum size, the pipeline and its final validation hold the CPU without a pause: about 1
+  second on a laptop, and 3 to 6 seconds in a review of an earlier version. Run it off the event
+  loop, for example in the graph worker. The app needs more time to validate the response again.
+- Such a response is up to 10 MB of JSON, but `fetch` in `services/http.py` stops at 2 MB.
+- Each optional stage may take 2 seconds by default, and generated labels another 5. Fit both,
+  together with loading, into the deadline of the route.
+- Generated labels cost money, so the client cannot ask for them. The server switches them on with
+  `run(request, generate_labels=True)`, and `CachedClusterNamer` allows 20 model calls per request
+  by default. The route must also limit the calls per visitor.
+- Naming reads titles only. If it is to use abstracts or TLDRs, check first that the deployment may
+  show them (`OK_PUBLIC_ABSTRACTS`), since their words end up in public labels.
+- With duplicate groups, a seed's node is the paper that represents its group, and the provenance
+  maps one to the other. Similarity search does not know the groups, so `attach` must leave out
+  similar papers that do not represent theirs. A better way is to find their representatives.

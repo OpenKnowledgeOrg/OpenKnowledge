@@ -8,8 +8,10 @@ from pydantic import JsonValue
 
 from openknowledge_contracts.api import (
     MAX_ABSTRACT,
+    MAX_CITED_AUTHORS,
     MAX_TLDR,
     WINDOW,
+    AuthorRequest,
     Flow,
     Identifier,
     SearchRequest,
@@ -34,6 +36,9 @@ _CITATION_PRIOR = (
     "Math.max(0.0, (double) doc['citationcount'].value); "
     "return 1.0 + 0.5 * (c / (c + 100.0));"
 )
+# Added in the rescore when every word of a short search is in the title or the authors.
+_COVER_BOOST = 30
+_COVER_WORDS = 7
 # A word as the index splits it, about.
 _WORD = re.compile(r"\w+(?:['’]\w+)*")
 # Question words that the text fields keep, and Lucene's English stop words, which they drop.
@@ -109,7 +114,21 @@ String label(String s, int n) {
 String identifier(String s, int n) {
     return s != null && s.length() <= n ? s : null;
 }
+// The source often holds empty strings for unknown values.
+String given(def s) {
+    return s instanceof String && !s.trim().isEmpty() ? s.trim() : null;
+}
 def d = params._source;
+def authorName = null;
+if (params.author_id != null && d.authors != null) {
+    for (def a : d.authors) {
+        if (a?.authorId == params.author_id && given(a.name) != null) {
+            authorName = label(given(a.name), 256);
+            break;
+        }
+    }
+}
+if (params.name_only == true) return ['corpusid': d.corpusid, 'author_name': authorName];
 def ids = d.externalids;
 def origin = d.abstract_source;
 // Only an absent v2 field can imply S2. Never turn malformed provenance into null.
@@ -117,16 +136,20 @@ if (d.containsKey('abstract_source') && !(origin instanceof String && origin.len
     origin = 'unknown';
 }
 def authors = null;
+def authorIds = null;
 if (d.authors != null) {
     authors = [];
+    authorIds = [];
     for (int i = 0; i < 5 && i < d.authors.size(); ++i) {
         authors.add(label(d.authors[i]?.name, 256));
+        authorIds.add(identifier(given(d.authors[i]?.authorId), 12));
     }
 }
-return [
+def paper = [
     'corpusid': d.corpusid, 'contract_version': d.contract_version,
     'title': label(d.title, 2048), 'venue': label(d.venue, 512),
-    'authors': authors, 'author_count': d.authors == null ? null : d.authors.size(),
+    'authors': authors, 'author_ids': authorIds, 'author_name': authorName,
+    'author_count': d.authors == null ? null : d.authors.size(),
     'abstract': prefix(d.abstract, params.abstract_limit),
     'abstract_source': origin,
     'tldr': prefix(d.tldr, params.tldr_limit),
@@ -135,6 +158,32 @@ return [
     'externalids': ['DOI': identifier(ids?.DOI, 1024), 'ArXiv': identifier(ids?.ArXiv, 128),
                     'PubMed': identifier(ids?.PubMed, 32)]
 ];
+if (params.citation) {
+    def cited = [];
+    def citedIds = [];
+    for (int i = 0; d.authors != null && i < params.authors_limit && i < d.authors.size(); ++i) {
+        cited.add(label(d.authors[i]?.name, 256));
+        citedIds.add(identifier(given(d.authors[i]?.authorId), 12));
+    }
+    def types = [];
+    if (d.publicationtypes instanceof List) {
+        for (def t : d.publicationtypes) {
+            if (types.size() >= 16) break;
+            String kept = given(t);
+            if (kept != null && kept.length() <= 64) types.add(kept);
+        }
+    }
+    def journal = d.journal instanceof Map ? d.journal : [:];
+    def published = given(d.publicationdate);
+    paper.cited_authors = cited;
+    paper.cited_author_ids = citedIds;
+    paper.journal = label(given(journal.name), 512);
+    paper.volume = identifier(given(journal.volume), 64);
+    paper.pages = identifier(given(journal.pages), 64);
+    paper.publicationdate = published != null && published.length() == 10 ? published : null;
+    paper.publicationtypes = types;
+}
+return paper;
 """
 
 
@@ -175,6 +224,46 @@ def _best_field(
     }
 
 
+def _in_title_or_authors(text: str) -> JsonValue:
+    # Every term the analyzer makes of the text, all in the title or all in the authors.
+    return {"multi_match": {"query": text, "fields": ["title", "authors.name"], "operator": "and"}}
+
+
+def _cover(q: str, fixes: Mapping[str, str]) -> JsonValue | None:
+    """A bonus for papers whose title or authors hold every word of a short search.
+
+    A surname and a title word, or a few title words, then find the paper even when papers with
+    more citations match one of the words better. A corrected word counts as written or as
+    corrected, as the search looks for both.
+    """
+
+    def stop(word: str) -> bool:
+        return re.sub(r"['’]s$", "", word.lower()) in _STOP
+
+    def kept(word: str) -> bool:
+        # A word corrected to a stop word ("teh" to "the") counts as one, as the title drops it.
+        return not stop(word) and not stop(fixes.get(word.lower(), word))
+
+    # Some scripts split into many more words than they hold; the bonus stays at a short search.
+    if not 2 <= sum(map(kept, _WORD.findall(q))) <= _COVER_WORDS or is_title(q):
+        return None
+    every: list[JsonValue] = []
+    # One clause per piece between spaces, so the index's analyzer splits it as it split the
+    # title: "3.14" stays one term, and "神经" becomes two that must both be there.
+    for piece in q.split():
+        written = _WORD.sub(lambda m: m[0] if kept(m[0]) else " ", piece)
+        if not _WORD.search(written):
+            continue
+        fixed = _WORD.sub(lambda m: fixes.get(m[0].lower(), m[0]) if kept(m[0]) else " ", piece)
+        clause = _in_title_or_authors(written)
+        every.append(
+            clause
+            if fixed == written
+            else {"bool": {"should": [clause, _in_title_or_authors(fixed)]}}
+        )
+    return {"constant_score": {"filter": {"bool": {"must": every}}, "boost": _COVER_BOOST}}
+
+
 def _rescore(mode: str, query: JsonValue, *, keep: int = 1) -> JsonValue:
     rescore = {"rescore_query": query, "score_mode": mode, "query_weight": keep}
     # No page reaches past WINDOW, so paging never mixes two scores.
@@ -182,12 +271,17 @@ def _rescore(mode: str, query: JsonValue, *, keep: int = 1) -> JsonValue:
 
 
 def build_query(
-    request: SearchRequest, *, detail: bool = False, fixes: Mapping[str, str] | None = None
+    request: SearchRequest,
+    *,
+    detail: bool = False,
+    fixes: Mapping[str, str] | None = None,
+    authors: int = MAX_CITED_AUTHORS,
 ) -> tuple[Flow | Identifier, dict[str, JsonValue]]:
     """Build the store's search.
 
     The second search for a request gets ``fixes``, misspelled words with their likely spelling.
-    Without any it looks for similar words, which is slow on common words.
+    Without any it looks for similar words, which is slow on common words. A detail carries at
+    most ``authors`` authors for its reference.
     """
     q = request.q
     fixed = _WORD.sub(lambda m: (fixes or {}).get(m[0].lower(), m[0]), q)
@@ -251,7 +345,9 @@ def build_query(
             for title in dict.fromkeys((q, fixed))
         ]
         text = _best_field(q, added, exact=True, options=options)
-        scored: JsonValue = {"bool": {"should": [text, *phrases, *clauses[1:]]}}
+        cover = _cover(q, fixes or {})
+        bonus = [cover] if cover is not None else []
+        scored: JsonValue = {"bool": {"should": [text, *phrases, *clauses[1:], *bonus]}}
         prior: JsonValue = {
             "function_score": {
                 "script_score": {"script": {"source": _CITATION_PRIOR}},
@@ -279,16 +375,88 @@ def build_query(
         "size": request.limit,
         **order,
         "track_total_hits": 1000,
+        **_projection(detail=detail, citation=detail, authors=authors),
+    }
+
+
+def build_lookup(ids: list[str], authors: int = MAX_CITED_AUTHORS) -> dict[str, JsonValue]:
+    """Find papers by corpus ID, each with what a reference needs."""
+    return {
+        "query": {"bool": {"filter": [{"terms": {"corpusid": list[JsonValue](ids)}}]}},
+        "size": len(ids),
+        "track_total_hits": True,
+        **_projection(detail=False, citation=True, authors=authors),
+    }
+
+
+def author_query(author_id: str, query: AuthorRequest) -> dict[str, JsonValue]:
+    field = "year" if query.sort == "year" else "citationcount"
+    # A fixed sample keeps the heading independent of page size, offset and sort.
+    sample: dict[str, JsonValue] = {
+        "size": 5,
+        "sort": [{"citationcount": {"order": "desc", "missing": "_last"}}, {"corpusid": "asc"}],
         "_source": False,
-        "script_fields": {
-            "paper": {
-                "script": {
-                    "source": _PROJECT,
-                    "params": {
-                        "abstract_limit": (MAX_ABSTRACT if detail else 600) + 1,
-                        "tldr_limit": (MAX_TLDR if detail else 400) + 1,
-                    },
-                }
-            },
+        "script_fields": _name_fields(author_id),
+    }
+    return {
+        "query": {"bool": {"filter": {"term": {"authors.authorId": author_id}}}},
+        "sort": [{field: {"order": "desc", "missing": "_last"}}, {"corpusid": "asc"}],
+        "track_total_hits": True,
+        "from": query.offset,
+        "size": query.limit,
+        "aggs": {"names": {"top_hits": sample}},
+        **_projection(detail=False, citation=False, authors=MAX_CITED_AUTHORS, author_id=author_id),
+    }
+
+
+def _name_fields(author_id: str) -> JsonValue:
+    params: dict[str, JsonValue] = {"author_id": author_id, "name_only": True}
+    return {"paper": {"script": {"source": _PROJECT, "params": params}}}
+
+
+def author_summary(author_id: str) -> dict[str, JsonValue]:
+    return {
+        "query": {"bool": {"filter": {"term": {"authors.authorId": author_id}}}},
+        # OpenSearch 3.9 can flag size zero as terminated_early. One small hit also
+        # tells us whether the papers alias changed between the two requests.
+        "size": 1,
+        "_source": False,
+        "script_fields": _name_fields(author_id),
+        "track_total_hits": True,
+        "aggs": {
+            "citations": {"sum": {"field": "citationcount"}},
+            "years": {"histogram": {"field": "year", "interval": 1, "min_doc_count": 1}},
+            "fields": _top("s2fieldsofstudy.category"),
+            "venues": _top("venue"),
         },
     }
+
+
+def _top(field: str) -> JsonValue:
+    # Avoid building global ordinals for every venue. Read one original spelling per bucket.
+    return {
+        "terms": {"field": field, "size": 5, "exclude": [""], "execution_hint": "map"},
+        "aggs": {"sample": {"top_hits": {"size": 1, "_source": [field]}}},
+    }
+
+
+def _projection(
+    *, detail: bool, citation: bool, authors: int, author_id: str | None = None
+) -> dict[str, JsonValue]:
+    params: dict[str, JsonValue] = {
+        "abstract_limit": (MAX_ABSTRACT if detail else 600) + 1,
+        "tldr_limit": (MAX_TLDR if detail else 400) + 1,
+        "citation": citation,
+        "authors_limit": authors,
+    }
+    if author_id is not None:
+        params["author_id"] = author_id
+    return {
+        "_source": False,
+        "script_fields": {"paper": {"script": {"source": _PROJECT, "params": params}}},
+    }
+
+
+def paper_fields() -> JsonValue:
+    """The script fields of a search page's paper, for other lookups."""
+    return _projection(detail=False, citation=False, authors=MAX_CITED_AUTHORS)["script_fields"]

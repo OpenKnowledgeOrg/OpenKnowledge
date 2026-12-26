@@ -29,12 +29,14 @@ import tempfile
 import time
 import tracemalloc
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import contextmanager
 from itertools import islice
 from typing import Any, cast
 
 import duckdb
+import pyarrow as pa
+from duckdb.func import ARROW
 
 from openknowledge_adapters.duckdb.export_guard import verify_export
 from openknowledge_core.duplicates import rules
@@ -42,6 +44,7 @@ from openknowledge_core.duplicates.commands import DetectResult
 from openknowledge_core.duplicates.errors import DetectionMemoryError, DetectionRefused
 from openknowledge_core.duplicates.models import (
     DetectCandidateCounts,
+    DetectionProgress,
     DetectOptions,
     DetectSubsetInfo,
     DetectTelemetry,
@@ -142,10 +145,11 @@ def _fetch_one(
     sql: str,
     params: Sequence[Any] | None = None,
 ) -> tuple[Any, ...]:
-    row = (con.execute(sql, list(params)) if params is not None else con.execute(sql)).fetchone()
-    if row is None:
+    # fetchone() would leave the result open, and DuckDB 2 then refuses create_function().
+    rows = (con.execute(sql, list(params)) if params is not None else con.execute(sql)).fetchall()
+    if len(rows) != 1:
         raise RuntimeError(f"Expected a single row from DuckDB query: {sql[:120]}")
-    return row
+    return rows[0]
 
 
 def _fetch_int(
@@ -348,6 +352,7 @@ def _parquet_source_sql(paths: Sequence[str]) -> str:
 
 PAIR_BYTES = 2_500
 LOAD_BATCH = 8_192
+PROGRESS_PAIRS = 250_000
 SAMPLE_ROWS = 512
 CHECK_MAX_ROWS = 100_000  # per dataset, checked on verified Parquet footers
 PARALLEL_STAGE_MIN_ROWS = 4_096
@@ -694,12 +699,6 @@ def _prepare_export(
         para_expr = (
             "CAST(COALESCE(is_paratext, FALSE) AS BOOLEAN)" if "is_paratext" in ocols else "FALSE"
         )
-        oa_semi = (
-            "SEMI JOIN (SELECT DISTINCT work_id FROM raw_xwalk WHERE work_id IS NOT NULL) "
-            "USING (work_id)"
-            if subset_mode
-            else ""
-        )
         con.execute(
             f"""
             CREATE OR REPLACE TEMP TABLE raw_oa AS
@@ -710,7 +709,7 @@ def _prepare_export(
                 {ret_expr} AS oa_is_retracted,
                 {para_expr} AS oa_is_paratext
             FROM {oas}
-            {oa_semi}
+            SEMI JOIN raw_xwalk USING (work_id)
             QUALIFY ROW_NUMBER() OVER (PARTITION BY work_id ORDER BY work_id) = 1
             """
         )
@@ -730,6 +729,8 @@ def _prepare_export(
 
     # A shared work is blocking evidence for every listing, but only a unique
     # DOI match may inherit its metadata. Ties leave ownership unresolved.
+    # Keep shared_work inside the join key in all three lookups. A separate AND
+    # predicate produces a quadratic BLOCKWISE_NL_JOIN in DuckDB 1.5.6.
     con.execute("""
         CREATE OR REPLACE TEMP TABLE oa_owner AS
         SELECT work_id, min(corpusid) AS doi_owner
@@ -764,7 +765,7 @@ def _prepare_export(
         FROM raw_papers p
         LEFT JOIN raw_xwalk x ON p.corpusid = x.corpusid
         LEFT JOIN raw_abstracts a ON p.corpusid = a.corpusid
-        LEFT JOIN oa_owner owner ON x.work_id = owner.work_id AND x.shared_work
+        LEFT JOIN oa_owner owner ON (CASE WHEN x.shared_work THEN x.work_id END) = owner.work_id
         LEFT JOIN raw_oa o ON (
             CASE WHEN NOT x.shared_work OR owner.doi_owner = x.corpusid THEN x.work_id END
         ) = o.work_id
@@ -1307,6 +1308,7 @@ def _stage_papers_parallel(
     workers: int,
     guard: MemoryGuard | None,
     temp_dir: pathlib.Path | None,
+    progress: DetectionProgress | None,
 ) -> None:
     """Stage ``papers_norm`` and ``p5_keys`` across a bounded spawn process pool."""
     if guard is not None and total_papers > 0:
@@ -1401,8 +1403,10 @@ def _stage_papers_parallel(
             with ProcessPoolExecutor(max_workers=pool_workers, mp_context=ctx) as pool:
                 futures = [pool.submit(_stage_papers_chunk_worker, arg) for arg in worker_args]
                 try:
-                    for fut in futures:
-                        _, _, batch_width, worker_rss = fut.result()
+                    for fut in as_completed(futures):
+                        idx, rows, batch_width, worker_rss = fut.result()
+                        if progress:
+                            progress(f"worker_{idx}", rows, None)
                         if batch_width > max_worker_width:
                             max_worker_width = batch_width
                         if worker_rss > max_worker_rss:
@@ -1421,6 +1425,8 @@ def _stage_papers_parallel(
         if guard is not None and max_worker_width > 0:
             guard.check_batch(1, max_worker_width, pool_workers)
 
+        if progress:
+            progress("join_owners", _fetch_int(con, "SELECT count(*) FROM oa_owner"), None)
         norm_src = _parquet_source_sql(norm_paths)
         p5_src = _parquet_source_sql(p5_paths)
         con.execute(
@@ -1455,7 +1461,7 @@ def _stage_papers_parallel(
                 s.metadata_bytes
             FROM {norm_src} s
             LEFT JOIN raw_xwalk x ON s.corpusid = x.corpusid
-            LEFT JOIN oa_owner owner ON x.work_id = owner.work_id AND x.shared_work
+            LEFT JOIN oa_owner owner ON (CASE WHEN x.shared_work THEN x.work_id END) = owner.work_id
             LEFT JOIN raw_oa o ON (
                 CASE WHEN NOT x.shared_work OR owner.doi_owner = x.corpusid THEN x.work_id END
             ) = o.work_id
@@ -1481,9 +1487,12 @@ def stage_papers(
     threads: int | None = None,
     temp_dir: pathlib.Path | None = None,
     check_sample: bool = False,
+    progress: DetectionProgress | None = None,
 ) -> dict[str, int]:
     """Stage compact blocking and flag inputs. Only small diagnostic callers collect all records."""
     counts = _prepare_export(con, input_dir, selected_files=selected_files, subset_mode=subset_mode)
+    if progress:
+        progress("normalize", counts["papers"], None)
     effective_workers = _resolve_stage_workers(
         stage_workers,
         total_papers=counts["papers"],
@@ -1503,6 +1512,7 @@ def stage_papers(
             effective_workers,
             guard,
             temp_dir,
+            progress,
         )
         return counts
 
@@ -1600,16 +1610,43 @@ def candidate_pair_bound(con: duckdb.DuckDBPyConnection) -> int:
     return sum(_fetch_int(con, sql) for sql in parts)
 
 
+def _checkpoint(
+    con: duckdb.DuckDBPyConnection,
+    progress: DetectionProgress,
+    scratch: pathlib.Path,
+    name: str,
+    rows: int,
+    query: str,
+) -> None:
+    """Finish and persist one diagnostic artifact before its inputs can be dropped."""
+    path = scratch / f"{name}.parquet"
+    con.execute(f"COPY ({query}) TO ? (FORMAT PARQUET, COMPRESSION ZSTD)", [str(path)])
+    progress(name, rows, path)
+    path.unlink()
+
+
 def _stage_passes(
     con: duckdb.DuckDBPyConnection,
     guard: MemoryGuard | None = None,
     title_gate: bool = False,
     *,
     streaming: bool = False,
+    progress: DetectionProgress | None = None,
+    scratch: pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Keep pass hits in DuckDB, in first-seen order for downstream tie breaking."""
-    if guard:
-        guard.report["candidate_pair_bound"] = candidate_pair_bound(con)
+
+    def save_pass(pass_id: int, rows: int) -> None:
+        if progress and scratch:
+            _checkpoint(
+                con,
+                progress,
+                scratch,
+                f"p{pass_id}",
+                rows,
+                f"SELECT cid_a, cid_b, mask FROM hits WHERE mask = {1 << (pass_id - 1)}",
+            )
+
     con.execute("CREATE OR REPLACE TEMP TABLE hits (cid_a BIGINT, cid_b BIGINT, mask UTINYINT)")
     pass_stats: dict[str, Any] = {}
 
@@ -1617,6 +1654,8 @@ def _stage_passes(
         bit = 1 << (pass_id - 1)
         return _fetch_int(con, f"INSERT INTO hits SELECT *, {bit} FROM ({sql})")
 
+    if progress:
+        progress("blocking_p1", None, None)
     # P1: shared OpenAlex work_id (cap 50)
     p1_over = _fetch_one(
         con,
@@ -1646,6 +1685,9 @@ def _stage_passes(
         "dropped_cap50_papers": int(p1_over[1]),
     }
 
+    save_pass(1, p1_n)
+    if progress:
+        progress("blocking_p2", None, None)
     # P2: same normalized DOI (cap 50 -> container DOIs)
     con.execute(
         """
@@ -1668,6 +1710,7 @@ def _stage_passes(
         FROM papers_norm a
         JOIN blk ON a.doi = blk.doi
         JOIN papers_norm b ON a.doi = b.doi AND a.corpusid < b.corpusid
+        WHERE a.doi != ''
         """,
     )
     pass_stats["P2"] = {
@@ -1676,6 +1719,9 @@ def _stage_passes(
         "dropped_cap50_papers": int(container_stats[1]),
     }
 
+    save_pass(2, p2_n)
+    if progress:
+        progress("blocking_p3", None, None)
     # P3: same normalized arXiv ID (cap 50)
     p3_over = _fetch_one(
         con,
@@ -1697,6 +1743,7 @@ def _stage_passes(
         FROM papers_norm a
         JOIN blk ON a.arxiv = blk.arxiv
         JOIN papers_norm b ON a.arxiv = b.arxiv AND a.corpusid < b.corpusid
+        WHERE a.arxiv != ''
         """,
     )
     pass_stats["P3"] = {
@@ -1705,6 +1752,9 @@ def _stage_passes(
         "dropped_cap50_papers": int(p3_over[1]),
     }
 
+    save_pass(3, p3_n)
+    if progress:
+        progress("blocking_p4", None, None)
     # P4: exact normalized title >= 25 chars (n > 20 dropped as recurring generic title)
     con.execute(
         """
@@ -1752,34 +1802,50 @@ def _stage_passes(
         "dropped_generic_papers": int(generic_stats[1]),
     }
 
+    save_pass(4, p4_exact + p4_notice)
+    if progress:
+        progress("blocking_p5", None, None)
     # P5: 8-band x 4-hash MinHash LSH over (surname, band_id, band_hash), NO year in key
-    p5_over = _fetch_one(
+    # Keep only repeated keys. Reuse the grouping for the bound, caps and join.
+    con.execute("""
+        CREATE OR REPLACE TEMP TABLE p5_blocks AS
+        SELECT block_key, count(*) AS n FROM p5_keys GROUP BY block_key HAVING count(*) >= 2
+    """)
+    over, memberships, bound = _fetch_one(
         con,
         """
-        SELECT COUNT(*), COALESCE(SUM(n), 0)
-        FROM (SELECT block_key, COUNT(*) AS n FROM p5_keys
-              GROUP BY block_key HAVING COUNT(*) > 100)
-        """,
+        SELECT count(*) FILTER (WHERE n > 100),
+               coalesce(sum(n) FILTER (WHERE n > 100), 0),
+               coalesce(sum(n * (n - 1) // 2) FILTER (WHERE n <= 100), 0)
+        FROM p5_blocks
+    """,
     )
+    if guard:
+        guard.report["candidate_pair_bound"] = (
+            p1_n + p2_n + p3_n + p4_exact + p4_notice + int(bound)
+        )
+    if progress:
+        progress("join_p5", int(bound), None)
     p5_n = _collect(
         5,
         """
-        WITH blk AS (
-            SELECT block_key FROM p5_keys
-            GROUP BY block_key HAVING COUNT(*) BETWEEN 2 AND 100
+        WITH eligible AS MATERIALIZED (
+            SELECT corpusid, block_key FROM p5_keys JOIN p5_blocks USING (block_key)
+            WHERE n <= 100
         )
         SELECT DISTINCT a.corpusid, b.corpusid
-        FROM p5_keys a
-        JOIN blk ON a.block_key = blk.block_key
-        JOIN p5_keys b ON a.block_key = b.block_key AND a.corpusid < b.corpusid
+        FROM eligible a JOIN eligible b ON a.block_key = b.block_key AND a.corpusid < b.corpusid
         """,
     )
+    con.execute("DROP TABLE p5_blocks")
     pass_stats["P5"] = {
         "raw_lsh_pairs": p5_n,
-        "dropped_cap100_blocks": int(p5_over[0]),
-        "dropped_cap100_papers": int(p5_over[1]),
+        "dropped_cap100_blocks": int(over),
+        "dropped_cap100_memberships": int(memberships),
     }
-
+    save_pass(5, p5_n)
+    if progress:
+        progress("combine_hits", None, None)
     con.execute("""
         CREATE OR REPLACE TEMP TABLE candidates AS
         SELECT cid_a, cid_b, bit_or(mask) AS mask, min(rowid) AS pos
@@ -1787,11 +1853,21 @@ def _stage_passes(
     """)
     con.execute("DROP TABLE hits")
     if title_gate:
+        if progress:
+            progress(
+                "title_filter",
+                _fetch_int(con, "SELECT count(*) FROM candidates WHERE mask=16"),
+                None,
+            )
         dropped = _drop_p5_title_misses(con)
         if guard:
             guard.report["p5_title_misses"] = dropped
     if guard:
         cand_count = _fetch_int(con, "SELECT count(*) FROM candidates")
+        if progress and scratch:
+            _checkpoint(
+                con, progress, scratch, "candidates", cand_count, "SELECT * FROM candidates"
+            )
         if streaming:
             guard.report["candidate_pairs"] = cand_count
             guard.report["streaming_mode"] = True
@@ -2004,7 +2080,7 @@ def _materialize_candidate_papers(
         FROM cand_p p
         LEFT JOIN raw_xwalk x ON p.corpusid = x.corpusid
         LEFT JOIN raw_abstracts a ON p.corpusid = a.corpusid
-        LEFT JOIN oa_owner owner ON x.work_id = owner.work_id AND x.shared_work
+        LEFT JOIN oa_owner owner ON (CASE WHEN x.shared_work THEN x.work_id END) = owner.work_id
         LEFT JOIN raw_oa o ON (
             CASE WHEN NOT x.shared_work OR owner.doi_owner = x.corpusid THEN x.work_id END
         ) = o.work_id
@@ -2116,6 +2192,31 @@ def infer_version_subtype(
     return "reprint"
 
 
+def _near_title(a: str, b: str) -> bool:
+    """Exact shortcut for rules.ngram_distance(a, b) < 0.10 on character 4-grams."""
+    if a == b:
+        return True
+    if len(a) > len(b):
+        a, b = b, a
+    short, long = len(a) - 3, len(b) - 3
+    if short <= 0 or 10 * (long - short) >= short + long:
+        return False
+
+    # L1 distance starts at the length gap. Each unmatched gram on the shorter
+    # side adds two. Consume each occurrence once so repeated grams count.
+    diff = long - short
+    counts = collections.Counter([b[i : i + 4] for i in range(long)])
+    for i in range(short):
+        gram = a[i : i + 4]
+        if remaining := counts.get(gram):
+            counts[gram] = remaining - 1
+        else:
+            diff += 2
+            if 10 * diff >= short + long:
+                return False
+    return True
+
+
 def p5_title_match(
     tn_a: str,
     tn_b: str,
@@ -2125,12 +2226,34 @@ def p5_title_match(
     notice_b: bool,
 ) -> bool:
     """P5 title gate: near-identical titles, or a notice and its target's base title."""
-    return rules.ngram_distance(tn_a, tn_b) < 0.10 or (
+    return _near_title(tn_a, tn_b) or (
         notice_a != notice_b
         and len(base_a) >= 25
         and len(base_b) >= 25
-        and rules.ngram_distance(base_a, base_b) < 0.10
+        and _near_title(base_a, base_b)
     )
+
+
+# DuckDB inspects annotations at runtime. Arrow's scalar generics are stub-only.
+type _Titles = pa.ChunkedArray[pa.StringScalar]
+type _Notices = pa.ChunkedArray[pa.BooleanScalar]
+
+
+def _p5_title_matches(
+    tn_a: _Titles,
+    tn_b: _Titles,
+    base_a: _Titles,
+    base_b: _Titles,
+    notice_a: _Notices,
+    notice_b: _Notices,
+) -> list[bool]:
+    """Cross the DuckDB/Python boundary once per vector instead of once per pair."""
+    columns = (tn_a, tn_b, base_a, base_b, notice_a, notice_b)
+    # DuckDB's default null handling excludes null inputs before calling the UDF.
+    rows = zip(*(col.to_pylist() for col in columns), strict=True)
+    return [
+        p5_title_match(*row) for row in cast(Iterable[tuple[str, str, str, str, bool, bool]], rows)
+    ]
 
 
 def _drop_p5_title_misses(con: duckdb.DuckDBPyConnection) -> int:
@@ -2141,25 +2264,28 @@ def _drop_p5_title_misses(con: duckdb.DuckDBPyConnection) -> int:
         pass
     con.create_function(  # pyright: ignore[reportUnknownMemberType]
         "p5_title_match",
-        p5_title_match,
+        _p5_title_matches,
         ["VARCHAR", "VARCHAR", "VARCHAR", "VARCHAR", "BOOLEAN", "BOOLEAN"],
         "BOOLEAN",
+        type=ARROW,
         side_effects=False,
     )
+    # Store the verdict: as a WHERE filter, DuckDB 2 runs it inside the join on tiny batches.
     con.execute("""
-        CREATE OR REPLACE TEMP TABLE p5_title_misses AS
-        SELECT c.cid_a, c.cid_b FROM candidates c
+        CREATE OR REPLACE TEMP TABLE p5_title_checks AS
+        SELECT c.cid_a, c.cid_b,
+               p5_title_match(a.tn, b.tn, a.tn_base, b.tn_base, a.is_notice, b.is_notice) AS ok
+        FROM candidates c
         JOIN papers_norm a ON a.corpusid = c.cid_a
         JOIN papers_norm b ON b.corpusid = c.cid_b
         WHERE c.mask = 16
-          AND NOT p5_title_match(a.tn, b.tn, a.tn_base, b.tn_base, a.is_notice, b.is_notice)
     """)
     con.execute(
-        "DELETE FROM candidates c USING p5_title_misses m "
-        "WHERE c.cid_a = m.cid_a AND c.cid_b = m.cid_b"
+        "DELETE FROM candidates c USING p5_title_checks t "
+        "WHERE NOT t.ok AND c.cid_a = t.cid_a AND c.cid_b = t.cid_b"
     )
-    dropped = _fetch_int(con, "SELECT count(*) FROM p5_title_misses")
-    con.execute("DROP TABLE p5_title_misses")
+    dropped = _fetch_int(con, "SELECT count(*) FROM p5_title_checks WHERE NOT ok")
+    con.execute("DROP TABLE p5_title_checks")
     return dropped
 
 
@@ -2227,7 +2353,7 @@ def _score_one_pair(
         ev |= BIT_SAME_MAG
     if a["tn"] and a["tn"] == b["tn"]:
         ev |= BIT_EXACT_TITLE
-    elif tdist < 0.10:
+    elif a["tn"] and b["tn"] and tdist < 0.10:
         ev |= BIT_NEAR_TITLE
     if jacc is not None and jacc >= 0.5:
         ev |= BIT_AUTHOR_MATCH
@@ -2276,6 +2402,17 @@ def _score_one_pair(
             )
             and not (a["arxiv"] and b["arxiv"] and a["arxiv"] != b["arxiv"])
             and not _journal_conflict(a, b)
+            and rules.has_hide_support(
+                title_a=a["tn"],
+                title_b=b["tn"],
+                authors_a=a["authors"],
+                authors_b=b["authors"],
+                year_gap=ygap,
+                independent_id=(
+                    ev & (BIT_SAME_DOI | BIT_SAME_ARXIV | BIT_SAME_PMID | BIT_SAME_MAG)
+                ).bit_count()
+                >= 2,
+            )
         )
     elif cls == "id_translated":
         tier = "likely"
@@ -2483,6 +2620,7 @@ def _scored_pair_tuple(pos: int, p: Mapping[str, Any]) -> tuple[Any, ...]:
 def _score_candidates_streaming(
     con: duckdb.DuckDBPyConnection,
     guard: MemoryGuard,
+    progress: DetectionProgress | None = None,
 ) -> tuple[int, int]:
     """Stream candidate pairs through Python in bounded batches into DuckDB ``scored_pairs``."""
     _create_scored_pairs_tables(con)
@@ -2566,9 +2704,14 @@ def _score_candidates_streaming(
                 process_batch(first_batch, used)
             del first_batch
 
+        reported = 0
         while batch := reader.fetchmany(LOAD_BATCH):
             process_batch(batch)
             del batch
+            done = scored_count + filtered
+            if progress and done - reported >= PROGRESS_PAIRS:
+                progress("scoring", done, None)
+                reported = done
 
     rec_cache.clear()
     con.execute("DROP TABLE candidates")
@@ -4601,6 +4744,72 @@ def _remove_staged(staged: pathlib.Path, identity: tuple[int, int]) -> None:
         shutil.rmtree(staged)
 
 
+# The gate mutates scored_pairs. Persist its original state and just the tables
+# needed for review, exclusions, closure and flags, never SQL or a live database.
+_REVIEW_TABLES = (
+    "scored_pairs",
+    "pair_series",
+    "candidate_papers_raw",
+    "papers_norm",
+    "generic_titles",
+)
+
+
+def _review_context(options: DetectOptions) -> dict[str, Any]:
+    return {
+        "manifest_sha256": options.manifest_sha256,
+        "rule_version": options.rule_version,
+        "sample_seed": options.sample_seed,
+        "duckdb": duckdb.__version__,
+        "detector_sha256": _file_sha256(pathlib.Path(__file__)),
+        "rules_sha256": _file_sha256(pathlib.Path(rules.__file__)),
+        "prior_items": [_file_sha256(p) for p in options.prior_items],
+        "exclusions": _file_sha256(options.release_exclusions)
+        if options.release_exclusions
+        else None,
+    }
+
+
+def _save_review(
+    con: duckdb.DuckDBPyConnection,
+    root: pathlib.Path,
+    options: DetectOptions,
+    stats: dict[str, Any],
+) -> str:
+    hashes: dict[str, str] = {}
+    for table in _REVIEW_TABLES:
+        path = root / f"{table}.parquet"
+        con.execute(f"COPY {table} TO ? (FORMAT PARQUET, COMPRESSION ZSTD)", [str(path)])
+        hashes[table] = _file_sha256(path)
+    body = json.dumps(
+        {"context": _review_context(options), "sha256": hashes, "stats": stats}
+    ).encode()
+    receipt = root / "receipt.json"
+    receipt.write_bytes(body)
+    return hashlib.sha256(body).hexdigest()
+
+
+def _restore_review(
+    con: duckdb.DuckDBPyConnection, root: pathlib.Path, options: DetectOptions, pin: str
+) -> dict[str, Any]:
+    try:
+        body = (root / "receipt.json").read_bytes()
+        if hashlib.sha256(body).hexdigest() != pin.lower():
+            raise DetectionRefused("Checkpoint receipt SHA-256 mismatch")
+        receipt = json.loads(body)
+        if receipt["context"] != _review_context(options):
+            raise DetectionRefused("Checkpoint inputs, rules or review exclusions changed")
+        for table in _REVIEW_TABLES:
+            path = root / f"{table}.parquet"
+            if path.is_symlink() or _file_sha256(path) != receipt["sha256"][table]:
+                raise DetectionRefused(f"Checkpoint SHA-256 mismatch for {table}")
+            con.execute(f"CREATE TEMP TABLE {table} AS FROM read_parquet(?)", [str(path)])
+        con.execute("CREATE TEMP TABLE candidate_ids AS SELECT corpusid FROM candidate_papers_raw")
+        return cast(dict[str, Any], receipt["stats"])
+    except (OSError, KeyError, ValueError, TypeError, duckdb.InvalidInputException) as exc:
+        raise DetectionRefused(f"Invalid review checkpoint: {exc}") from exc
+
+
 def run_detection(options: DetectOptions) -> DetectResult:
     """Run full, subset, or check-sample duplicate detection and return structured telemetry."""
     if (options.output_dir is None) == (not options.check_sample):
@@ -4630,6 +4839,30 @@ def run_detection(options: DetectOptions) -> DetectResult:
         else options.python_memory_budget
     )
 
+    checkpoint = options.checkpoint_dir
+    checkpoint_pin = options.checkpoint_sha256
+    if checkpoint_pin is not None and checkpoint is None:
+        raise DetectionRefused("--checkpoint-sha256 requires --checkpoint-dir")
+    if checkpoint is not None:
+        if (
+            options.max_papers_parts is not None
+            or options.check_sample
+            or not options.manifest_sha256
+        ):
+            raise DetectionRefused(
+                "Review checkpoints require full detection with --manifest-sha256"
+            )
+        if (
+            options.output_dir is None
+            or checkpoint.resolve().is_relative_to(options.output_dir.resolve())
+            or options.output_dir.resolve().is_relative_to(checkpoint.resolve())
+        ):
+            raise DetectionRefused("Use separate checkpoint and output directories")
+        if checkpoint.resolve().is_relative_to(options.input_dir.resolve()):
+            raise DetectionRefused("Keep review checkpoints outside the input directory")
+        if checkpoint_pin is None and checkpoint.exists():
+            raise DetectionRefused("Choose a new --checkpoint-dir or pin its --checkpoint-sha256")
+    progress = options.progress
     started = time.perf_counter()
     phases: dict[str, float] = {}
     phase_peak_rss_mb: dict[str, float] = {}
@@ -4677,6 +4910,8 @@ def run_detection(options: DetectOptions) -> DetectResult:
         if threads is not None:
             con.execute(f"SET threads = {int(threads)}")
 
+        if progress:
+            progress("verify_export", None, None)
         t0 = time.perf_counter()
         try:
             export = verify_export(
@@ -4710,46 +4945,106 @@ def run_detection(options: DetectOptions) -> DetectResult:
         except ValueError as exc:
             raise DetectionRefused(f"Invalid --python-memory-budget: {exc}") from exc
 
-        t0 = time.perf_counter()
-        try:
-            input_counts = stage_papers(
-                con,
-                options.input_dir,
-                guard,
-                selected_files=selected_files,
-                subset_mode=subset_mode,
-                stage_workers=options.stage_workers,
-                threads=threads,
-                temp_dir=duck_temp_path,
-                check_sample=options.check_sample,
+        if checkpoint and checkpoint_pin:
+            t0 = time.perf_counter()
+            stats = _restore_review(con, checkpoint, options, checkpoint_pin)
+            input_counts = stats["input_counts"]
+            pass_stats = stats["pass_stats"]
+            scored_pairs_count = _fetch_int(con, "SELECT count(*) FROM scored_pairs")
+            p5_lsh_filtered = int(stats["filtered"])
+            guard.report.update(
+                candidate_papers=_fetch_int(con, "SELECT count(*) FROM candidate_ids"),
+                candidate_pairs=stats["pairs"],
+                candidate_pair_bound=stats["bound"],
             )
-        except ValueError as exc:
-            raise DetectionRefused(f"Invalid duplicate export: {exc}") from exc
-        stage_workers_used = int(guard.report.get("stage_workers", 1))
-        phases["stage_papers"] = round(time.perf_counter() - t0, 3)
-        _sample_spill()
-        _record_phase_rss("stage_papers")
+            stage_workers_used = 0
+            phases["restore_checkpoint"] = round(time.perf_counter() - t0, 3)
+            _sample_spill()
+            _record_phase_rss("restore_checkpoint")
+        else:
+            if checkpoint:
+                try:
+                    checkpoint.mkdir(mode=0o700, parents=True, exist_ok=False)
+                except OSError as exc:
+                    raise DetectionRefused(f"Cannot create review checkpoint: {exc}") from exc
+            if progress:
+                progress("prepare_export", None, None)
+            t0 = time.perf_counter()
+            try:
+                input_counts = stage_papers(
+                    con,
+                    options.input_dir,
+                    guard,
+                    selected_files=selected_files,
+                    subset_mode=subset_mode,
+                    stage_workers=options.stage_workers,
+                    threads=threads,
+                    temp_dir=duck_temp_path,
+                    check_sample=options.check_sample,
+                    progress=progress,
+                )
+            except ValueError as exc:
+                raise DetectionRefused(f"Invalid duplicate export: {exc}") from exc
+            stage_workers_used = int(guard.report.get("stage_workers", 1))
+            phases["stage_papers"] = round(time.perf_counter() - t0, 3)
+            _sample_spill()
+            _record_phase_rss("stage_papers")
 
-        t0 = time.perf_counter()
-        pass_stats = _stage_passes(con, guard, title_gate=True, streaming=True)
-        con.execute("DROP TABLE p5_keys")
-        phases["blocking_passes"] = round(time.perf_counter() - t0, 3)
-        _sample_spill()
-        _record_phase_rss("blocking_passes")
+            t0 = time.perf_counter()
+            pass_stats = _stage_passes(
+                con,
+                guard,
+                title_gate=True,
+                streaming=True,
+                progress=progress,
+                scratch=duck_temp_path,
+            )
+            con.execute("DROP TABLE p5_keys")
+            phases["blocking_passes"] = round(time.perf_counter() - t0, 3)
+            _sample_spill()
+            _record_phase_rss("blocking_passes")
 
-        t0 = time.perf_counter()
-        _materialize_candidate_papers(con, guard)
-        phases["candidate_records"] = round(time.perf_counter() - t0, 3)
-        _sample_spill()
-        _record_phase_rss("candidate_records")
+            if progress:
+                progress("candidate_records", None, None)
+            t0 = time.perf_counter()
+            _materialize_candidate_papers(con, guard)
+            phases["candidate_records"] = round(time.perf_counter() - t0, 3)
+            _sample_spill()
+            _record_phase_rss("candidate_records")
 
-        t0 = time.perf_counter()
-        scored_pairs_count, p5_lsh_filtered = _score_candidates_streaming(con, guard)
-        p5_lsh_filtered += int(guard.report.get("p5_title_misses", 0))
-        phases["score_candidates"] = round(time.perf_counter() - t0, 3)
-        _sample_spill()
-        _record_phase_rss("score_candidates")
+            if progress:
+                progress("score_candidates", None, None)
+            t0 = time.perf_counter()
+            scored_pairs_count, p5_lsh_filtered = _score_candidates_streaming(con, guard, progress)
+            p5_lsh_filtered += int(guard.report.get("p5_title_misses", 0))
+            phases["score_candidates"] = round(time.perf_counter() - t0, 3)
+            _sample_spill()
+            _record_phase_rss("score_candidates")
 
+            if progress and duck_temp_path:
+                _checkpoint(
+                    con,
+                    progress,
+                    duck_temp_path,
+                    "scored",
+                    scored_pairs_count,
+                    "SELECT * FROM scored_pairs",
+                )
+            if checkpoint:
+                t0 = time.perf_counter()
+                checkpoint_pin = _save_review(
+                    con,
+                    checkpoint,
+                    options,
+                    {
+                        "input_counts": input_counts,
+                        "pass_stats": pass_stats,
+                        "filtered": p5_lsh_filtered,
+                        "pairs": guard.report["candidate_pairs"],
+                        "bound": guard.report["candidate_pair_bound"],
+                    },
+                )
+                phases["save_checkpoint"] = round(time.perf_counter() - t0, 3)
         subset_papers = int(input_counts["papers"])
         scale_factor = (
             round(manifest_papers_total / subset_papers, 4)
@@ -4815,6 +5110,8 @@ def run_detection(options: DetectOptions) -> DetectResult:
         prev_keeps = load_prev_keeps(con, options.prev_groups)
         room = max(guard.budget - int(guard.report.get("total_bytes_projected", 0)), 0)
 
+        if progress:
+            progress("quality_gate", None, None)
         t0 = time.perf_counter()
         gate_config = GateConfig(
             output_dir=work_output_dir,
@@ -4843,6 +5140,8 @@ def run_detection(options: DetectOptions) -> DetectResult:
         _sample_spill()
         _record_phase_rss("quality_gate")
 
+        if progress:
+            progress("closure", None, None)
         t0 = time.perf_counter()
         closure_stats = _build_groups_and_links_streaming(
             con=con,
@@ -4878,6 +5177,8 @@ def run_detection(options: DetectOptions) -> DetectResult:
         _sample_spill()
         _record_phase_rss("closure")
 
+        if progress:
+            progress("write_outputs", None, None)
         t0 = time.perf_counter()
         con.execute(
             f"""
@@ -5027,6 +5328,8 @@ def run_detection(options: DetectOptions) -> DetectResult:
         counts["export"] = export_summary
         counts["memory_preflight"] = guard.report
         counts["quality_gate"] = gate
+        if checkpoint_pin:
+            counts["checkpoint_sha256"] = checkpoint_pin
         counts["telemetry"] = telemetry.model_dump(mode="json")
         (work_output_dir / "counts.json").write_text(json.dumps(counts, indent=2), encoding="utf-8")
 
@@ -5069,6 +5372,7 @@ def run_detection(options: DetectOptions) -> DetectResult:
             wall_seconds=total_wall,
             peak_rss_bytes=rss,
             duckdb_spill_peak_bytes=spill_peak,
+            checkpoint_sha256=checkpoint_pin,
             output_dir=str(published_dir),
             telemetry=telemetry,
         )

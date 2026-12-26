@@ -71,6 +71,8 @@ class DetectDuplicates(BaseModel):
     judgments: tuple[Path, Path] | None = None
     human_answers: Path | None = None
     max_papers_parts: PositiveInt | None = None
+    checkpoint_dir: Path | None = None
+    checkpoint_sha256: Sha256Hex | None = None
 
     @model_validator(mode="after")
     def _validate_mode(self) -> Self:
@@ -115,6 +117,8 @@ class DetectDuplicates(BaseModel):
             sample_seed=self.sample_seed,
             judgments=self.judgments,
             human_answers=self.human_answers,
+            checkpoint_dir=self.checkpoint_dir,
+            checkpoint_sha256=self.checkpoint_sha256,
             max_papers_parts=self.max_papers_parts,
         )
 
@@ -175,6 +179,7 @@ class DetectResult(BaseModel):
     paper_flags_rows: NonNegativeInt = 0
     hidden_records: NonNegativeInt = 0
     wall_seconds: NonNegativeFloat
+    checkpoint_sha256: Sha256Hex | None = None
     peak_rss_bytes: NonNegativeInt
     duckdb_spill_peak_bytes: NonNegativeInt
     output_dir: str | None = None

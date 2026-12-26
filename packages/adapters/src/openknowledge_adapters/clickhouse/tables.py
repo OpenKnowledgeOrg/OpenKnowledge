@@ -32,7 +32,7 @@ from openknowledge_contracts.sources import contract_for
 from openknowledge_contracts.tables import DatasetContract
 from openknowledge_contracts.tables.clickhouse import version_expression
 from openknowledge_contracts.tables.contract import REMOVED
-from openknowledge_core.ingestion.errors import TableRejected
+from openknowledge_core.ingestion.errors import TableAccessDenied, TableRejected
 from openknowledge_core.ingestion.models import (
     AppliedRelease,
     Duplicates,
@@ -311,6 +311,21 @@ class ClickHouseAppliedReleases:
             **({} if target_uuid is None else {"uuid": str(target_uuid)}),
         )
         return AppliedRelease.model_validate(rows[0]) if rows else None
+
+
+async def require_free(client: ClickHouseClient, needed: int, action: str) -> None:
+    try:
+        disk = await client.rows("SELECT free_space FROM system.disks WHERE name = 'default'")
+    except TableAccessDenied:
+        raise TableAccessDenied(
+            f"{action} checks free disk first; grant SELECT ON system.disks"
+        ) from None
+    free = int(disk[0]["free_space"])
+    if free < needed:
+        raise TableRejected(
+            f"{action} needs about {needed // 2**30} GiB free, but the disk "
+            f"has {free // 2**30} GiB; nothing was built"
+        )
 
 
 def _contract(dataset: DatasetName) -> DatasetContract:

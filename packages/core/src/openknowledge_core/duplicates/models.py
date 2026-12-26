@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Literal, NamedTuple, get_args
@@ -34,7 +35,7 @@ PREFIX = "duplicates/input"
 OUTPUT_PREFIX = "duplicates/output"
 DETECT_FAMILY = "duplicates-detect"
 """The Batch label of duplicate detection jobs, keeping archive downloads from adopting them."""
-DEFAULT_RULE_VERSION = "v2.2"
+DEFAULT_RULE_VERSION = "v2.3"
 DEFAULT_SAMPLE_SEED = 20261207
 
 ExportId = Annotated[str, StringConstraints(pattern=r"^\d{8}$")]
@@ -287,6 +288,9 @@ class DetectTelemetry(BaseModel):
     worker_peak_rss_bytes: NonNegativeInt | None = None
 
 
+type DetectionProgress = Callable[[str, int | None, Path | None], None]
+
+
 @dataclass(frozen=True)
 class DetectOptions:
     """Adapter-level parameters for running local DuckDB duplicate detection."""
@@ -309,6 +313,9 @@ class DetectOptions:
     judgments: tuple[Path, Path] | None = None
     human_answers: Path | None = None
     max_papers_parts: int | None = None
+    progress: DetectionProgress | None = None
+    checkpoint_dir: Path | None = None
+    checkpoint_sha256: str | None = None
 
 
 def select_subset_parts(

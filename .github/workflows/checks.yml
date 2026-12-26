@@ -109,6 +109,10 @@ jobs:
             extra: encoder-cpu
             module: openknowledge_adapters.encoders
             tests: packages/adapters/tests/encoders
+          - package: openknowledge-adapters
+            extra: encoder-cpu
+            module: openknowledge_adapters.citation_intent
+            tests: packages/adapters/tests/citation_intent
           - package: openknowledge-pipelines
             tests: pipelines/tests
     steps:

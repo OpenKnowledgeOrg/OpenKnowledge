@@ -59,7 +59,7 @@ def test_full_spot_highmem_spec_with_scratch_disk_and_preemption_retry() -> None
     assert task["volumes"] == [{"deviceName": "scratch", "mountPath": "/mnt/disks/scratch"}]
 
     instance = spec["allocationPolicy"]["instances"][0]["policy"]
-    assert instance["machineType"] == "n2-highmem-16"
+    assert instance["machineType"] == "n2-highmem-48"
     assert instance["provisioningModel"] == "SPOT"
     assert instance["bootDisk"] == {"type": "pd-balanced", "sizeGb": "100"}
     assert instance["disks"] == [
