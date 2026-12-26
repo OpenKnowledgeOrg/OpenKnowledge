@@ -214,7 +214,9 @@ GRANT feedback_writer TO app_runtime;
 
 Whoever reads feedback needs `feedback_reader`, which lists entries, marks them and deletes them,
 and reads `id` and `subject` of an account, the WorkOS user with the address. A login of its own
-also needs `CONNECT` on the database. One address can send 5 at once and then one every 6 minutes, and everybody together 1,000 a day.
+also needs `CONNECT` on the database. One address can send 5 at once and then one every 6 minutes,
+and everybody together 1,000 a day. Both counts are in the app's memory, so a restart sets them back
+to zero.
 
 ## Public search
 
