@@ -56,6 +56,7 @@ from openknowledge_core.ingestion import (
     OpenAlexLoadResult,
     PinRelease,
 )
+from openknowledge_core.ingestion.commands import LoadS2orcContexts
 from openknowledge_core.ingestion.families import ArchiveFamily, archive_family
 from openknowledge_pipelines import bootstrap
 from openknowledge_pipelines.settings import (
@@ -661,6 +662,27 @@ def load_diff(from_release: str, release: str, dataset: str, bucket: str, prefix
     async def run() -> LoadDiffResult:
         async with bootstrap.open_load_service(settings) as service:
             return await bootstrap.load_flows(service, settings).diff(command)
+
+    _run_load(run)
+
+
+@s2.command(
+    "load-s2orc-contexts",
+    help="Replace s2orc_citation_contexts with the sentences of a finished S2ORC v2 join.",
+)
+@click.option("--bucket", required=True, help="Bucket holding the join's output.")
+@click.option("--prefix", required=True, help="Folder of the join that holds its success.json.")
+@click.option("--expect-mentions", type=click.IntRange(min=1), help="Refuse any other total.")
+def load_s2orc_contexts(bucket: str, prefix: str, expect_mentions: int | None) -> None:
+    rules = {**OPTION_RULES, "prefix": "--prefix must be a folder with no empty, '.' or '..' part"}
+    command = _command(
+        LoadS2orcContexts, rules, bucket=bucket, prefix=prefix, expect_mentions=expect_mentions
+    )
+    settings = _settings(LoadSettings)
+
+    async def run() -> BaseModel:
+        async with bootstrap.open_s2orc_contexts_load(settings) as service:
+            return await service.load(command)
 
     _run_load(run)
 

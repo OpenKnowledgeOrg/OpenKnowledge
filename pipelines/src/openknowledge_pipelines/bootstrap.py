@@ -58,6 +58,7 @@ from openknowledge_core.ingestion.errors import IngestionError
 from openknowledge_core.ingestion.families import ArchiveFamily
 from openknowledge_core.ingestion.measurement import LoadObservation
 from openknowledge_core.ingestion.ports import LoadTelemetry, ReadTables
+from openknowledge_core.ingestion.s2orc_contexts import S2orcContextsLoad
 from openknowledge_core.search import IndexPapers, SearchIndexService
 from openknowledge_core.search.commands import IndexPapersResult
 from openknowledge_pipelines.settings import (
@@ -289,6 +290,24 @@ async def open_index_load(settings: LoadSettings) -> AsyncGenerator[EmbeddingInd
         yield EmbeddingIndexLoad(
             store=store,
             index=ch.locations,
+            applied=ch.applied,
+            producer=producer(settings),
+            clock=lambda: datetime.now(UTC),
+        )
+
+
+@asynccontextmanager
+async def open_s2orc_contexts_load(
+    settings: LoadSettings,
+) -> AsyncGenerator[S2orcContextsLoad, None]:
+    async with (
+        gcs.connect(_gcs(settings)) as store,
+        clickhouse.connect(_clickhouse(settings, settings.clickhouse_timeout_seconds)) as ch,
+    ):
+        yield S2orcContextsLoad(
+            store=store,
+            tables=ch.tables,
+            contexts=ch.s2orc_contexts,
             applied=ch.applied,
             producer=producer(settings),
             clock=lambda: datetime.now(UTC),

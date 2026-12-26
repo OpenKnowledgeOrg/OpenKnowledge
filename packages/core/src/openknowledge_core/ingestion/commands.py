@@ -4,7 +4,15 @@ from __future__ import annotations
 
 from typing import Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, NonNegativeInt, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    NonNegativeInt,
+    PositiveInt,
+    model_validator,
+)
 
 from openknowledge_contracts.datasets import DatasetName, DiffPart, ReleaseId, ShardRef
 from openknowledge_contracts.manifests import BucketName, ObjectPath, ObjectPrefix
@@ -172,6 +180,26 @@ class LoadDiffResult(BaseModel):
     identical_duplicates: NonNegativeInt
     enriched_duplicates: NonNegativeInt = 0
     manifests: tuple[ObjectPath, ...]
+
+
+class LoadS2orcContexts(BaseModel):
+    """The citing sentences of one finished S2ORC v2 join, for the pairs S2 has no context for."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    bucket: BucketName
+    prefix: ObjectPrefix
+    expect_mentions: PositiveInt | None = None
+    """The join counts mentions over all cohorts only, so this number comes from elsewhere."""
+
+
+class LoadS2orcContextsResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    source_release: ReleaseId
+    graph_release: ReleaseId
+    pairs: NonNegativeInt
+    mentions: NonNegativeInt
 
 
 class BatchDownloadResult(BaseModel):
