@@ -38,22 +38,27 @@ class Store:
         async with self.engine.begin() as c:
             return (await c.execute(text(sql), dict(a=self.account, **params))).one_or_none()
 
-    async def disconnect(self) -> Credentials | None:
+    async def disconnect(self, connection: UUID | None) -> Credentials | None:
+        temp = self.temp
+        if temp and connection is not None and temp.generation != connection:
+            temp = None
         row = await self._one(
             """
             DELETE FROM app.zotero_connections WHERE account_id=:a
             AND (CAST(:generation AS uuid) IS NULL OR generation=:generation) RETURNING *
             """,
-            generation=self.temp.generation if self.temp else None,
+            generation=temp.generation if temp else connection,
         )
-        if self.temp:
+        if connection is not None and not row and not temp:
+            raise Problem(409, "zotero_connection_changed")
+        if temp:
             if not row:
                 self.remaining = bool(
                     await self._one("""
                     SELECT 1 FROM app.zotero_connections WHERE account_id=:a AND sealed IS NOT NULL
                     """)
                 )
-            return Credentials(user=self.temp.user, key=SecretStr(self.temp.key))
+            return Credentials(user=temp.user, key=SecretStr(temp.key))
         if row and row.sealed:
             try:
                 return self.open(row)
@@ -116,7 +121,7 @@ class Store:
             raise Problem(409, "zotero_expired")
 
     @asynccontextmanager
-    async def connected(self, client: Zotero) -> AsyncGenerator[int]:
+    async def connected(self, client: Zotero) -> AsyncGenerator[tuple[int, UUID]]:
         row = await self._one(
             """
             UPDATE app.zotero_connections SET lease=:id,busy_until=now()+interval '45 seconds'
@@ -141,7 +146,12 @@ class Store:
             else:
                 raise Problem(409, "zotero_reconnect" if self.temp else "zotero_disconnected")
             await client.check()
-            yield client.credentials.user
+            yield client.credentials.user, row.generation
+        except Problem as error:
+            if error.code in {"zotero_reconnect", "zotero_denied", "zotero_permissions"}:
+                # A stale cookie must never offer to disconnect its replacement.
+                error.connection = self.temp.generation if self.temp else row.generation
+            raise
         finally:
             await self._one(
                 """

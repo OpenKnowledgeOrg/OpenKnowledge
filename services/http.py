@@ -65,7 +65,7 @@ def api(name: str, lifespan: Lifespan[FastAPI] | None = None) -> FastAPI:
     @app.exception_handler(HTTPException)
     async def error(request: Request, exc: Exception) -> Response:
         if isinstance(exc, Problem):
-            response = failure(request, exc.status, exc.code)
+            response = failure(request, exc.status, exc.code, connection=exc.connection)
             if exc.retry_after is not None:
                 response.headers["Retry-After"] = str(exc.retry_after)
             return response
@@ -85,6 +85,14 @@ async def read_json[T: BaseModel](request: Request, model: type[T], *, limit: in
         != "application/json"
     ):
         raise Problem(400, "invalid_parameter")
+    body = await read_body(request, limit=limit)
+    try:
+        return model.model_validate_json(body)
+    except ValidationError:
+        raise Problem(400, "invalid_parameter") from None
+
+
+async def read_body(request: Request, *, limit: int) -> bytearray:
     body = bytearray()
     try:
         async with asyncio.timeout(BODY_SECONDS):
@@ -92,13 +100,11 @@ async def read_json[T: BaseModel](request: Request, model: type[T], *, limit: in
                 if len(body) + len(chunk) > limit:
                     raise Problem(413, "payload_too_large")
                 body.extend(chunk)
-        return model.model_validate_json(body)
+        return body
     except ClientDisconnect:
         raise Problem(400, "client_disconnected") from None
     except TimeoutError:
         raise Problem(408, "request_timeout") from None
-    except ValidationError:
-        raise Problem(400, "invalid_parameter") from None
 
 
 @asynccontextmanager

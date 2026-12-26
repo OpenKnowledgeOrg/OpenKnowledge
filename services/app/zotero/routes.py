@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 import httpx
 from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel, SecretStr, StrictBool, TypeAdapter
+from pydantic import BaseModel, SecretStr, StrictBool, TypeAdapter, ValidationError
 
 from openknowledge_contracts.library import MAX_LIBRARY_BODY
 from services.app import export
@@ -32,7 +32,7 @@ from services.app.zotero.client import (
     revoke,
     temporary,
 )
-from services.http import Problem, read_json
+from services.http import Problem, read_body, read_json
 
 REQUEST_SECONDS = 40
 _COOKIE = "__Host-ok_zotero"
@@ -69,6 +69,7 @@ class Authorization(BaseModel):
 
 
 class Connection(BaseModel):
+    connection: UUID
     user: int
     username: str
     stay_connected: bool
@@ -79,6 +80,10 @@ class Connection(BaseModel):
 class Collections(Connection):
     data: list[Collection]
     next_start: int | None
+
+
+class Ending(BaseModel, extra="forbid"):
+    connection: UUID | None
 
 
 class Disconnected(BaseModel):
@@ -251,6 +256,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
                 raise
             sessions.cookies.clear(response, _COOKIE)
             return Connection(
+                connection=store.lease,
                 notes=client.notes,
                 user=credentials.user,
                 username=username,
@@ -262,9 +268,15 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
     async def disconnect(request: Request, response: Response) -> Disconnected:
         async with remote() as client:
             store, _ = await checked(request)
-            sessions.cookies.clear(response, TEMP)
-            sessions.cookies.clear(response, _COOKIE)
-            client.credentials = await store.disconnect()
+            body = await read_body(request, limit=1024)
+            try:
+                connection = Ending.model_validate_json(body).connection if body else None
+            except ValidationError:
+                raise Problem(422, "invalid_parameter") from None
+            client.credentials = await store.disconnect(connection)
+            if connection is None or (store.temp and store.temp.generation == connection):
+                sessions.cookies.clear(response, TEMP)
+                sessions.cookies.clear(response, _COOKIE)
             revoked = client.credentials is not None and await revoke(
                 client, client.credentials.key.get_secret_value()
             )
@@ -276,10 +288,14 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
     ) -> Collections:
         async with remote() as client:
             store, grant = await checked(request)
-            async with limiter.hold(grant.subject, ZOTERO), store.connected(client) as user:
+            async with (
+                limiter.hold(grant.subject, ZOTERO),
+                store.connected(client) as (user, connection),
+            ):
                 page = await client.api(f"/collections?limit=100&start={start}")
                 data = [c.data for c in TypeAdapter(list[Entry]).validate_python(page)]
                 return Collections(
+                    connection=connection,
                     notes=client.notes,
                     user=user,
                     username=client.username,
@@ -298,7 +314,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
             async with sessions.account(request, grant) as account:
                 store = Store(engine, account.id, cipher)
                 store.temp = temporary(request, grant.sid, cipher)
-            async with limiter.hold(grant.subject, ZOTERO), store.connected(client) as user:
+            async with limiter.hold(grant.subject, ZOTERO), store.connected(client) as (user, _):
                 if user != query.user:
                     raise Problem(409, "zotero_account_changed")
                 if query.notes and not client.notes:
