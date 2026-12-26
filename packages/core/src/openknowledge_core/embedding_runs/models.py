@@ -24,6 +24,7 @@ from pydantic import (
     NonNegativeFloat,
     NonNegativeInt,
     PositiveInt,
+    StrictBool,
     StringConstraints,
     model_validator,
 )
@@ -359,6 +360,57 @@ class VectorReceipt(Document):
     completed_at: AwareDatetime
 
 
+class ValidationCheck(BaseModel):
+    """What a validation found of one shard; only ``done`` ones have vectors."""
+
+    model_config = ConfigDict(frozen=True)
+
+    shard: NonNegativeInt
+    status: Literal["done", "empty"]
+    vectors_generation: PositiveInt | None = None
+    rows: NonNegativeInt | None = None
+    int8_cosine_min: float | None = None
+    norms: dict[TextSource, tuple[float, float, float]] | None = None
+
+    @model_validator(mode="after")
+    def _matches_its_status(self) -> Self:
+        for value in (self.vectors_generation, self.rows):
+            if (value is not None) != (self.status == "done"):
+                raise ValueError("a done shard has a generation and rows, an empty one neither")
+        return self
+
+
+class ValidationReport(BaseModel):
+    """``reports/validation-<name>.json``, which a load and a cleanup rely on."""
+
+    model_config = ConfigDict(frozen=True)
+
+    run: RunId
+    config_sha256: Sha256Hex
+    shards: tuple[NonNegativeInt, ...]
+    passed: StrictBool
+    failures: tuple[str, ...]
+    checks: tuple[ValidationCheck, ...]
+    """One per shard that is done or empty."""
+    written_at: AwareDatetime
+
+    @model_validator(mode="after")
+    def _passed_without_failures(self) -> Self:
+        if self.passed == bool(self.failures):
+            raise ValueError("a validation passed if and only if it has no failures")
+        return self
+
+    def covers(self, config: RunConfig, shards: int) -> bool:
+        """Whether it passed for every one of ``shards`` shards of ``config``'s run."""
+        every = list(range(shards))
+        return (
+            self.passed
+            and (self.run, self.config_sha256) == (config.run, config.sha256)
+            and sorted(self.shards) == every
+            and sorted(check.shard for check in self.checks) == every
+        )
+
+
 class EmbedJob(BaseModel):
     """Embed these shards of one run, one Batch task each."""
 
@@ -370,6 +422,14 @@ class EmbedJob(BaseModel):
     image_digest: ImageDigest
     phase: Phase
     operation_id: UUID = Field(default_factory=uuid4)
+
+
+class DiskSpace(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    total: PositiveInt
+    used: NonNegativeInt
+    """In bytes, with what running merges will still write."""
 
 
 class JobSummary(BaseModel):

@@ -331,6 +331,60 @@ def _require_types(held: pa.Schema, columns: tuple[str, ...]) -> None:
             raise ValueError(f"the column {name} is {kind}")
 
 
+def write_lookup_rows(source: Path, file: Path, config: RunConfig, shard: int) -> int:
+    """Write an ``ok-emb-v1`` shard as the rows of a lookup table, and return how many.
+
+    The int8 values and scales stay as the run stored them, only packed into one binary value per
+    paper: normalizing them would mean quantizing twice. Whoever reads them normalizes instead.
+    """
+    start, stop = shard * config.shard_width, (shard + 1) * config.shard_width
+    schema = pa.schema(
+        [
+            pa.field("corpusid", pa.uint64(), nullable=False),
+            pa.field("text_source", pa.string(), nullable=False),
+            pa.field("vector_int8", pa.binary(config.dim), nullable=False),
+            pa.field("scale", pa.float32(), nullable=False),
+        ]
+    )
+    rows, last = 0, start - 1
+    try:
+        with pq.ParquetFile(source) as parquet, pq.ParquetWriter(file, schema) as sink:
+            held = parquet.schema_arrow
+            _require_config(held, config, f"shard {shard}")
+            if held.field("vector_int8").type != pa.list_(pa.int8(), config.dim):
+                raise ShardInvalid(f"shard {shard} does not hold {config.dim} int8 values per row")
+            for piece in parquet.iter_batches(batch_size=20_000, columns=schema.names):  # pyright: ignore[reportUnknownMemberType]
+                corpusids, kinds, vectors, scales = (
+                    cast("pa.Array[Any]", piece.column(name)) for name in schema.names
+                )
+                if any(column.null_count for column in (corpusids, kinds, vectors, scales)):
+                    raise ShardInvalid(f"shard {shard} holds null values")
+                ids = cast("npt.NDArray[np.uint64]", corpusids.to_numpy())
+                ascending = int(ids[0]) > last and bool((ids[1:] > ids[:-1]).all())
+                if not ascending or int(ids[-1]) >= stop:
+                    raise ShardInvalid(
+                        f"shard {shard}'s corpus IDs do not ascend within {start} to {stop - 1}"
+                    )
+                scale = cast("npt.NDArray[np.float32]", scales.to_numpy())
+                if not (np.isfinite(scale) & (scale > 0)).all():
+                    raise ShardInvalid(f"shard {shard} has a scale that is not a positive number")
+                if not set(cast(list[str], kinds.unique().to_pylist())) <= set(TEXT_SOURCES):
+                    raise ShardInvalid(f"shard {shard} has an unknown text source")
+                columns = [corpusids, kinds, _packed(vectors, config.dim), scales]
+                sink.write_batch(pa.RecordBatch.from_arrays(columns, schema=schema))  # pyright: ignore[reportUnknownMemberType]
+                rows, last = rows + piece.num_rows, int(ids[-1])
+    except (OSError, ValueError, KeyError, pa.ArrowException) as exc:
+        raise ShardInvalid(f"shard {shard} is not a readable {SCHEMA} file: {exc}") from None
+    return rows
+
+
+def _packed(vectors: pa.Array[Any], dim: int) -> pa.Array[Any]:
+    """Lists of int8 as one binary value each, over the same memory."""
+    values = cast("npt.NDArray[np.int8]", vectors.flatten().to_numpy())  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+    buffers = [None, pa.py_buffer(values)]
+    return pa.Array.from_buffers(pa.binary(dim), len(vectors), buffers)  # pyright: ignore[reportUnknownMemberType]
+
+
 def _rows_of(
     file: pq.ParquetFile, wanted: npt.NDArray[np.uint64], columns: tuple[str, ...]
 ) -> Iterator[tuple[pa.RecordBatch, npt.NDArray[np.uint64], npt.NDArray[np.intp]]]:

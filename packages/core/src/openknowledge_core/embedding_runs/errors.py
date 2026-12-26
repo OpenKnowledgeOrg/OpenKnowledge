@@ -13,3 +13,7 @@ class ShardInvalid(IngestionError):
 
 class EncoderUnavailable(IngestionError):
     """The task found no GPU or no model weights; a retry on the same image will not help."""
+
+
+class VectorStoreInvalid(IngestionError):
+    """A vector store answered with data this code cannot use, as of another dimension."""

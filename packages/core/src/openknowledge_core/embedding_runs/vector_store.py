@@ -12,6 +12,7 @@ from collections.abc import Mapping, Sequence
 import numpy as np
 import numpy.typing as npt
 
+from openknowledge_core.embedding_runs.errors import VectorStoreInvalid
 from openknowledge_core.embedding_runs.models import (
     EmbeddingBatch,
     PaperMetadataPayload,
@@ -19,11 +20,20 @@ from openknowledge_core.embedding_runs.models import (
     TextSource,
     VectorFilter,
 )
-from openknowledge_core.embedding_runs.ports import VectorLookup, VectorSearch
+from openknowledge_core.embedding_runs.ports import (
+    ClickHouseVectorRows,
+    VectorLookup,
+    VectorSearch,
+)
 from openknowledge_core.embedding_runs.provider import InMemoryEmbeddingProvider, distinct
-from openknowledge_core.embedding_runs.shards import l2_normalize
+from openknowledge_core.embedding_runs.shards import (
+    MAX_CORPUSID,
+    dequantize_int8,
+    l2_normalize,
+)
 
 __all__ = [
+    "ClickHouseVectorLookup",
     "CompositeVectorStore",
     "InMemoryVectorStore",
     "PaperMetadataPayload",
@@ -152,6 +162,60 @@ class CompositeVectorStore:
         return await self._search.recommend(
             positive_ids, negative_ids, limit=limit, filters=filters
         )
+
+
+class ClickHouseVectorLookup:
+    """Unit vectors from a table of signed int8 values and a scale per paper."""
+
+    def __init__(
+        self, rows: ClickHouseVectorRows, dim: int, model_id: str, *, run: str | None = None
+    ) -> None:
+        self._rows = rows
+        self._dim = dim
+        self._model_id = model_id
+        self._run = run
+
+    async def get_vectors(self, corpusids: Sequence[int]) -> EmbeddingBatch:
+        ids = _point_ids(corpusids)
+        rows = await self._rows.fetch_int8_rows(ids) if ids else ()
+        for corpusid, values, scale in rows:
+            if len(values) != self._dim:
+                raise VectorStoreInvalid(
+                    f"ClickHouse gave {len(values)} bytes for corpus ID {corpusid}, not {self._dim}"
+                )
+            if scale <= 0:
+                raise VectorStoreInvalid(
+                    f"ClickHouse gave the scale {scale} for corpus ID {corpusid}"
+                )
+        quantized = np.frombuffer(b"".join(values for _, values, _ in rows), dtype=np.int8)
+        scales = np.array([scale for _, _, scale in rows], dtype=np.float32)
+        vectors = dequantize_int8(quantized.reshape(-1, self._dim), scales)
+        found = {row[0]: vector for row, vector in zip(rows, vectors, strict=True)}
+        return await _batch(
+            found, corpusids, "ClickHouse", dim=self._dim, model_id=self._model_id, run=self._run
+        )
+
+
+async def _batch(
+    found: Mapping[int, npt.NDArray[np.floating]],
+    corpusids: Sequence[int],
+    backend: str,
+    *,
+    dim: int,
+    model_id: str,
+    run: str | None = None,
+) -> EmbeddingBatch:
+    """A backend's vectors, checked and normalized as the in-memory provider does it."""
+    try:
+        provider = InMemoryEmbeddingProvider(found, model_id=model_id, dim=dim, run=run)
+    except ValueError as exc:
+        raise VectorStoreInvalid(f"{backend} gave an unusable vector: {exc}") from None
+    return await provider.fetch(corpusids)
+
+
+def _point_ids(corpusids: Sequence[int]) -> list[int]:
+    """The distinct IDs a UInt64 can hold; the others are in no store."""
+    return [corpusid for corpusid in distinct(corpusids) if 0 <= corpusid <= MAX_CORPUSID]
 
 
 def _examples(

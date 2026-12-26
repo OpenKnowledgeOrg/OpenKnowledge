@@ -191,6 +191,7 @@ Code that needs vectors takes a `VectorStore` and does not know the backend. The
 | Backend | A | B |
 |---|---|---|
 | `GraniteParquetProvider`, `InMemoryEmbeddingProvider`, `NullEmbeddingProvider` | yes | no |
+| `ClickHouseVectorLookup` (table `paper_vectors`) | yes | no |
 | `InMemoryVectorStore` (exact, for tests and small sets) | yes | yes |
 
 `CompositeVectorStore(lookup, search)` joins an A and a B backend; both must hold the same model's
@@ -204,6 +205,120 @@ vectors.
 - **Examples without a vector:** `recommend` in memory ignores them. Check them with
   `get_vectors` first.
 - **Unknown metadata:** a paper whose value is unknown fails any filter on it.
+
+## Lookup table `paper_vectors`
+
+Migration `00057` creates it and `okp embeddings load-vectors` fills it. `ClickHouseVectorLookup`
+reads papers from anywhere in the corpus without downloading their shards.
+
+- **Values:** `vector_int8` holds the shard's 768 int8 values unchanged. Times `scale` they are the
+  model's raw output, about 30 long. `ClickHouseVectorLookup` returns unit vectors; SQL that reads
+  the table must normalize them itself.
+- **Reads:** take the latest row per paper with `ORDER BY corpusid, loaded_at DESC,
+  source_generation DESC LIMIT 1 BY corpusid`. That reads less than `FINAL`, which is also correct.
+- **Migration order:** goose refuses a migration numbered below the latest applied one, so `00055`
+  and `00056` have to be applied before `00057`.
+
+```sh
+okp embeddings load-vectors --run granite-r2-v1 --bucket openknowledge-508216-curated --shards all --dry-run
+okp embeddings load-vectors --run granite-r2-v1 --bucket openknowledge-508216-curated --shards all
+```
+
+- **Resuming:** rerun the same command. Every row carries the GCS generation of its shard, so
+  shards that are whole are skipped, and shards that are partial or were embedded again are loaded.
+- **Validation first:** the load is refused unless `okp embeddings validate --shards all --name all`
+  has passed, also for a load of a few shards, so an incomplete run cannot be loaded.
+  `--validation` takes another report name. A selected shard that was embedded again since then,
+  or whose receipt now claims other rows, needs a new validation.
+- **Checks:** each download must match its CRC32C and the run's config. Each shard's papers are
+  counted after its insert and once more at the end.
+- **Shards with fewer papers than before:** the load stops until the old rows are deleted, since
+  lookups would still return them. See [Removing a shard](#removing-a-shard).
+- **One loader at a time:** the Prefect limit `clickhouse` ensures it. Two loaders would insert the
+  same shards twice. That never gives wrong vectors, but copies in parts that are together above
+  1 GiB are not merged and keep taking disk.
+- **After a refused or interrupted load** its admission slot stays held, as for
+  [every load](deployment.md#deployment-admission). A dry run takes none and reports the same
+  refusals, so do one first.
+- **Schedule:** a full load holds the only ClickHouse loader slot for hours. Run it apart from #190,
+  #199, the import nights and the ClickHouse upgrade in Infra #100.
+- **Go-ahead:** the migration, the grants and the load each wait for their own go from the owner of
+  the ClickHouse server.
+- **Grants:** `SELECT, INSERT` on `paper_vectors` and `SELECT` on `system.disks`.
+
+### Disk use of a load
+
+The load refuses to start if the disk could pass 80%. Before each shard it checks again, with the
+same reserve for merges, and waits up to 30 minutes for merges to finish and their old parts to go.
+If that does not help, it stops, and a rerun continues.
+
+ClickHouse keeps the parts that a merge replaced for 8 minutes by default, and they count as used.
+This table keeps them for 30 seconds. The disk has 1,477 GiB, and 80% of it is 1,181 GiB. The
+919 GiB were read before #190, so before the load take a new reading once #190 and #199 are done,
+and a dry run, whose `disk_share_at_most` is the figure to compare:
+
+| | GiB | Basis |
+|---|---|---|
+| Used before #190 | 919 | measured on the server |
+| Added by #190 | about 13 | estimated |
+| 242.2 million rows at 790 bytes | 178 | calculated; 774 to 778 bytes measured on generated vectors |
+| Merges running at once: 32, ClickHouse's default limit, of 1 GiB each | 32 | calculated |
+| Parts already replaced: 560 MiB/s for 40 s | 22 | calculated |
+| Highest use | about 1,164 (78.8%) | calculated; about 17 GiB below the limit |
+
+- **560 MiB/s** is the most a 1,500 GB `pd-balanced` disk writes, by Google's formula. Merges cannot
+  replace parts faster than they write new ones. The 40 s are the 30 s the parts are kept, up to 5 s
+  until ClickHouse looks for them, and 5 s to delete them. A query that still reads an old part
+  holds it longer.
+- **Measured, not on the server:** 160 shards of generated vectors, 11.6 GiB, one every 3 seconds
+  into ClickHouse 26.8 on a Mac, with old parts counted. The table peaked at 13.7 GiB, 1.18 times
+  its final size, and was back to 11.6 GiB within 35 seconds. With the default 8 minutes and merges
+  of 2 GiB it peaked at 30.6 GiB, 2.64 times. Without the 3 seconds, at 0.2 seconds per shard, this
+  table took 11.9 GiB beside its active parts, still far below the 54 GiB reserved.
+- **More parts:** the 1 GiB limit leaves about 500 parts for a full run, calculated from the 360 to
+  430 MiB they had in that test. 2,000 IDs took 75 ms with 245 parts and 113 ms with 490, on
+  4.9 million generated rows that were already cached.
+- **Power loss:** ClickHouse keeps old parts because it does not `fsync` new ones by default, so a
+  power loss could damage a merged part after its sources are gone. This table syncs each inserted
+  and merged part before it counts, so 30 seconds are enough. If a part is damaged anyway, as tried
+  by cutting its file short, ClickHouse sets it aside at the next start and its papers are missing
+  from lookups. Nothing reports that by itself, but a rerun of the load counts every shard and loads
+  the incomplete ones again. A changed byte inside a vector is not noticed until a query reads it,
+  which then fails on the checksum. By default ClickHouse refuses to load a table with more than
+  1 GiB of damaged parts.
+- **Other tables** keep ClickHouse's defaults, so their merges can still take more. Never run
+  `OPTIMIZE … FINAL` on `paper_vectors`: it ignores the 1 GiB limit.
+- **A second full run** would reach about 90%, so it needs a larger disk or the first run's
+  partition dropped.
+
+### Removing a shard
+
+Shard `s` holds the corpus IDs from `s * 100000` up to `(s + 1) * 100000`. For shard 15:
+
+```sql
+ALTER TABLE paper_vectors DELETE IN PARTITION '<run>'
+WHERE corpusid >= 1500000 AND corpusid < 1600000 SETTINGS mutations_sync = 1
+```
+
+Then rerun the load, which inserts the shard again if it still has papers.
+
+- **Grants:** `ALTER DELETE` on `paper_vectors`.
+- **Disk:** ClickHouse rewrites every part that holds rows of the shard, usually one of up to 1 GiB.
+
+### Removing a run
+
+Each run is a partition. ClickHouse refuses to drop a partition or table above 50 GB, and a full run
+has about 180 GiB, so an administrator has to lift the limit for that one statement:
+
+```sql
+ALTER TABLE paper_vectors DROP PARTITION '<run>' SETTINGS max_partition_size_to_drop = 0
+```
+
+- **Grants:** `ALTER DELETE` on `paper_vectors`. The server's own limit stays as it is, and no
+  `force_drop_table` file is needed.
+- **It cannot be undone** except by loading the run again. The space is free within seconds.
+- **Rolling back migration `00057`** drops the table, which is refused for the same reason. Drop the
+  partitions first; the empty table then goes with the grant `DROP TABLE`.
 
 ## Running it
 
