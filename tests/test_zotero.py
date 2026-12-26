@@ -146,6 +146,34 @@ async def connect(
     return await c.post(Z + "finish")
 
 
+@pytest.mark.parametrize("failure", ["signed_out", "other_account", "server"])
+async def test_failed_callback(
+    hosted: Hosted, fake: Fake, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    c = hosted.browser
+    assert (await c.post(Z + "start", json={"stay_connected": True})).is_success
+    if failure == "signed_out":
+        del c.cookies[access.SESSION_COOKIE]
+    elif failure == "other_account":
+        hosted.workos.subject = "user_other"
+        await hosted.sign_in()
+    else:
+
+        def fail(*args: object) -> None:
+            raise RuntimeError
+
+        monkeypatch.setattr("services.app.user.cookies.Cookies.seal", fail)
+
+    assert "__Host-ok_zotero" in c.cookies
+    response = await c.get(Z + "callback?oauth_token=temp&oauth_verifier=verified&next=//evil.test")
+    assert response.status_code == 303
+    assert response.headers["location"] == "/library/?zotero=cancelled"
+    assert "__Host-ok_zotero" not in c.cookies and TEMP not in c.cookies
+    assert not await hosted.database.run(
+        "SELECT 1 FROM app.zotero_connections WHERE sealed IS NOT NULL OR user_id IS NOT NULL"
+    )
+
+
 async def test_temporary_consent_rights_notes_and_logout(hosted: Hosted, fake: Fake) -> None:
     c = hosted.browser
     fake.access["groups"] = {"all": {"library": True}}
