@@ -56,6 +56,9 @@ def routes(config: Settings, sessions: Sessions, store: Store, limiter: Limiter)
             token = _request.set(request)
             try:
                 yield
+                # The kit turns callback exceptions into 503. Refuse before its answer is sent.
+                if getattr(request.state, "feedback_denied", False):
+                    raise Problem(403, "access_denied")
             finally:
                 _request.reset(token)
 
@@ -63,14 +66,17 @@ def routes(config: Settings, sessions: Sessions, store: Store, limiter: Limiter)
     # its own place and time, before the entry waits for the database.
     async def account(request: Request) -> str | None:
         try:
-            async with sessions.account(request, sessions.grant(request, change=False)) as found:
+            async with sessions.account(request, sessions.grant(request, change=True)) as found:
                 return str(found.id)
         except Problem as problem:
+            if problem.status == 403:
+                request.state.feedback_denied = True
+                return None
             if problem.status == 401:
                 return None
             raise
 
-    api = APIRouter(dependencies=[Depends(admitted)])
+    api = APIRouter(dependencies=[Depends(admitted, scope="function")])
     kit = router(
         store, apps={APP}, client=lambda request: identify(request, config), account=account
     )

@@ -200,8 +200,9 @@ the web client whether it is on. The edge, origin and client address checks of s
 entry holds the topic, the message, the page path, what the form showed with it, such as the page
 title or a paper ID, and an email address only if one was given. Signed in, the form offers a tick
 instead of the address, "You may contact me about this". Only then does the browser send its
-cookie, the account check of every account route runs, with its place and 6 seconds, and the entry
-holds the account's ID. A session that is over stores nothing and answers 401 `signed_out`.
+cookie and `X-CSRF-Token`. A missing token or one from a different session gives 403 and stores
+nothing. The usual account check runs with its place and 6 seconds, and the entry holds the
+account's ID. A session that is over stores nothing and answers 401 `signed_out`.
 Deleting an account deletes the feedback linked to it. Entries are deleted after 365 days: at
 every start of the app, then once a day while it runs, and a few with each new entry. This also
 happens while `OK_FEEDBACK` is off. If it fails, the log shows `feedback purge failed`, and the next
