@@ -112,6 +112,7 @@ LIBRARY_READS = Work(
     waiting=0,
     waiting_per_client=0,
 )
+ZOTERO = Places(slots=3, slots_per_client=1, wait_seconds=5, waiting=0, waiting_per_client=0)
 # Exports, from the first query until the file is sent or given up: it is in memory all along. Three
 # files of at most 24 MiB fit in an instance, one for each person.
 DOWNLOADS = Places(slots=3, slots_per_client=1, wait_seconds=5, waiting=0, waiting_per_client=0)

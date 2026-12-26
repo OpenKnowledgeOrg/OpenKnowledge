@@ -32,6 +32,7 @@ class Store:
         self.lease = uuid4()
         self.temp: Temporary | None = None
         self.persistent = False
+        self.remaining = False
 
     async def _one(self, sql: str, **params: object) -> Row[Any] | None:
         async with self.engine.begin() as c:
@@ -46,6 +47,12 @@ class Store:
             generation=self.temp.generation if self.temp else None,
         )
         if self.temp:
+            if not row:
+                self.remaining = bool(
+                    await self._one("""
+                    SELECT 1 FROM app.zotero_connections WHERE account_id=:a AND sealed IS NOT NULL
+                    """)
+                )
             return Credentials(user=self.temp.user, key=SecretStr(self.temp.key))
         if row and row.sealed:
             try:
@@ -129,12 +136,7 @@ class Store:
             if row.sealed and not self.temp:
                 self.persistent = True
                 client.credentials = self.open(row)
-            elif (
-                not row.sealed
-                and self.temp
-                and self.temp.account == self.account
-                and self.temp.generation == row.generation
-            ):
+            elif not row.sealed and self.temp and self.temp.generation == row.generation:
                 client.credentials = Credentials(user=self.temp.user, key=SecretStr(self.temp.key))
             else:
                 raise Problem(409, "zotero_reconnect" if self.temp else "zotero_disconnected")

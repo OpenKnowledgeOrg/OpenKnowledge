@@ -15,9 +15,10 @@ from pydantic import BaseModel, SecretStr, StrictBool, TypeAdapter
 
 from openknowledge_contracts.library import MAX_LIBRARY_BODY
 from services.app import export
-from services.app.limits import DOWNLOADS, LIBRARY, Limiter
+from services.app.limits import LIBRARY, ZOTERO, Limiter
 from services.app.settings import Settings
-from services.app.user.library import Library, Maxima
+from services.app.user.identity import Grant
+from services.app.user.library import Library, Mark, Maxima
 from services.app.user.sessions import Sessions
 from services.app.user.zotero import Store, database_errors
 from services.app.zotero.batch import Batch, Result, child, send
@@ -33,14 +34,17 @@ from services.app.zotero.client import (
 )
 from services.http import Problem, read_json
 
+REQUEST_SECONDS = 40
 _COOKIE = "__Host-ok_zotero"
 
 
 class Start(BaseModel, extra="forbid"):
+    notes: StrictBool = False
     stay_connected: StrictBool = False
 
 
 class Attempt(BaseModel):
+    notes: bool = False
     stay_connected: bool
     id: UUID
     sid: str
@@ -60,11 +64,39 @@ class Entry(BaseModel):
     data: Collection
 
 
+class Authorization(BaseModel):
+    url: str
+
+
+class Connection(BaseModel):
+    user: int
+    username: str
+    stay_connected: bool
+    notes: bool
+    retry_after: int
+
+
+class Collections(Connection):
+    data: list[Collection]
+    next_start: int | None
+
+
+class Disconnected(BaseModel):
+    revoked: bool
+    remaining: bool
+
+
+class Page(BaseModel):
+    data: list[Result]
+    after: Mark | None
+    retry_after: int
+
+
 @asynccontextmanager
 async def remote() -> AsyncGenerator[Zotero]:
     try:
         async with (
-            asyncio.timeout(40),
+            asyncio.timeout(REQUEST_SECONDS) as deadline,
             httpx.AsyncClient(
                 timeout=10,
                 trust_env=False,
@@ -73,10 +105,10 @@ async def remote() -> AsyncGenerator[Zotero]:
             ) as http,
         ):
             with database_errors():
-                yield Zotero(http)
+                yield Zotero(http, deadline)
     except (TimeoutError, httpx.TimeoutException):
         raise Problem(504, "zotero_timeout") from None
-    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+    except (httpx.HTTPError, ValueError, RecursionError):
         raise Problem(502, "zotero_bad_response") from None
 
 
@@ -90,16 +122,16 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
         Maxima(config.ok_library_papers, config.ok_library_folders, config.ok_library_searches),
     )
 
-    async def checked(request: Request) -> tuple[Store, str]:
+    async def checked(request: Request) -> tuple[Store, Grant]:
         grant = sessions.grant(request, change=request.method != "GET")
         limiter.spend(grant.subject, LIBRARY)
         async with sessions.account(request, grant) as account:
             store = Store(engine, account.id, cipher)
             store.temp = temporary(request, grant.sid, cipher)
-            return store, grant.sid
+            return store, grant
 
     @router.post("/start")
-    async def start(request: Request, response: Response) -> dict[str, str]:
+    async def start(request: Request, response: Response) -> Authorization:
         async with remote() as client:
             grant = sessions.grant(request, change=True)
             async with limiter.admit(grant.subject, LIBRARY):
@@ -115,6 +147,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
             if tokens.get("oauth_callback_confirmed", "true") != "true":
                 raise Problem(502, "zotero_bad_response")
             data = Attempt(
+                notes=choice.notes,
                 stay_connected=choice.stay_connected,
                 id=attempt,
                 sid=sid,
@@ -129,11 +162,11 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
                     name="OpenKnowledge",
                     library_access=1,
                     write_access=1,
-                    notes_access=1,
+                    notes_access=int(data.notes),
                     all_groups="none",
                 )
             )
-            return {"url": OAUTH + "authorize?" + query}
+            return Authorization(url=OAUTH + "authorize?" + query)
 
     @router.get("/callback")
     async def callback(request: Request) -> RedirectResponse:
@@ -158,9 +191,10 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
         return response
 
     @router.post("/finish")
-    async def finish(request: Request, response: Response) -> dict[str, object]:
+    async def finish(request: Request, response: Response) -> Connection:
         async with remote() as client:
-            store, sid = await checked(request)
+            store, grant = await checked(request)
+            sid = grant.sid
             attempt = sessions.cookies.opened(request, _COOKIE, Attempt)
             if (
                 not attempt
@@ -170,27 +204,41 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
             ):
                 raise Problem(409, "zotero_expired")
             await store.consume(attempt.id)
-            tokens = await client.exchange(config, attempt.token, attempt.secret, attempt.verifier)
-            credentials = Credentials(
-                user=int(tokens["userID"]), key=SecretStr(tokens["oauth_token_secret"])
-            )
-            client.credentials = credentials
             try:
+                tokens = await client.exchange(
+                    config, attempt.token, attempt.secret, attempt.verifier
+                )
+            except (
+                TimeoutError,
+                httpx.HTTPError,
+                ValueError,
+                Problem,
+                asyncio.CancelledError,
+            ) as error:
+                if isinstance(error, Problem) and error.status < 500:
+                    raise
+                raise Problem(502, "zotero_key_may_remain") from None
+            key = tokens["oauth_token_secret"]
+            try:
+                credentials = Credentials(user=int(tokens.get("userID", "")), key=SecretStr(key))
+                client.credentials = credentials
                 username = await client.check()
                 await store.finish(credentials if attempt.stay_connected else None, client.wait)
                 if not attempt.stay_connected:
                     Temporary(
-                        account=store.account,
                         sid=sid,
                         generation=store.lease,
                         user=credentials.user,
                         key=credentials.key.get_secret_value(),
                     ).keep(response, cipher)
-            except Exception:
-                await revoke(client)
+            except (Exception, asyncio.CancelledError) as error:
+                if not await revoke(client, key):
+                    wait = error.retry_after if isinstance(error, Problem) else None
+                    raise Problem(502, "zotero_key_may_remain", retry_after=wait) from None
                 raise
             sessions.cookies.clear(response, _COOKIE)
-            return dict(
+            return Connection(
+                notes=client.notes,
                 user=credentials.user,
                 username=username,
                 stay_connected=attempt.stay_connected,
@@ -198,24 +246,28 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
             )
 
     @router.post("/disconnect")
-    async def disconnect(request: Request, response: Response) -> dict[str, bool]:
+    async def disconnect(request: Request, response: Response) -> Disconnected:
         async with remote() as client:
             store, _ = await checked(request)
             sessions.cookies.clear(response, TEMP)
             sessions.cookies.clear(response, _COOKIE)
             client.credentials = await store.disconnect()
-            return {"revoked": client.credentials is not None and await revoke(client)}
+            revoked = client.credentials is not None and await revoke(
+                client, client.credentials.key.get_secret_value()
+            )
+            return Disconnected(revoked=revoked, remaining=store.remaining)
 
     @router.get("/collections")
     async def collections(
         request: Request, start: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0
-    ) -> dict[str, object]:
+    ) -> Collections:
         async with remote() as client:
-            store, _ = await checked(request)
-            async with limiter.hold(store.account, DOWNLOADS), store.connected(client) as user:
+            store, grant = await checked(request)
+            async with limiter.hold(grant.subject, ZOTERO), store.connected(client) as user:
                 page = await client.api(f"/collections?limit=100&start={start}")
                 data = [c.data for c in TypeAdapter(list[Entry]).validate_python(page)]
-                return dict(
+                return Collections(
+                    notes=client.notes,
                     user=user,
                     username=client.username,
                     stay_connected=store.persistent,
@@ -225,7 +277,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
                 )
 
     @router.post("/batch")
-    async def batch(request: Request) -> dict[str, object]:
+    async def batch(request: Request) -> Page:
         async with remote() as client:
             grant = sessions.grant(request, change=True)
             async with limiter.admit(grant.subject, LIBRARY):
@@ -233,9 +285,11 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
             async with sessions.account(request, grant) as account:
                 store = Store(engine, account.id, cipher)
                 store.temp = temporary(request, grant.sid, cipher)
-            async with limiter.hold(account.id, DOWNLOADS), store.connected(client) as user:
+            async with limiter.hold(grant.subject, ZOTERO), store.connected(client) as user:
                 if user != query.user:
                     raise Problem(409, "zotero_account_changed")
+                if query.notes and not client.notes:
+                    raise Problem(403, "zotero_permissions")
                 if query.collection:
                     data = await client.api("/collections/" + query.collection)
                     target = Entry.model_validate(data).data
@@ -268,6 +322,6 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
                     if n and p.id not in parents
                 ]
                 results += await send(store, client, query, notes, note=True)
-                return dict(data=results, after=after, retry_after=client.wait)
+                return Page(data=results, after=after, retry_after=client.wait)
 
     return router
