@@ -3,11 +3,15 @@
 from typing import Annotated
 
 import httpx
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ValidationError
 
 from openknowledge_contracts.api import (
     MAX_SEARCH_BODY,
+    AuthorId,
+    AuthorLookup,
+    AuthorPage,
+    AuthorRequest,
     CorpusId,
     Paper,
     PaperDetail,
@@ -41,6 +45,7 @@ _METADATA = {
     "title",
     "reference_count",
     "authors",
+    "author_ids",
     "author_count",
     "venue",
     "year",
@@ -104,6 +109,29 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
     def visible[T: Paper](paper: T) -> T:
         hidden = config.ok_public_search and not config.ok_public_abstracts
         return _without_text(paper) if hidden else paper
+
+    @router.get("/authors/{author_id}")
+    async def author(
+        request: Request,
+        client: Annotated[Client, Depends(admitted)],
+        author_id: AuthorId,
+        query: Annotated[AuthorRequest, Query()],
+    ) -> AuthorPage:
+        if config.ok_public_search and query.offset + query.limit > PUBLIC_WINDOW:
+            raise Problem(400, "invalid_parameter")
+        path = f"authors/{author_id}?{httpx.QueryParams(query.model_dump())}"
+        async with connected(request), limiter.admit(client, SEARCH):
+            result = await search(config, request, path, AuthorLookup)
+        page = result.data
+        if page is None:
+            raise Problem(404, "author_not_found")
+        if page.id != author_id:
+            raise Problem(503, "upstream_unavailable")
+        page.papers = [visible(paper) for paper in page.papers]
+        following = page.meta.next_offset
+        if config.ok_public_search and following and following + query.limit > PUBLIC_WINDOW:
+            page.meta.next_offset = None
+        return page
 
     @router.post("/papers")
     async def papers(

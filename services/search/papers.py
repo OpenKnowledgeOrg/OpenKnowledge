@@ -5,10 +5,10 @@ import re
 import ssl
 from collections.abc import AsyncGenerator, Callable, Coroutine
 from contextlib import asynccontextmanager
-from typing import Any, Self
+from typing import Annotated, Any, Self
 
 import httpx
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.routing import APIRoute
 from pydantic import Field, JsonValue, SecretStr, ValidationError, model_validator
 
@@ -19,6 +19,9 @@ from openknowledge_contracts.api import (
     MAX_SEARCH_BODY,
     MAX_TLDR,
     READ_SECONDS,
+    AuthorId,
+    AuthorLookup,
+    AuthorRequest,
     CorpusId,
     PaperBatch,
     PaperBatchRequest,
@@ -194,6 +197,12 @@ def routes(config: Settings) -> APIRouter:
                 return await ask(query, auth, deadline - _FALLBACK_SECONDS, fixes=fixes)
             except Problem:
                 return first
+
+    @router.get("/authors/{author_id}")
+    async def author(
+        request: Request, author_id: AuthorId, query: Annotated[AuthorRequest, Query()]
+    ) -> AuthorLookup:
+        raise Problem(503, "upstream_unavailable")
 
     @router.post("/papers")
     async def papers(request: Request) -> SearchResponse:
