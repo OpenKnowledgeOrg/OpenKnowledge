@@ -8,7 +8,12 @@ dependencies = ["openknowledge-contracts", "openknowledge-core", "pydantic>=2.11
 [project.optional-dependencies]
 # aiohttp and gcloud-aio-auth are imported directly, and gcloud-aio-auth copies the range
 # the locked gcloud-aio-storage requires.
-gcs = ["gcloud-aio-storage>=9.6,<10", "gcloud-aio-auth>=5.4.4,<6", "aiohttp>=3.12,<4"]
+gcs = [
+    "gcloud-aio-storage>=9.6,<10",
+    "gcloud-aio-auth>=5.4.4,<6",
+    "aiohttp>=3.12,<4",
+    "google-crc32c>=1.6,<2",
+]
 semantic-scholar = ["httpx>=0.28,<1"]
 openalex = ["httpx>=0.28,<1"]
 # pyarrow is imported directly, in the range openknowledge-contracts requires.
