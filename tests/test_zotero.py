@@ -37,12 +37,12 @@ def configured(monkeypatch: pytest.MonkeyPatch) -> None:
 
 class Fake:
     def __init__(self) -> None:
-        self.key = secrets.token_urlsafe()
+        self.keys: list[str] = []
         self.items: dict[str, dict[str, Any]] = {}
         self.access: dict[str, object] = {
             "user": dict(library=True, files=True, write=True, notes=True)
         }
-        self.revoked = False
+        self.revoked: set[str] = set()
         self.down = False
         self.lost = False
         self.user = "42"
@@ -55,8 +55,12 @@ class Fake:
         self.error: httpx.Response | None = None
         self.fail: dict[str, int] = {}
 
+    @property
+    def key(self) -> str:
+        return self.keys[-1]
+
     async def answer(self, r: httpx.Request) -> httpx.Response:
-        assert self.key not in str(r.url)
+        assert all(key not in str(r.url) for key in self.keys)
         path = r.url.path
         if r.url.host == "www.zotero.org":
             form = parse_qs(r.content.decode())
@@ -65,22 +69,25 @@ class Fake:
                 assert form["oauth_callback"] == ["https://app.example" + Z + "callback"]
                 return httpx.Response(200, text="oauth_token=temp&oauth_token_secret=private")
             assert path == "/oauth/access" and form["oauth_verifier"] == ["verified"]
+            self.keys.append(secrets.token_urlsafe())
             return httpx.Response(
                 200, text=f"oauth_token=token&oauth_token_secret={self.key}&userID={self.user}"
             )
-        assert r.url.host == "api.zotero.org" and r.headers["Zotero-API-Key"] == self.key
+        access_key = r.headers["Zotero-API-Key"]
+        assert r.url.host == "api.zotero.org" and access_key in self.keys
+        assert access_key not in self.revoked
         if self.down:
-            raise httpx.ReadTimeout(self.key)
+            raise httpx.ReadTimeout(access_key)
         if path == "/keys/current":
             if r.method == "DELETE":
-                self.revoked = True
+                self.revoked.add(access_key)
                 return httpx.Response(204)
             if self.slow:
                 await asyncio.sleep(3)
             return httpx.Response(
                 self.check_status,
                 headers={"Backoff": str(self.backoff)},
-                json=dict(key=self.key, userID=42, username="reader", access=self.access),
+                json=dict(key=access_key, userID=42, username="reader", access=self.access),
             )
         if path.startswith("/users/42/collections"):
             target = dict(data=dict(key=DEST, name="Science"))
@@ -104,7 +111,7 @@ class Fake:
             key = obj["key"]
             old = self.items.get(key, {})
             if str(i) in self.fail:
-                failed[str(i)] = dict(code=self.fail[str(i)], message=self.key)
+                failed[str(i)] = dict(code=self.fail[str(i)], message=access_key)
                 continue
             assert obj["version"] == old.get("version", 0)
             if old:
@@ -113,7 +120,7 @@ class Fake:
             successful[str(i)] = {"data": self.items[key]}
         if self.lost:
             self.lost = False
-            raise httpx.ReadTimeout(self.key)
+            raise httpx.ReadTimeout(access_key)
         return httpx.Response(200, json=dict(successful=successful, unchanged={}, failed=failed))
 
 
@@ -174,12 +181,28 @@ async def test_failed_callback(
     )
 
 
+async def test_unrelated_callback_preserves_pending_attempt(hosted: Hosted, fake: Fake) -> None:
+    c = hosted.browser
+    assert (await c.post(Z + "start", json={})).is_success
+    refused = await c.get(Z + "callback?oauth_token=temp&denied=1")
+    assert refused.headers["location"] == "/library/?zotero=cancelled"
+    assert "__Host-ok_zotero" not in c.cookies
+
+    assert (await c.post(Z + "start", json={})).is_success
+    for query in ("oauth_token=old&oauth_verifier=verified", "denied=old"):
+        stale = await c.get(Z + "callback?" + query)
+        assert stale.headers["location"] == "/library/?zotero=cancelled"
+        assert "set-cookie" not in stale.headers
+    current = await c.get(Z + "callback?oauth_token=temp&oauth_verifier=verified")
+    assert current.headers["location"] == "/library/?zotero=finish"
+    assert (await c.post(Z + "finish")).is_success
+
+
 async def test_temporary_consent_rights_notes_and_logout(hosted: Hosted, fake: Fake) -> None:
     c = hosted.browser
     fake.access["groups"] = {"all": {"library": True}}
-    assert (await connect(c)).status_code == 403 and fake.revoked
+    assert (await connect(c)).status_code == 403 and fake.key in fake.revoked
     del fake.access["groups"]
-    fake.revoked = False
     response = await connect(c, notes=True)
     assert response.json()["notes"]
     assert response.json()["stay_connected"] is False
@@ -200,7 +223,11 @@ async def test_temporary_consent_rights_notes_and_logout(hosted: Hosted, fake: F
     c.cookies.set(TEMP, expired, domain="app.example", path="/")
     assert (await c.get(Z + "collections")).json()["code"] == "zotero_disconnected"
     c.cookies.set(TEMP, value, domain="app.example", path="/")
-    assert (await c.post(access.LOGOUT)).is_success and fake.revoked and TEMP not in c.cookies
+    assert (
+        (await c.post(access.LOGOUT)).is_success
+        and fake.key in fake.revoked
+        and TEMP not in c.cookies
+    )
 
 
 async def test_lost_reply_parallel_sends_and_edits(
@@ -314,18 +341,16 @@ async def test_failed_connection_cleanup(
     c = hosted.browser
     fake.backoff = 20
     fake.check_status = 429
-    assert (await connect(c)).status_code == 429 and fake.revoked
-    fake.revoked = False
+    assert (await connect(c)).status_code == 429 and fake.key in fake.revoked
     fake.user = "bad"
-    assert (await connect(c)).status_code == 502 and fake.revoked
+    assert (await connect(c)).status_code == 502 and fake.key in fake.revoked
     fake.user = "42"
     fake.down = True
     assert (await connect(c)).json()["code"] == "zotero_key_may_remain"
     fake.down = False
-    fake.revoked = False
     fake.slow = True
     monkeypatch.setattr("services.app.zotero.routes.REQUEST_SECONDS", 1)
-    assert (await connect(c)).status_code == 504 and fake.revoked
+    assert (await connect(c)).status_code == 504 and fake.key in fake.revoked
 
 
 async def test_backoff_after_success_and_notes_right(hosted: Hosted, fake: Fake) -> None:
@@ -354,17 +379,33 @@ async def test_temporary_disconnect_reports_another_stored_connection(
         assert broken["code"] == "zotero_reconnect" and broken["connection"] == temporary
         end = await c.post(Z + "disconnect", json={"connection": broken["connection"]})
         assert end.json() == {"revoked": True, "remaining": True}
-        assert TEMP not in c.cookies and fake.revoked
+        assert TEMP not in c.cookies and fake.revoked == {fake.keys[0]}
         assert "__Host-ok_zotero=" in end.headers["set-cookie"]
-        fake.revoked = False
         stale = await c.post(Z + "disconnect", json={"connection": temporary})
         assert stale.status_code == 409 and stale.json()["code"] == "zotero_connection_changed"
-        assert not fake.revoked and "set-cookie" not in stale.headers
+        assert fake.revoked == {fake.keys[0]} and "set-cookie" not in stale.headers
         assert (await other.get(Z + "collections")).json()["connection"] == stored
         fake.check_status = 403
         denied = (await other.get(Z + "collections")).json()
         assert denied["code"] == "zotero_denied" and denied["connection"] == stored
         assert (await other.post(Z + "disconnect", json={"connection": stored})).json()["revoked"]
+
+
+async def test_temporary_key_outlives_replacement(hosted: Hosted, fake: Fake) -> None:
+    c = hosted.browser
+    temporary = (await connect(c)).json()["connection"]
+    first = fake.key
+    async with person(hosted, hosted.workos.subject) as other:
+        stored = (await connect(other, stay=True)).json()["connection"]
+        assert (await other.post(Z + "disconnect", json={"connection": stored})).is_success
+        assert fake.revoked == {fake.key} and first not in fake.revoked
+
+    broken = (await c.get(Z + "collections")).json()
+    assert broken["code"] == "zotero_reconnect" and broken["connection"] == temporary
+    end = await c.post(Z + "disconnect", json={"connection": broken["connection"]})
+    assert end.json() == {"revoked": True, "remaining": False}
+    assert first in fake.revoked and TEMP not in c.cookies
+    assert (await c.post(Z + "start", json={})).is_success
 
 
 async def test_disconnect_after_temporary_cookie_expires(hosted: Hosted, fake: Fake) -> None:

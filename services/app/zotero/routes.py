@@ -173,17 +173,14 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
             )
             return Authorization(url=OAUTH + "authorize?" + query)
 
-    def accept_verifier(request: Request) -> RedirectResponse | None:
+    def accept_verifier(request: Request, attempt: Attempt) -> RedirectResponse | None:
         grant = sessions.grant(request, change=False)
         limiter.spend(grant.subject, LIBRARY)
-        attempt = sessions.cookies.opened(request, _COOKIE, Attempt)
         query = request.query_params
         verifier = query.get("oauth_verifier", "")
         if (
-            not attempt
-            or attempt.sid != grant.sid
+            attempt.sid != grant.sid
             or attempt.expires <= time()
-            or query.get("oauth_token") != attempt.token
             or not 0 < len(verifier) <= 512
             or "denied" in query
             or "error" in query
@@ -196,17 +193,20 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
 
     @router.get("/callback")
     async def callback(request: Request) -> RedirectResponse:
+        cancelled = RedirectResponse("/library/?zotero=cancelled", 303)
         try:
-            response = accept_verifier(request)
+            attempt = sessions.cookies.opened(request, _COOKIE, Attempt)
+            if not attempt or request.query_params.get("oauth_token") != attempt.token:
+                return cancelled
+            response = accept_verifier(request, attempt)
             if response is not None:
                 return response
         except Exception as error:
             if not isinstance(error, Problem) or error.status >= 500:
                 request.state.trouble = type(error).__name__
 
-        response = RedirectResponse("/library/?zotero=cancelled", 303)
-        sessions.cookies.clear(response, _COOKIE)
-        return response
+        sessions.cookies.clear(cancelled, _COOKIE)
+        return cancelled
 
     @router.post("/finish")
     async def finish(request: Request, response: Response) -> Connection:
