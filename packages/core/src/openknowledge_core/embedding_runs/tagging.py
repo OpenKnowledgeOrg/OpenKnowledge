@@ -7,9 +7,9 @@ shard) and ``reports/``. Papers with an abstract and title-only papers get their
 different classifiers, and every row names the one it came from.
 
 Every step skips what a valid receipt already covers, as embedding does, so the same batch
-ledger works. Nothing finished is ever written again: a receipt is created once, and a shard
-whose receipt no longer matches its input or tags is refused, not redone; a changed model,
-calibration or rule needs a new tag run.
+ledger works. Nothing finished is ever written again: a shard's tags object and its receipt
+are each created once, and a shard whose receipt no longer matches its input or tags is
+refused, not redone; a changed model, calibration or rule needs a new tag run.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import asyncio
 import hashlib
 import json
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, aclosing
 from dataclasses import dataclass
 from datetime import datetime
@@ -29,6 +29,7 @@ from typing import Literal, cast
 
 import numpy as np
 import numpy.typing as npt
+import pyarrow.parquet as pq
 
 from openknowledge_contracts.manifests import ImageDigest, ObjectPath, ObjectRef, Producer
 from openknowledge_core.embedding_runs.commands import (
@@ -52,6 +53,7 @@ from openknowledge_core.embedding_runs.models import (
     ShardMetrics,
     ShardPlan,
     SourceMetrics,
+    TagCheck,
     TagJob,
     TagReceipt,
     TagRunConfig,
@@ -83,11 +85,12 @@ from openknowledge_core.embedding_runs.tags import (
 )
 from openknowledge_core.ingestion.errors import ArchiveConflict
 from openknowledge_core.ingestion.exports import retried
-from openknowledge_core.ingestion.models import StoredObject
+from openknowledge_core.ingestion.models import CheckedStream, StoredObject
 
 type OpenClassifier = Callable[[Path, int], AbstractAsyncContextManager[ArchetypeClassifier]]
 """A classifier from a downloaded, checked bundle directory and its token limit."""
 type TagStatus = Literal["done", "empty", "ready", "missing", "stale"]
+UPLOAD_CHUNK = 8 << 20
 
 
 def _binding(stored: StoredObject) -> ObjectBinding:
@@ -342,6 +345,11 @@ class ShardTagging:
     For each classifier with papers in the shard, its bundle is downloaded at the locked
     generations and checked by sha256, then the model is loaded, used and closed before the
     next; download and load count in the shard's load time.
+
+    The tags object is created once, never replaced. If one is already there, from an attempt
+    that overlapped this one or was preempted before its receipt, this attempt checks that
+    object as it checks its own and writes the receipt for it, so two attempts on one shard
+    always leave one tags object and a receipt that names it.
     """
 
     def __init__(
@@ -468,12 +476,12 @@ class ShardTagging:
             )
             if problems:
                 raise ShardInvalid(f"shard {command.shard}: {'; '.join(problems[:5])}")
-            # No receipt exists yet (checked above), so this replaces at most the file of an
-            # attempt that was preempted before it wrote one.
-            upload = partial(
-                self._store.replace_file, paths.tags(command.shard), out, content_type=PARQUET
-            )
+            upload = partial(_create_file, self._store, paths.tags(command.shard), out)
             stored = await retried(upload, self._delays)
+            if stored is None:
+                stored, check, created = await self._adopt(
+                    command, source.id_start, source.id_stop, pairs, Path(scratch)
+                )
         metrics = ShardMetrics(
             attempt=self._attempt,
             device=device,
@@ -512,15 +520,55 @@ class ShardTagging:
             self._store.create, paths.tag_receipt(command.shard), data, content_type=JSON
         )
         if await retried(create, self._delays) is None:
-            # A retry after a lost reply finds its own receipt; anything else is kept as it is.
+            # A retry after a lost reply finds its own receipt, and an overlapping attempt one
+            # for the same tags object; anything else is kept as it is.
             found = await read_document(self._store, paths.tag_receipt(command.shard), TagReceipt)
-            if found is None or found[0] != receipt:
+            other = None if found is None else found[0]
+            if other is None or (other.run, other.config_sha256, other.input, other.tags) != (
+                receipt.run,
+                receipt.config_sha256,
+                receipt.input,
+                receipt.tags,
+            ):
                 raise ArchiveConflict(
                     f"{paths.tag_receipt(command.shard)} appeared meanwhile; it is kept as it is"
+                )
+            if other != receipt:
+                return TagShardResult(
+                    shard=command.shard,
+                    tags=paths.tags(command.shard),
+                    rows=other.rows,
+                    skipped=True,
                 )
         return TagShardResult(
             shard=command.shard, tags=paths.tags(command.shard), rows=table.num_rows, skipped=False
         )
+
+    async def _adopt(
+        self, command: TagShard, start: int, stop: int, pairs: ShardPairs, scratch: Path
+    ) -> tuple[StoredObject, TagCheck, datetime]:
+        """The tags object another attempt created, checked as this attempt checks its own."""
+        path = command.paths.tags(command.shard)
+        current = await retried(partial(self._store.stat, path), self._delays)
+        if current is None:
+            raise ArchiveConflict(f"{path} was there a moment ago and is gone; rerun the shard")
+        file = scratch / "existing.parquet"
+        generation = current.ref.generation
+        await retried(partial(self._download, path, generation, current.size, file), self._delays)
+        repair = (
+            f"; no receipt names it, so delete that generation (gcloud storage rm "
+            f"{path}#{generation}) and run the shard again"
+        )
+        try:
+            created = await asyncio.to_thread(_created_at, file)
+            check, problems = await asyncio.to_thread(
+                check_tags, file, command.config, start, stop, pairs.counts(), created
+            )
+        except (KeyError, ValueError, OSError) as exc:  # unreadable: as for a failed check
+            raise ShardInvalid(f"{path} is not a tags file of this run: {exc}{repair}") from None
+        if problems:
+            raise ShardInvalid(f"{path} fails its check: {'; '.join(problems[:5])}{repair}")
+        return current, check, created
 
     async def _bundle(
         self, command: TagShard, lock: TagRunLock, spec: ClassifierSpec, into: Path
@@ -549,6 +597,28 @@ class ShardTagging:
                     sink.write(chunk)
         if got != size:
             raise ShardInvalid(f"{path} has {got} bytes, expected {size}")
+
+
+async def _create_file(store: RunStore, path: ObjectPath, file: Path) -> StoredObject | None:
+    """Upload a local Parquet file only if no object is at ``path``; None if one is."""
+    size = (await asyncio.to_thread(file.stat)).st_size
+
+    async def chunks() -> AsyncGenerator[bytes, None]:
+        sent = 0
+        with file.open("rb") as source:
+            while block := await asyncio.to_thread(source.read, UPLOAD_CHUNK):
+                sent += len(block)
+                yield block
+        body.completed = sent == size
+
+    body = CheckedStream(size=size, chunks=chunks())
+    return await store.create_from_stream(path, body, content_type=PARQUET)
+
+
+def _created_at(file: Path) -> datetime:
+    """The created time a tags file's metadata records, which its every row repeats."""
+    metadata = pq.read_schema(file).metadata or {}  # pyright: ignore[reportUnknownMemberType]
+    return datetime.fromisoformat(metadata[b"created_at"].decode())
 
 
 async def _stored_sha256(store: RunStore, stored: StoredObject) -> str:

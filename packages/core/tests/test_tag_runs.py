@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
@@ -19,6 +20,7 @@ from openknowledge_core.embedding_runs import (
     JobSummary,
     ReportTags,
     RunRefused,
+    ShardInvalid,
     ShardTagging,
     TagJob,
     TagReport,
@@ -336,6 +338,60 @@ async def test_a_finished_shard_is_never_written_again() -> None:
         ValidateTags(bucket=BUCKET, run=TAG_RUN, shards="1-2", name="t")
     )
     assert not summary.passed and "stale" in summary.failures[0]
+
+
+async def test_two_overlapping_attempts_on_one_shard_leave_it_done() -> None:
+    store, jobs = await ready(), Jobs()
+    await submission(store, jobs).tag(tag("1"))
+    command = TagShard(bucket=BUCKET, run=TAG_RUN, shard=1)
+    results = await asyncio.gather(
+        worker(store).tag_shard(command), worker(store, attempt=1).tag_shard(command)
+    )
+    # One attempt writes the receipt; the other finds it naming the one tags object.
+    assert [result.skipped for result in results].count(False) == 1
+    receipt = TagReceipt.model_validate_json(store.data(paths().tag_receipt(1)))
+    assert receipt.tags.generation == store.generation(paths().tags(1))
+    again = await submission(store, jobs).tag(tag("1", digest=None))
+    assert (again.job, again.done) == (None, 1)
+    summary = await TagValidation(store, clock).validate(
+        ValidateTags(bucket=BUCKET, run=TAG_RUN, shards="1", name="t")
+    )
+    assert summary.passed
+
+
+async def test_tags_left_by_a_preempted_attempt_get_their_receipt() -> None:
+    store, jobs = await ready(), Jobs()
+    await submission(store, jobs).tag(tag("1"))
+    await run_tasks(store, jobs.submitted[0])
+    left = store.generation(paths().tags(1))
+    rows = read(store, 1)
+    # As if the attempt was preempted after its upload and before its receipt.
+    store.remove(paths().tag_receipt(1))
+    await run_tasks(store, jobs.submitted[0], attempt=1)
+    assert store.generation(paths().tags(1)) == left
+    receipt = TagReceipt.model_validate_json(store.data(paths().tag_receipt(1)))
+    assert receipt.tags.generation == left and receipt.metrics.attempt == 1
+    assert receipt.created_at == rows.column("created_at")[0].as_py()
+    assert receipt.check.classifiers[TITLE_ID].rows == 2
+    summary = await TagValidation(store, clock).validate(
+        ValidateTags(bucket=BUCKET, run=TAG_RUN, shards="1", name="t")
+    )
+    assert summary.passed
+
+
+async def test_a_leftover_tags_object_that_fails_its_check_is_kept_and_named() -> None:
+    store, jobs = await ready(), Jobs()
+    await submission(store, jobs).tag(tag("1"))
+    junk = store.put(paths().tags(1), b"junk")
+    with pytest.raises(ShardInvalid, match=f"delete that generation .*#{junk}"):
+        await run_tasks(store, jobs.submitted[0])
+    assert store.data(paths().tags(1)) == b"junk"
+    assert await store.stat(paths().tag_receipt(1)) is None
+    # The documented way out: delete that generation, then the shard is tagged as usual.
+    assert await store.delete(paths().tags(1), junk)
+    await run_tasks(store, jobs.submitted[0], attempt=1)
+    receipt = TagReceipt.model_validate_json(store.data(paths().tag_receipt(1)))
+    assert receipt.tags.generation == store.generation(paths().tags(1))
 
 
 async def test_text_from_outside_the_frozen_corpus_is_refused() -> None:

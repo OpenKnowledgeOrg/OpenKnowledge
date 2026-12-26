@@ -273,9 +273,17 @@ document the run writes.
 
 **Nothing is ever overwritten.**
 - A tag run writes only under `embeddings/<tag run>/`. It never writes under the input run.
-- A shard's receipt is created once and never replaced. A shard whose receipt no longer
-  matches its input or tags object is `stale`: `tag` and `tag-shard` refuse it, and
-  `tag-validate` fails it.
+- A shard's tags object and its receipt are each created once and never replaced. A shard
+  whose receipt no longer matches its input or tags object is `stale`: `tag` and `tag-shard`
+  refuse it, and `tag-validate` fails it.
+- **Two attempts on one shard** (overlapping, or one preempted between its upload and its
+  receipt): the second finds the first's tags object, checks it as it checks its own, and
+  writes the receipt for it, or finds the receipt already naming it. Either way the shard is
+  `done` with one tags object.
+- **A leftover tags object that fails that check** (written by hand, say) is kept, and the
+  task stops with its path and generation. Delete that generation
+  (`gcloud storage rm gs://…/tags/shard-NNNNNN.parquet#<generation>`) and run the shard again;
+  no receipt names it, so nothing else changes.
 - A changed classifier, calibration or rule is a new tag run with a new id, such as
   `archetype-v05-r2`, beside the old one.
 
@@ -312,7 +320,8 @@ document the run writes.
     the probabilities.
   - **Counts:** those of the input receipt.
 
-  A failed check writes neither the tags nor the receipt.
+  A failed check writes neither the tags nor the receipt. The tags are then uploaded only if
+  no tags object is there yet (see two attempts above).
 - **Receipt:**
   - the corpus release and the input receipt's releases, and the bundle generations;
   - `created_at`;
