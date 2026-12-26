@@ -957,7 +957,12 @@ async def test_one_person_with_many_sessions_keeps_nobody_out(hosted: Hosted) ->
         return asyncio.create_task(browser.get(SESSION, headers=expired(subject, session)))
 
     greedy = [check("user_Greedy", n) for n in range(16)]
-    refused, held = await asyncio.wait(greedy, timeout=0.5)
+    held = set(greedy)
+    # Until all others are refused, however slow the machine is.
+    async with asyncio.timeout(RENEWALS.wait_seconds):
+        while len(held) > RENEWALS.slots + RENEWALS.waiting:
+            _, held = await asyncio.wait(held, return_when=asyncio.FIRST_COMPLETED)
+    refused = set(greedy) - held
     answers = [task.result().json() for task in refused]
     assert {answer["account"] for answer in answers} == {"unavailable"}
     # A sign-out that gets no place for WorkOS still ends the session here.
@@ -970,7 +975,9 @@ async def test_one_person_with_many_sessions_keeps_nobody_out(hosted: Hosted) ->
     assert ended == [(f"session_{n}",)] and "revoke" not in workos.calls
     # Somebody else takes the place of the greedy person's newest request.
     other = check("user_Other", 99)
-    done, _ = await asyncio.wait([other, *held], timeout=0.5)
+    done, _ = await asyncio.wait(
+        [other, *held], timeout=RENEWALS.wait_seconds, return_when=asyncio.FIRST_COMPLETED
+    )
     assert len(done) == 1 and other not in done
     workos.trouble["authenticate"] = httpx.Response(500)
     workos.reachable.set()
