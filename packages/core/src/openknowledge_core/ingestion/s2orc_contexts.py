@@ -119,8 +119,9 @@ class S2orcContextsLoad:
             )
         files = [(result, *_occurrences(command, result)) for result in success.results]
         # The files also hold the cohorts that stay out, so the copy takes less than their size.
-        await self._contexts.require_free(sum([await self._size(ref) for _, ref, _ in files]))
+        needed = sum([await self._size(ref) for _, ref, _ in files])
         uuid = await self._contexts.stage()
+        await self._contexts.require_free(needed)
         expected: dict[str, ContextCounts] = {}
         for result, ref, sha256 in files:
             mentions = await self._contexts.load(releases, ref.path, self._read(ref, sha256))
@@ -140,7 +141,7 @@ class S2orcContextsLoad:
                 f"First: {wrong[0] if wrong else 'the join has no missing pairs'}"
             )
         total = sum(counts.mentions for counts in staged.values())
-        if command.expect_mentions not in (None, total):
+        if command.expect_mentions != total:
             raise RowCountMismatch(
                 f"the join brought {total} mentions, not the expected {command.expect_mentions}; "
                 f"{TABLE} is unchanged"
