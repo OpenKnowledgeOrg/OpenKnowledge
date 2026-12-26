@@ -18,6 +18,9 @@ APP = "openknowledge"
 def routes(config: Settings, sessions: Sessions, store: Store, limiter: Limiter) -> APIRouter:
     # Wraps the whole request, so slow senders hold only these places.
     async def admitted(request: Request) -> AsyncGenerator[None]:
+        # The web bundles the widget, so the kit's widget.js is not served here.
+        if request.method == "GET":
+            raise Problem(404, "not_found")
         require_origin(request, config)
         async with limiter.hold(identify(request, config), FEEDBACK):
             yield

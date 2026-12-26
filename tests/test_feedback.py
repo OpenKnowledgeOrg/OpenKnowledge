@@ -78,6 +78,7 @@ async def test_anyone_sends_feedback_that_the_app_cannot_read_back(
             sent = await browser.post(FEEDBACK, json=entry)
             assert sent.status_code == 201
             assert sent.json() == {"id": entry["id"]}
+        assert (await browser.get(f"{FEEDBACK}/widget.js")).status_code == 404
         elsewhere = visitor(app, "https://elsewhere.example")
         async with elsewhere:
             refused = await elsewhere.post(FEEDBACK, json={**ENTRY, "message": "elsewhere"})
@@ -98,7 +99,7 @@ async def test_anyone_sends_feedback_that_the_app_cannot_read_back(
     finally:
         await runtime.dispose()
     # One line per request, with its status but nothing of what was sent.
-    assert [json.loads(line)["status"] for line in caplog.messages] == [200, 201, 201, 403]
+    assert [json.loads(line)["status"] for line in caplog.messages] == [200, 201, 201, 404, 403]
     assert "private" not in caplog.text
 
 
