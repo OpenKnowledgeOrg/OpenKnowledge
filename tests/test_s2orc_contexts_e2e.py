@@ -226,7 +226,7 @@ def test_a_failed_load_leaves_the_live_table_as_it_was(
     assert query(ports, LIVE) == december
 
 
-def test_an_attempt_that_a_later_one_replaced_cannot_swap(
+def test_an_attempt_that_lost_its_copy_to_another_cannot_swap(
     ports: dict[str, str], december: str
 ) -> None:
     async def attempts() -> None:
@@ -240,6 +240,24 @@ def test_an_attempt_that_a_later_one_replaced_cannot_swap(
             await second.stage()
             with pytest.raises(TableRejected):
                 await first.swap()
+
+            # Both look for others' copies at the same moment, so each must already have its own.
+            looking = asyncio.Barrier(2)
+
+            class Meeting(ClickHouseClient):
+                async def rows(
+                    self, query: str, *, query_id: str | None = None, **parameters: str
+                ) -> list[dict[str, Any]]:
+                    if "pattern" in parameters:
+                        await looking.wait()
+                    return await super().rows(query, query_id=query_id, **parameters)
+
+            meeting = Meeting(http, database="openknowledge")
+            pair = [ClickHouseS2orcContexts(meeting), ClickHouseS2orcContexts(meeting)]
+            await asyncio.gather(*(attempt.stage() for attempt in pair))
+            for attempt in pair:
+                with pytest.raises(TableRejected):
+                    await attempt.swap()
 
     asyncio.run(attempts())
     assert query(ports, LIVE) == december
