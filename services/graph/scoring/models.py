@@ -17,6 +17,9 @@ from pydantic import (
 
 from openknowledge_contracts.api import CorpusId
 
+# Provisional: which signals the first version has is still a team decision. Open access, released
+# code and public reception are not here because nobody has defined or loaded them yet. Adding a
+# signal must not break readers, so they have to accept names they do not know.
 SignalName = Literal["relevance", "recency_velocity", "graph_authority", "archetype_boost"]
 BuiltinPresetName = Literal["balanced", "foundational", "recent_rising"]
 PresetName = BuiltinPresetName | Literal["custom"]
@@ -29,6 +32,8 @@ SIGNALS: Final[tuple[SignalName, ...]] = (
     "graph_authority",
     "archetype_boost",
 )
+# Provisional, taken from the prototype: the total of a retracted paper is multiplied by this.
+RETRACTION_FACTOR: Final = 0.4
 # Dot products of normalized float32 vectors overshoot 1 slightly.
 COSINE_TOLERANCE = 1e-4
 
@@ -144,6 +149,8 @@ class PaperSignalInput(Record):
     citation_percentile: Unit | None = None
     archetype_main_tags: tuple[str, ...] | None = None
     archetype_unsure: bool = False
+    # Only True lowers the score. None means that nobody checked.
+    retracted: bool | None = None
 
 
 class SignalBreakdown(Record):
@@ -151,19 +158,31 @@ class SignalBreakdown(Record):
     available: bool
     raw: float | None
     normalized: Unit | None
+    # Stands in for the missing value of a signal that other papers have. It was not measured.
+    assumed: Unit | None
     requested_weight: NonNegative
-    # The share of the total after unavailable signals gave up theirs.
+    # The share of the total after signals that no paper has gave up theirs. It is the same for
+    # all papers, except that it is 0 for a paper without any weighted signal.
     weight_effective: Unit
+    # weight_effective times the normalized or assumed value.
     contribution: Unit
     explanation: Annotated[str, Field(min_length=1)]
 
 
 class OKScoreResult(Record):
     corpusid: CorpusId
+    # The sum of the contributions, times the retraction factor if there is one.
     total: Unit
     # The total on the 0 to 5 scale of the web app, rounded for display.
     display_score: Annotated[float, Field(ge=0, le=5)]
     preset: PresetName
+    # None unless the paper is known to be retracted.
+    retraction_factor: Unit | None
     active_signals: tuple[SignalName, ...]
     missing_signals: tuple[SignalName, ...]
     breakdown: tuple[SignalBreakdown, ...]
+
+    @property
+    def has_signal(self) -> bool:
+        """Whether anything that counts was measured. If not, the total of 0 means unknown."""
+        return any(part.available and part.requested_weight > 0 for part in self.breakdown)

@@ -33,7 +33,8 @@ Correlation = Annotated[float, Field(ge=-1, le=1)]
 class AblationConfig(Record):
     """One ranking to evaluate: OK-Score weights, or a plain sort by one input field.
 
-    A signal with weight zero is switched off. Papers left without any signal rank last.
+    A signal with weight zero is switched off. Papers left without any signal have no score and
+    rank last. Retracted papers lose score as in the OK-Score, but not in the plain sorts.
     """
 
     name: Annotated[str, Field(min_length=1)]
@@ -193,24 +194,28 @@ def _scores(
     papers: Sequence[PaperSignalInput],
     readings: Mapping[SignalName, Mapping[str, SignalReading]],
     reference_year: int,
+    retraction_factor: float,
 ) -> dict[str, float | None]:
     if isinstance(config.ranking, ScoreWeights):
-        scorer = OKScorer({name: _KnownReadings(found) for name, found in readings.items()})
+        scorer = OKScorer(
+            {name: _KnownReadings(found) for name, found in readings.items()},
+            retraction_factor=retraction_factor,
+        )
         results = scorer.score_subgraph(
             papers, (), custom_weights=config.ranking, reference_year=reference_year
         )
-        return {result.corpusid: result.total for result in results}
+        return {result.corpusid: result.total if result.has_signal else None for result in results}
     if config.ranking == "citation_count":
         return {paper.corpusid: paper.citation_count for paper in papers}
     return {paper.corpusid: paper.bm25_score for paper in papers}
 
 
 def _order(scores: Mapping[str, float | None]) -> list[str]:
-    """Best first, with ties in corpus ID order and papers without a score last."""
+    """Best first, with ties in numeric corpus ID order and papers without a score last."""
 
-    def key(paper: str) -> tuple[float, str]:
+    def key(paper: str) -> tuple[float, int]:
         score = scores[paper]
-        return (math.inf if score is None else -score, paper)
+        return (math.inf if score is None else -score, int(paper))
 
     return sorted(scores, key=key)
 
@@ -243,8 +248,12 @@ def run_ablation(
     if recent_years < 1:
         raise ValueError("recent_years must be positive")
 
-    readings = (scorer or OKScorer()).read_signals(papers, edges, reference_year=reference_year)
-    scores = {config.name: _scores(config, papers, readings, reference_year) for config in configs}
+    scorer = scorer or OKScorer()
+    readings = scorer.read_signals(papers, edges, reference_year=reference_year)
+    scores = {
+        config.name: _scores(config, papers, readings, reference_year, scorer.retraction_factor)
+        for config in configs
+    }
     rankings = {name: _order(found) for name, found in scores.items()}
     pool = {paper for ranking in rankings.values() for paper in ranking[:DEPTH]}
     if unjudged := pool - judgments.keys():

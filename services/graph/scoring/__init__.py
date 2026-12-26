@@ -2,6 +2,7 @@
 
 from services.graph.scoring.models import (
     PRESETS,
+    RETRACTION_FACTOR,
     BuiltinPresetName,
     CitationEdge,
     CosineReference,
@@ -22,6 +23,7 @@ from services.graph.scoring.signals import (
 
 __all__ = [
     "PRESETS",
+    "RETRACTION_FACTOR",
     "BuiltinPresetName",
     "CitationEdge",
     "CosineReference",

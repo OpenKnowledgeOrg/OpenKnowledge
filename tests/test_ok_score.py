@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from services.graph.scoring import (
     PRESETS,
+    RETRACTION_FACTOR,
     CitationEdge,
     CosineReference,
     NullSignalProvider,
@@ -55,6 +56,7 @@ def paper(
     cosine: float | None = 0.5,
     tags: tuple[str, ...] | None = ("empirical",),
     unsure: bool = False,
+    retracted: bool | None = None,
 ) -> PaperSignalInput:
     return PaperSignalInput(
         corpusid=corpusid,
@@ -64,6 +66,7 @@ def paper(
         semantic_cosine=cosine,
         archetype_main_tags=tags,
         archetype_unsure=unsure,
+        retracted=retracted,
     )
 
 
@@ -107,10 +110,13 @@ def check_invariants(result: OKScoreResult) -> None:
         assert result.total == 0
     for part in parts:
         assert part.explanation
-        if not part.available:
-            assert part.normalized is None
-        if not part.available or part.requested_weight == 0:
-            assert part.weight_effective == part.contribution == 0
+        assert part.available == (part.normalized is not None)
+        if part.available or part.weight_effective == 0:
+            assert part.assumed is None
+        value = part.normalized if part.available else part.assumed
+        assert part.contribution == part.weight_effective * (value or 0)
+        if part.requested_weight == 0:
+            assert part.weight_effective == 0
 
 
 # Weights
@@ -414,7 +420,7 @@ def test_invariants_hold_with_random_gaps(preset: PresetName) -> None:
         for result in results:
             check_invariants(result)
             assert result.preset == preset
-        keys = [(-result.total, result.corpusid) for result in results]
+        keys = [(-result.total, int(result.corpusid)) for result in results]
         assert keys == sorted(keys)
         shuffled = scorer.score_subgraph(
             papers[::-1], edges[::-1], preset=preset, reference_year=YEAR
@@ -422,25 +428,89 @@ def test_invariants_hold_with_random_gaps(preset: PresetName) -> None:
         assert shuffled == results
 
 
+def test_a_paper_without_a_text_match_does_not_tie_the_best_one() -> None:
+    papers = [
+        paper("1", year=YEAR, bm25=20, tags=None),
+        paper("2", year=YEAR, bm25=10, tags=None),
+        paper("3", year=YEAR, bm25=None, tags=None),
+    ]
+    results = OKScorer().score_subgraph(papers, CYCLE, reference_year=YEAR)
+    for result in results:
+        check_invariants(result)
+    assert [result.corpusid for result in results] == ["1", "2", "3"]
+    # No paper has an archetype, so that weight is shared, but the third paper keeps its 0.
+    assert [r.total for r in results] == pytest.approx([1, 0.7 / 0.9, 0.5 / 0.9])
+    found_by_citation = results[2]
+    assert found_by_citation.missing_signals == ("relevance", "archetype_boost")
+    relevance_part, *_, archetype_part = found_by_citation.breakdown
+    assert (relevance_part.normalized, relevance_part.assumed) == (None, 0)
+    assert relevance_part.explanation.endswith("; counted as 0 because other papers have it")
+    assert (archetype_part.assumed, archetype_part.weight_effective) == (None, 0)
+    assert archetype_part.explanation == (
+        "Archetype signal not loaded; no paper here has this signal, weight redistributed"
+    )
+
+
+def test_a_survey_of_which_nothing_else_is_known_gets_no_perfect_score() -> None:
+    survey = PaperSignalInput(corpusid="1", archetype_main_tags=("survey",))
+    others = [paper("2", year=YEAR, bm25=20), paper("3", year=YEAR, bm25=10)]
+    results = OKScorer().score_subgraph([survey, *others], [], reference_year=YEAR)
+    assert [result.corpusid for result in results] == ["2", "3", "1"]
+    # Without citations between the papers, three signals share the weight. The survey gets 0 for
+    # relevance and the citation velocity of the others.
+    assert results[2].total == pytest.approx((0.25 * 1 + 0.10 * 1) / 0.75)
+    check_invariants(results[2])
+
+
 @pytest.mark.parametrize(("tags", "unsure"), [(None, False), (("non_research",), True)])
-def test_missing_archetypes_redistribute_their_weight(
+def test_a_missing_archetype_counts_as_an_average_one(
     tags: tuple[str, ...] | None, unsure: bool
 ) -> None:
-    papers = [paper("1", tags=tags, unsure=unsure), paper("2")]
-    result = next(
-        r
-        for r in OKScorer().score_subgraph(papers, [("2", "1")], reference_year=YEAR)
-        if r.corpusid == "1"
-    )
+    papers = [
+        paper("1", tags=tags, unsure=unsure),
+        paper("2", tags=("survey",)),
+        paper("3", tags=("opinion",)),
+    ]
+    results = OKScorer().score_subgraph(papers, CYCLE, reference_year=YEAR)
+    # The papers differ in nothing else.
+    assert [result.corpusid for result in results] == ["2", "1", "3"]
+    result = results[1]
     check_invariants(result)
     assert result.missing_signals == ("archetype_boost",)
-    assert [part.weight_effective for part in result.breakdown] == pytest.approx(
-        [0.4 / 0.9, 0.25 / 0.9, 0.25 / 0.9, 0]
-    )
-    explanation = result.breakdown[-1].explanation
-    assert explanation.endswith("; weight redistributed")
-    if tags is None:
-        assert explanation == "Archetype signal not loaded; weight redistributed"
+    part = result.breakdown[-1]
+    assert (part.normalized, part.weight_effective) == (None, 0.1)
+    assert part.assumed == pytest.approx((1 + 0.35) / 2)
+    assert part.explanation.endswith("; counted as 0.68, the average of the papers that have it")
+
+
+def test_only_papers_known_to_be_retracted_lose_score() -> None:
+    papers = [paper("1", retracted=True), paper("2", retracted=False), paper("3")]
+
+    def score(scorer: OKScorer) -> dict[str, OKScoreResult]:
+        results = scorer.score_subgraph(papers, CYCLE, reference_year=YEAR)
+        return {result.corpusid: result for result in results}
+
+    results = score(OKScorer())
+    assert results["1"].total == pytest.approx(RETRACTION_FACTOR * results["2"].total)
+    assert results["1"].display_score == round(5 * results["1"].total, 2)
+    assert results["1"].breakdown == results["2"].breakdown
+    assert results["2"].total == results["3"].total
+    assert [results[i].retraction_factor for i in "123"] == [RETRACTION_FACTOR, None, None]
+    # A factor of 1 switches the penalty off, but the paper is still marked.
+    results = score(OKScorer(retraction_factor=1))
+    assert results["1"].total == results["2"].total
+    assert results["1"].retraction_factor == 1
+    for bad in (-0.1, 1.1, math.nan):
+        with pytest.raises(ValueError, match="retraction factor"):
+            OKScorer(retraction_factor=bad)
+
+
+def test_equal_scores_are_ordered_by_the_number_of_the_id() -> None:
+    papers = [paper(i) for i in ("100", "9", "10")]
+    results = OKScorer().score_subgraph(papers, [], reference_year=YEAR)
+    assert [result.corpusid for result in results] == ["9", "10", "100"]
+    report = run_ablation(papers, [], {"9": 1, "10": 1, "100": 1}, reference_year=YEAR)
+    assert {row.top_10 for row in report.rows} == {("9", "10", "100")}
 
 
 def test_absent_embeddings_leave_the_other_signals_alone() -> None:
@@ -574,6 +644,29 @@ def test_scorer_rejects_ambiguous_requests() -> None:
 
 
 # Ablation
+
+
+def test_ablation_ranks_like_the_scorer() -> None:
+    # Paper 1 has nothing that counts here, while paper 2 was compared and did not match.
+    # The match of paper 4 is worth less than that of paper 3 because it is retracted.
+    papers = [
+        paper("1", bm25=None),
+        paper("2", bm25=0),
+        paper("3", bm25=5),
+        paper("4", bm25=10, retracted=True),
+    ]
+    text = ScoreWeights(relevance=1)
+    judgments = {p.corpusid: 1 for p in papers}
+    configs = [AblationConfig(name="text", ranking=text)]
+    for scorer, order in (
+        (OKScorer(), ("3", "4", "2", "1")),
+        (OKScorer(retraction_factor=0.9), ("4", "3", "2", "1")),
+    ):
+        results = scorer.score_subgraph(papers, [], custom_weights=text, reference_year=YEAR)
+        assert tuple(result.corpusid for result in results) == order
+        assert [result.has_signal for result in results] == [True, True, True, False]
+        report = run_ablation(papers, [], judgments, configs, reference_year=YEAR, scorer=scorer)
+        assert report.rows[0].top_10 == order
 
 
 def test_metrics_match_the_validation_script() -> None:

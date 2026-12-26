@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 
 from services.graph.scoring.models import (
     PRESETS,
+    RETRACTION_FACTOR,
     SIGNALS,
     CitationEdge,
     OKScoreResult,
@@ -26,8 +27,16 @@ from services.graph.scoring.signals import (
 
 
 class OKScorer:
-    def __init__(self, providers: Mapping[SignalName, SignalProvider] | None = None) -> None:
+    def __init__(
+        self,
+        providers: Mapping[SignalName, SignalProvider] | None = None,
+        *,
+        retraction_factor: float = RETRACTION_FACTOR,
+    ) -> None:
         """Replace any of the default providers. ``NullSignalProvider`` switches one off."""
+        if not 0 <= retraction_factor <= 1:
+            raise ValueError("the retraction factor must be between 0 and 1")
+        self.retraction_factor = retraction_factor
         self._providers: dict[SignalName, SignalProvider] = {
             "relevance": RelevanceSignalProvider(),
             "recency_velocity": RecencyVelocitySignalProvider(),
@@ -67,9 +76,11 @@ class OKScorer:
         custom_weights: ScoreWeights | None = None,
         reference_year: int | None = None,
     ) -> list[OKScoreResult]:
-        """Score every paper, best first, with ties in corpus ID order.
+        """Score every paper, best first, with ties in the numeric order of the corpus IDs.
 
-        A paper scores 0 if none of its available signals has a positive weight.
+        A signal that no paper has gives its weight to the others. If only some papers lack it,
+        ``_assumed_values`` says what they get instead. A paper without any positively weighted
+        signal scores 0 and ranks last.
         Custom weights take precedence over the preset, and the results then say ``custom``. Pass
         a reference year for reproducible results; the default is the current one.
         """
@@ -82,62 +93,102 @@ class OKScorer:
         if reference_year is None:
             reference_year = datetime.now(UTC).year
         readings = self.read_signals(papers, edges, reference_year=reference_year)
+        assumed = _assumed_values(papers, readings)
+        shares = weights.normalized(assumed.keys())
         results = [
             _combine(
                 paper.corpusid,
                 {name: readings[name][paper.corpusid] for name in SIGNALS},
-                weights,
-                preset,
+                weights=weights,
+                shares=shares,
+                assumed=assumed,
+                preset=preset,
+                retraction_factor=self.retraction_factor if paper.retracted else None,
             )
             for paper in papers
         ]
-        return sorted(results, key=lambda result: (-result.total, result.corpusid))
+        return sorted(results, key=lambda r: (-r.total, not r.has_signal, int(r.corpusid)))
+
+
+def _assumed_values(
+    papers: Sequence[PaperSignalInput],
+    readings: Mapping[SignalName, Mapping[str, SignalReading]],
+) -> dict[SignalName, float]:
+    """What a paper gets for a signal that it lacks, for each signal that at least one paper has.
+
+    A paper without relevance was found through citations and not by the search, so it gets 0.
+    The same goes for one that only has a cosine without a reference, which must not count.
+    In the other signals a gap only means that the data is unknown. The average of the papers
+    that have the signal then neither rewards nor punishes it.
+    """
+    assumed: dict[SignalName, float] = {}
+    for name, found in readings.items():
+        values = [
+            value for paper in papers if (value := found[paper.corpusid].normalized) is not None
+        ]
+        if values:
+            assumed[name] = 0.0 if name == "relevance" else math.fsum(values) / len(values)
+    return assumed
 
 
 def _combine(
     corpusid: str,
     readings: Mapping[SignalName, SignalReading],
+    *,
     weights: ScoreWeights,
+    shares: Mapping[SignalName, float],
+    assumed: Mapping[SignalName, float],
     preset: PresetName,
+    retraction_factor: float | None,
 ) -> OKScoreResult:
     requested = weights.requested()
-    values: dict[SignalName, float] = {
-        name: reading.normalized
-        for name, reading in readings.items()
-        if reading.normalized is not None
-    }
-    effective = weights.normalized(values.keys())
+    # Assumed values alone must not give a paper a score.
+    scored = any(reading.available and requested[name] > 0 for name, reading in readings.items())
 
     breakdown: list[SignalBreakdown] = []
     for name, reading in readings.items():
-        weight = effective.get(name, 0.0)
+        weight = shares.get(name, 0.0) if scored else 0.0
+        stand_in = None
         explanation = reading.explanation
         if requested[name] == 0:
             explanation += "; weight is 0, excluded from score"
-        elif name not in values and effective:
-            explanation += "; weight redistributed"
-        elif name not in values:
-            explanation += "; no positively weighted signal available"
+        elif not reading.available:
+            if not scored:
+                explanation += "; no positively weighted signal available"
+            elif name not in assumed:
+                explanation += "; no paper here has this signal, weight redistributed"
+            else:
+                stand_in = assumed[name]
+                explanation += (
+                    "; counted as 0 because other papers have it"
+                    if name == "relevance"
+                    else f"; counted as {stand_in:.2f}, the average of the papers that have it"
+                )
+        value = stand_in if reading.normalized is None else reading.normalized
         breakdown.append(
             SignalBreakdown(
                 signal=name,
                 available=reading.available,
                 raw=reading.raw,
                 normalized=reading.normalized,
+                assumed=stand_in,
                 requested_weight=requested[name],
                 weight_effective=weight,
-                contribution=weight * values.get(name, 0.0),
+                contribution=weight * (value or 0.0),
                 explanation=explanation,
             )
         )
     # Rounding in the weights can push a perfect score a few ulps above 1.
     total = min(1.0, math.fsum(part.contribution for part in breakdown))
+    if retraction_factor is not None:
+        total *= retraction_factor
     return OKScoreResult(
         corpusid=corpusid,
         total=total,
         display_score=round(5 * total, 2),
         preset=preset,
-        active_signals=tuple(name for name in readings if name in values),
-        missing_signals=tuple(name for name in readings if name not in values),
+        retraction_factor=retraction_factor,
+        active_signals=tuple(name for name, reading in readings.items() if reading.available),
+        missing_signals=tuple(name for name, reading in readings.items() if not reading.available),
         breakdown=tuple(breakdown),
     )
