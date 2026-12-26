@@ -90,11 +90,18 @@ def _content(match: str) -> tuple[str, str, bool] | None:
 
 
 class _Reader:
-    """Reads each text once, since every layer of a hierarchy holds the same texts."""
+    """Reads each text once, and counts each cluster once that a finer layer leaves whole."""
 
     def __init__(self) -> None:
         self._words: dict[str, tuple[str, str, bool] | None] = {}
         self._texts: dict[str, list[_Run]] = {}
+        self._clusters: dict[tuple[str, ...], _Terms] = {}
+
+    def terms(self, texts: Sequence[str]) -> "_Terms":
+        key = tuple(texts)
+        if key not in self._clusters:
+            self._clusters[key] = _Terms(run for text in key for run in self.runs(text))
+        return self._clusters[key]
 
     def runs(self, text: str) -> list[_Run]:
         if text not in self._texts:
@@ -210,10 +217,7 @@ def extract_ctfidf_keyphrases(
 def _extract(
     documents: Mapping[int, Sequence[str]], top_k: int, reader: _Reader
 ) -> dict[int, tuple[str, ...]]:
-    clusters = {
-        cluster: _Terms(run for text in texts for run in reader.runs(text))
-        for cluster, texts in documents.items()
-    }
+    clusters = {cluster: reader.terms(texts) for cluster, texts in documents.items()}
     totals: Counter[_Term] = Counter()
     for terms in clusters.values():
         totals.update(terms.counts)
@@ -263,13 +267,15 @@ class ClusterNamingInput(_Frozen):
 
     member_ids: tuple[CorpusId, ...]
     keyphrases: tuple[str, ...]
-    # Texts of the first members, so callers put the most important papers first.
-    texts: tuple[str, ...]
+    # Titles of the first members, so callers put the most important papers first.
+    titles: tuple[str, ...]
 
 
 class ClusterDocuments(_Frozen):
+    """Names come from titles alone, because public search can hide abstracts and TLDRs."""
+
     member_ids: tuple[CorpusId, ...]
-    texts: tuple[str, ...]
+    titles: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -338,7 +344,8 @@ class CachedClusterNamer:
     """Always names clusters from keyphrases, then replaces what a language model can improve.
 
     ``budget`` limits the seconds that one call waits for all generated labels. A cluster whose
-    label is late or fails keeps its keyphrases, so naming never fails a graph.
+    label is late or fails keeps its keyphrases, so naming never fails a graph. ``max_calls`` limits
+    the calls to the summarizer per graph, failed ones included. Cached labels cost none.
     """
 
     def __init__(
@@ -349,10 +356,11 @@ class CachedClusterNamer:
         prompt_version: str = "v1",
         budget: float = 5.0,
         concurrency: int = 8,
-        max_texts: int = 20,
+        max_titles: int = 20,
+        max_calls: int = 20,
     ) -> None:
-        if not 0 < budget < inf or concurrency < 1 or max_texts < 1:
-            raise ValueError("budget, concurrency and max_texts must be positive and finite")
+        if not 0 < budget < inf or min(concurrency, max_titles, max_calls) < 1:
+            raise ValueError("budget and the other limits must be positive and finite")
         self._instant = NullClusterSummarizer()
         # Without a language model there is nothing to wait for.
         self._summarizer = None if isinstance(summarizer, NullClusterSummarizer) else summarizer
@@ -360,7 +368,8 @@ class CachedClusterNamer:
         self._prompt_version = prompt_version
         self._budget = budget
         self._concurrency = concurrency
-        self._max_texts = max_texts
+        self._max_titles = max_titles
+        self._max_calls = max_calls
 
     @property
     def model_id(self) -> str | None:
@@ -375,13 +384,13 @@ class CachedClusterNamer:
         inputs = [self._inputs(layer, reader) for layer in layers]
         labels: dict[str, ClusterLabel] = {}
         if allow_llm and self._summarizer is not None:
-            # Coarse layers first, in case the budget runs out. One label serves a cluster that a
-            # finer layer leaves whole, and a lone paper is not worth a model call.
+            # Coarse layers first, in case the budget or the calls run out. One label serves a
+            # cluster that a finer layer leaves whole, and a lone paper is not worth a model call.
             wanted = {
                 self._key(cluster, self._summarizer): cluster
                 for layer in inputs
                 for cluster in layer.values()
-                if cluster.texts and len(cluster.member_ids) > 1
+                if cluster.titles and len(cluster.member_ids) > 1
             }
             await self._generate(self._summarizer, wanted, labels)
         named: list[dict[int, NamedCluster]] = []
@@ -398,12 +407,12 @@ class CachedClusterNamer:
     def _inputs(
         self, layer: Mapping[int, ClusterDocuments], reader: _Reader
     ) -> dict[int, ClusterNamingInput]:
-        phrases = _extract({key: docs.texts for key, docs in layer.items()}, TOP_K, reader)
+        phrases = _extract({key: docs.titles for key, docs in layer.items()}, TOP_K, reader)
         return {
             key: ClusterNamingInput(
                 member_ids=docs.member_ids,
                 keyphrases=phrases[key],
-                texts=docs.texts[: self._max_texts],
+                titles=docs.titles[: self._max_titles],
             )
             for key, docs in layer.items()
         }
@@ -422,6 +431,7 @@ class CachedClusterNamer:
     ) -> None:
         """Add the labels that are ready within the budget."""
         slots = asyncio.Semaphore(self._concurrency)
+        calls = 0
 
         async def one(key: str, cluster: ClusterNamingInput) -> None:
             # The cache can be a remote store, so the slots limit its calls too.
@@ -429,6 +439,10 @@ class CachedClusterNamer:
                 if cached := await self._cached(key):
                     labels[key] = cached
                     return
+                nonlocal calls
+                if calls == self._max_calls:
+                    return
+                calls += 1
                 try:
                     label = _usable(await summarizer.summarize(cluster))
                 except Exception as error:

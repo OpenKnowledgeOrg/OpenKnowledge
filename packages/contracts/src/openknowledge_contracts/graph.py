@@ -26,11 +26,16 @@ from openknowledge_contracts.api import CorpusId
 from openknowledge_contracts.datasets import ReleaseId
 
 Direction = Literal["out", "in", "both"]
-FrontierSelection = Literal["stratified_velocity", "citation_velocity", "corpusid"]
+# Which papers a hop keeps when max_nodes cuts it: those with the lowest IDs. A ranking can join
+# once the traversal supports it.
+FrontierSelection = Literal["corpusid"]
+# The listings that share a node: those of one version of a paper, or of all versions of a work.
+DuplicateLayer = Literal["version", "work"]
 ClusteringMethod = Literal[
     "hybrid_leiden", "leiden", "bib_cocitation", "embedding_knn", "openalex_hierarchy", "paris"
 ]
 OKScorePreset = Literal["balanced", "foundational", "recent_rising", "custom"]
+# The signals that a request can weigh. A response can name others.
 SignalName = Literal["relevance", "recency_velocity", "graph_authority", "archetype_boost"]
 LabelSource = Literal["ctfidf", "llm"]
 # How a paper got into the graph: requested, over citations, or by similarity to the seeds.
@@ -64,6 +69,7 @@ MAX_SUMMARY = 1000
 UnitFloat = Annotated[float, Field(ge=0, le=1)]
 Year = Annotated[int, Field(ge=0, le=9999)]
 ModelName = Annotated[str, Field(pattern=r"\S")]
+ReportedSignal = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")]
 
 
 def _repeats(values: tuple[object, ...]) -> bool:
@@ -84,8 +90,9 @@ class _Frozen(BaseModel):
 
 
 class _Response(_Frozen):
-    # Fields can be added within v1, so a reader skips those it does not know yet. It refuses
-    # unknown enum values, so update every Python reader before a worker sends a new one.
+    # Fields and signals can be added within v1. A reader skips fields that it does not know yet and
+    # accepts new signals by any name. It refuses other unknown enum values, so update every Python
+    # reader before a worker sends a new one.
     model_config = ConfigDict(extra="ignore")
 
 
@@ -94,7 +101,7 @@ class GraphExploreRequest(_Frozen):
     seeds: tuple[CorpusId, ...] = Field(min_length=1, max_length=MAX_SEEDS)
     k: int = Field(default=2, ge=1, le=MAX_HOPS)
     direction: Direction = "both"
-    frontier_selection: FrontierSelection = "stratified_velocity"
+    frontier_selection: FrontierSelection = "corpusid"
     # Seeds count towards this limit.
     max_nodes: int = Field(default=500, ge=1, le=MAX_NODES)
     max_edges: int = Field(default=5000, ge=0, le=MAX_EDGES)
@@ -104,13 +111,13 @@ class GraphExploreRequest(_Frozen):
     expansion_year_min: Year | None = None
     expansion_year_max: Year | None = None
     clustering_method: ClusteringMethod = "hybrid_leiden"
+    # At most, since a layer that splits no cluster is left out.
     layers: int = Field(default=2, ge=1, le=MAX_LAYERS)
     score_preset: OKScorePreset = "balanced"
     # Relative weights, for the custom preset only. A signal left out weighs nothing.
     custom_weights: dict[SignalName, NonNegativeFloat] | None = None
+    # The server decides whether a language model may improve them.
     include_labels: bool = True
-    # Waits for generated labels. Without it, labels come from keyphrases only.
-    allow_llm_labels: bool = False
 
     @model_validator(mode="after")
     def check(self) -> Self:
@@ -144,6 +151,12 @@ class GraphProvenance(_Response):
 
     # Release per source, such as s2 or openalex. Null if the source did not state it.
     releases: dict[str, ReleaseId | None]
+    # The verified duplicate groups behind the nodes. Null if every listing is a node of its own.
+    duplicate_layer: DuplicateLayer | None
+    group_build: PositiveInt | None
+    # The node that stands for each requested seed. With duplicate groups that can be another
+    # listing of the same paper, and two seeds can share one. Seeds that the store lacks are absent.
+    seed_nodes: dict[CorpusId, CorpusId] = Field(max_length=MAX_SEEDS)
     # Behind similar papers, clusters or scores, which never mix two models.
     embedding_model: ModelName | None
     intent_model: ModelName | None
@@ -162,17 +175,27 @@ class GraphProvenance(_Response):
     degraded: tuple[OptionalStage, ...] = ()
     elapsed_ms: NonNegativeFloat
 
+    @model_validator(mode="after")
+    def check(self) -> Self:
+        if (self.duplicate_layer is None) != (self.group_build is None):
+            raise ValueError("duplicate_layer and group_build go together")
+        if self.duplicate_layer is None and any(a != b for a, b in self.seed_nodes.items()):
+            raise ValueError("another listing stands for a seed without duplicate groups")
+        return self
+
 
 class ScoreSignalDetail(_Response):
-    signal: SignalName
+    signal: ReportedSignal
     available: bool
     raw: float | None
     normalized: UnitFloat | None
+    # Stands in for the missing value of a signal that other papers have. It was not measured.
+    assumed: UnitFloat | None
     # As in the preset or custom_weights. Only the ratios between signals matter.
     requested_weight: NonNegativeFloat
-    # The share of the total after unavailable signals gave up theirs.
+    # The share of the total after signals without a measured or assumed value gave up theirs.
     weight_effective: UnitFloat
-    # normalized times weight_effective. The contributions add up to the total.
+    # weight_effective times the normalized or assumed value.
     contribution: UnitFloat
     explanation: str
 
@@ -180,20 +203,27 @@ class ScoreSignalDetail(_Response):
     def check(self) -> Self:
         if self.available != (self.normalized is not None):
             raise ValueError("a signal is available if and only if it has a normalized value")
-        if not self.available and (self.weight_effective > 0 or self.contribution > 0):
-            raise ValueError("an unavailable signal counts towards the total")
-        if self.requested_weight == 0 and (self.weight_effective > 0 or self.contribution > 0):
+        if self.available and self.assumed is not None:
+            raise ValueError("a measured signal also has an assumed value")
+        counts = self.weight_effective > 0 or self.contribution > 0
+        if counts and not self.available and self.assumed is None:
+            raise ValueError("a signal without a value counts towards the total")
+        if counts and self.requested_weight == 0:
             raise ValueError("a switched-off signal counts towards the total")
         return self
 
 
 class NodeOKScore(_Response):
+    # The sum of the contributions, times the retraction factor if there is one.
     total: UnitFloat
     # The total on the 0 to 5 scale of the web app, rounded for display.
     display_score: Annotated[float, Field(ge=0, le=5)]
     preset: OKScorePreset
-    active_signals: tuple[SignalName, ...]
-    missing_signals: tuple[SignalName, ...]
+    # Null unless the paper is known to be retracted.
+    retraction_factor: UnitFloat | None
+    # Measured for this paper. An assumed value leaves a signal missing.
+    active_signals: tuple[ReportedSignal, ...]
+    missing_signals: tuple[ReportedSignal, ...]
     breakdown: tuple[ScoreSignalDetail, ...]
 
     @model_validator(mode="after")
@@ -230,7 +260,7 @@ class NodeArchetype(_Response):
 class GraphNode(_Response):
     id: CorpusId
     discovery_source: DiscoverySource = "citation"
-    # 0 for seeds only. A paper found by similarity counts as one step away.
+    # 0 for the nodes of seeds only. A paper found by similarity counts as one step away.
     hop: int = Field(ge=0, le=MAX_HOPS)
     title: str | None
     year: int | None
@@ -284,7 +314,7 @@ class ClusterSummary(_Response):
     member_ids: tuple[CorpusId, ...]
     representative_ids: tuple[CorpusId, ...]
     keyphrases: tuple[str, ...]
-    # Empty if labels were not requested or no member has usable text.
+    # Empty if labels were not requested or no member has a usable title.
     label: Annotated[str, Field(max_length=MAX_LABEL)]
     summary: Annotated[str, Field(max_length=MAX_SUMMARY)] | None
     label_source: LabelSource
@@ -327,6 +357,9 @@ class GraphExploreResponse(_Response):
         paths = {node.id: node.cluster_path for node in self.nodes}
         if len(paths) != len(self.nodes):
             raise ValueError("duplicate node")
+        seeds = {node.id for node in self.nodes if node.hop == 0}
+        if seeds != set(self.provenance.seed_nodes.values()):
+            raise ValueError("seed_nodes differ from the nodes at hop 0")
         semantic = sum(node.discovery_source == "semantic_ann" for node in self.nodes)
         if semantic != self.provenance.semantic_candidates_added:
             raise ValueError("semantic_candidates_added differs from the semantic nodes")

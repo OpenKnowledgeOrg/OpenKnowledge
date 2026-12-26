@@ -2,8 +2,10 @@
 
 import asyncio
 import json
+import random
+from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import fields, replace
 from typing import Any, Never, cast, get_args
 
 import pytest
@@ -11,16 +13,20 @@ from pydantic import ValidationError
 
 from openknowledge_contracts.graph import (
     ArchetypeTag,
+    DuplicateLayer,
     GraphExploreRequest,
     GraphExploreResponse,
+    GraphNode,
     NodeArchetype,
     NodeOKScore,
     ScoreSignalDetail,
 )
+from openknowledge_core.duplicates.projection import Layer
 from services.graph.explore import (
     Archetypes,
     BaselineScorer,
     Clustering,
+    DuplicateGrouping,
     GraphExplorePipeline,
     Intent,
     Intents,
@@ -108,6 +114,10 @@ BAD_REQUESTS: tuple[dict[str, object], ...] = (
     {"semantic_expansion_limit": -1},
     {"expansion_year_min": 2021, "expansion_year_max": 2020},
     {"expansion_year_max": 10_000},
+    # Not what the traversal does.
+    {"frontier_selection": "citation_velocity"},
+    # The server's decision.
+    {"allow_llm_labels": True},
     {"unknown": True},
 )
 
@@ -115,7 +125,7 @@ BAD_REQUESTS: tuple[dict[str, object], ...] = (
 def test_request_defaults_and_bounds() -> None:
     assert request() == REQUEST
     assert (REQUEST.k, REQUEST.max_nodes, REQUEST.max_edges, REQUEST.layers) == (2, 500, 5000, 2)
-    assert REQUEST.include_labels and not REQUEST.allow_llm_labels
+    assert REQUEST.include_labels and REQUEST.frontier_selection == "corpusid"
     assert GraphExploreRequest.model_validate_json(REQUEST.model_dump_json()) == REQUEST
     for change in BAD_REQUESTS:
         with pytest.raises(ValidationError):
@@ -148,7 +158,7 @@ def test_fingerprint_pins_meaning_and_not_spelling() -> None:
     # A weight of zero is the same as none.
     three = request(score_preset="custom", custom_weights={"relevance": 1})
     assert one.fingerprint() == three.fingerprint()
-    others = [request(k=1), request(seeds=["6", "1"]), request(allow_llm_labels=True), one]
+    others = [request(k=1), request(seeds=["6", "1"]), request(include_labels=False), one]
     assert len({item.fingerprint() for item in [REQUEST, *others]}) == 5
 
 
@@ -185,6 +195,16 @@ CHANGES: dict[str, tuple[Change, str]] = {
         lambda d: next(n for n in d["nodes"] if n["hop"] == 0).update(discovery_source="citation"),
         "about a seed",
     ),
+    "layer without a build": (
+        lambda d: d["provenance"].update(duplicate_layer="work"),
+        "go together",
+    ),
+    "build without a layer": (lambda d: d["provenance"].update(group_build=1), "go together"),
+    "replaced seed without groups": (
+        lambda d: d["provenance"]["seed_nodes"].update({"7": "6"}),
+        "without duplicate groups",
+    ),
+    "seed without its node": (lambda d: d["provenance"]["seed_nodes"].popitem(), "hop 0"),
     "wrong semantic count": (
         lambda d: d["provenance"].update(semantic_candidates_added=1),
         "semantic nodes",
@@ -248,13 +268,26 @@ CHANGES: dict[str, tuple[Change, str]] = {
         lambda d: signal(d, "archetype_boost").update(normalized=0.5),
         "if and only if",
     ),
+    "assumed value of a measured signal": (
+        lambda d: signal(d, "relevance").update(assumed=0.5),
+        "also has an assumed",
+    ),
+    "assumed value above 1": (
+        lambda d: signal(d, "archetype_boost").update(assumed=1.5),
+        "assumed",
+    ),
+    "retraction factor above 1": (
+        lambda d: d["nodes"][0]["ok_score"].update(retraction_factor=1.5),
+        "retraction_factor",
+    ),
+    "unreadable signal": (lambda d: signal(d, "relevance").update(signal="Open access"), "pattern"),
     "weight of a missing signal": (
-        lambda d: signal(d, "archetype_boost").update(weight_effective=0.5),
-        "counts towards",
+        lambda d: signal(d, "archetype_boost").update(requested_weight=1, weight_effective=0.5),
+        "without a value",
     ),
     "contribution of a missing signal": (
-        lambda d: signal(d, "archetype_boost").update(contribution=0.5),
-        "counts towards",
+        lambda d: signal(d, "archetype_boost").update(requested_weight=1, contribution=0.5),
+        "without a value",
     ),
     "weight of a switched-off signal": (
         lambda d: signal(d, "relevance").update(requested_weight=0),
@@ -284,6 +317,7 @@ CHANGES: dict[str, tuple[Change, str]] = {
         lambda d: (
             d["nodes"].clear(),
             d["edges"].clear(),
+            d["provenance"]["seed_nodes"].clear(),
             d.update(hierarchy=[{"depth": 0, "clusters": []}]),
         ),
         "both be empty",
@@ -308,6 +342,35 @@ async def test_a_reader_skips_fields_that_it_does_not_know() -> None:
     for part in (data, data["provenance"], data["nodes"][0], score, cluster(data, 0)):
         part["added_later"] = 1
     assert GraphExploreResponse.model_validate_json(json.dumps(data)) == known
+
+
+async def test_a_reader_accepts_a_signal_that_it_does_not_know() -> None:
+    data = await explored()
+    score = data["nodes"][0]["ok_score"]
+    added = {**score["breakdown"][0], "signal": "open_access", "weight_effective": 0.0}
+    score["breakdown"].append({**added, "contribution": 0.0})
+    score["active_signals"].append("open_access")
+    response = GraphExploreResponse.model_validate_json(json.dumps(data))
+    assert response.nodes[0].ok_score.breakdown[-1].signal == "open_access"
+    # Its values are still checked.
+    score["breakdown"][-1]["normalized"] = None
+    with pytest.raises(ValidationError, match="if and only if"):
+        GraphExploreResponse.model_validate_json(json.dumps(data))
+
+
+async def test_a_missing_signal_can_count_with_an_assumed_value_and_a_retraction_lowers_it() -> (
+    None
+):
+    data = await explored()
+    score = data["nodes"][0]["ok_score"]
+    signal(data, "archetype_boost").update(
+        assumed=0.5, requested_weight=1, weight_effective=0.5, contribution=0.25
+    )
+    score["retraction_factor"] = 0.4
+    read = GraphExploreResponse.model_validate_json(json.dumps(data)).nodes[0].ok_score
+    detail = next(d for d in read.breakdown if d.signal == "archetype_boost")
+    assert (detail.available, detail.normalized, detail.assumed) == (False, None, 0.5)
+    assert detail.signal in read.missing_signals and read.retraction_factor == 0.4
 
 
 async def test_pipeline_without_any_model() -> None:
@@ -427,6 +490,7 @@ async def test_pipeline_with_every_model() -> None:
                     total=int(p.id) / 100,
                     display_score=int(p.id) / 20,
                     preset=request.score_preset,
+                    retraction_factor=None,
                     active_signals=("relevance",),
                     missing_signals=(),
                     breakdown=(
@@ -435,6 +499,7 @@ async def test_pipeline_with_every_model() -> None:
                             available=True,
                             raw=None,
                             normalized=int(p.id) / 100,
+                            assumed=None,
                             requested_weight=1,
                             weight_effective=1,
                             contribution=int(p.id) / 100,
@@ -463,8 +528,11 @@ async def test_pipeline_with_every_model() -> None:
         scorer=Scorer(),
         namer=CachedClusterNamer(Summarizer()),
     )
-    response = await pipeline.run(request(allow_llm_labels=True, clustering_method="leiden"))
+    response = await pipeline.run(request(clustering_method="leiden"), generate_labels=True)
     assert response.provenance.model_dump(exclude={"releases", "elapsed_ms"}) == {
+        "duplicate_layer": None,
+        "group_build": None,
+        "seed_nodes": {"1": "1", "6": "6"},
         "embedding_model": None,
         "intent_model": "intent-v1",
         "archetype_model": "archetype-v1",
@@ -485,7 +553,7 @@ async def test_pipeline_with_every_model() -> None:
     joint = next(e for e in response.edges if (e.citing, e.cited) == ("6", "5"))
     assert (joint.intent_label, joint.intent_confidence, joint.weight) == ("background", 0.75, 0.25)
     assert first.bridges[0].weight == 0.25
-    # Without the opt-in the same pipeline names no model.
+    # Unless the server switches them on, the same pipeline names no model.
     instant = await pipeline.run(request())
     assert instant.provenance.naming_model is None
 
@@ -918,10 +986,10 @@ async def test_seeds_alone_no_papers_and_no_labels() -> None:
     assert {c.label for layer in response.hierarchy for c in layer.clusters} == {""}
     empty = await GraphExplorePipeline(Loader(Subgraph(()))).run(REQUEST)
     assert (empty.nodes, empty.edges, empty.hierarchy) == ((), (), ())
+    assert empty.provenance.seed_nodes == {}
     quiet = await GraphExplorePipeline(Loader()).run(
-        request(include_labels=False, allow_llm_labels=True, layers=4)
+        request(include_labels=False), generate_labels=True
     )
-    assert len(quiet.hierarchy) == 4
     assert {(c.label, c.keyphrases) for x in quiet.hierarchy for c in x.clusters} == {("", ())}
 
 
@@ -950,6 +1018,97 @@ async def test_an_engine_must_return_the_requested_layers(depth: int) -> None:
         await GraphExplorePipeline(Loader(), engine=Engine()).run(REQUEST)
 
 
+def grouped(seed_nodes: Mapping[str, str]) -> Subgraph:
+    """Two versions of a work, listings 6 and 9, share the node 6."""
+    papers = tuple(paper for paper in SUBGRAPH.papers if paper.id != "9")
+    return replace(SUBGRAPH, papers=papers, grouping=DuplicateGrouping("work", 7, seed_nodes))
+
+
+async def test_a_seed_is_shown_as_the_paper_that_represents_its_group() -> None:
+    pipeline = GraphExplorePipeline(Loader(grouped({"1": "1", "6": "6", "9": "6"})))
+    response = await pipeline.run(request(seeds=["9", "1", "6", "404"]))
+    assert {node.id for node in response.nodes if node.hop == 0} == {"1", "6"}
+    made = response.provenance
+    assert (made.duplicate_layer, made.group_build) == ("work", 7)
+    # Both versions of the work lead to its node. The store lacks paper 404.
+    assert made.seed_nodes == {"1": "1", "6": "6", "9": "6"}
+    assert GraphExploreResponse.model_validate_json(response.model_dump_json()) == response
+    # The contract cannot import the layers of the duplicate groups.
+    assert get_args(DuplicateLayer) == get_args(Layer.__value__)
+
+
+@pytest.mark.parametrize(
+    "seed_nodes",
+    [
+        {"1": "1"},  # Paper 6 is at hop 0 for no reason.
+        {"1": "1", "9": "8"},  # Paper 8 is at hop 1.
+        {"1": "1", "7": "6"},  # Nobody asked for paper 7.
+        {"1": "1", "9": "6", "404": "404"},  # Not a node.
+    ],
+)
+async def test_a_seed_map_that_differs_from_the_nodes_is_an_error(
+    seed_nodes: dict[str, str],
+) -> None:
+    with pytest.raises(ValueError, match="no seed"):
+        await GraphExplorePipeline(Loader(grouped(seed_nodes))).run(
+            request(seeds=["1", "9", "404"])
+        )
+
+
+async def test_label_propagation_finds_planted_communities() -> None:
+    """20 groups of 200 papers, 14,000 citations within them and 6,000 between any two papers."""
+    rng = random.Random(1)
+    papers = [str(i) for i in range(1, 4097)]
+    groups = [papers[i * 200 : (i + 1) * 200] for i in range(20)]
+    pairs: set[tuple[str, ...]] = set()
+    while len(pairs) < 14_000:
+        pairs.add(tuple(rng.sample(rng.choice(groups), 2)))
+    while len(pairs) < 20_000:
+        pairs.add(tuple(rng.sample(papers, 2)))
+    graph = Subgraph(
+        tuple(LoadedPaper(id=i, hop=0 if i == "1" else 1) for i in papers),
+        tuple(LoadedCitation(citing, cited) for citing, cited in sorted(pairs)),
+    )
+    response = await GraphExplorePipeline(Loader(graph)).run(
+        request(seeds=["1"], max_nodes=4096, max_edges=20_000, layers=4)
+    )
+    sizes = [max(c.size for c in layer.clusters) for layer in response.hierarchy]
+    # The papers are connected. If the lowest label wins every tie, they also stay one cluster.
+    assert sizes[0] > 4000 and sizes[1] < 400
+    home = {paper: i for i, group in enumerate(groups) for paper in group}
+    kept = sum(
+        max(Counter(home.get(paper) for paper in c.member_ids).values())
+        for c in response.hierarchy[1].clusters
+    )
+    assert kept > 0.8 * 4096
+
+
+async def test_a_layer_that_splits_no_cluster_is_left_out() -> None:
+    response = await GraphExplorePipeline(Loader()).run(request(layers=4))
+    assert [len(layer.clusters) for layer in response.hierarchy] == [2, 3]
+
+    class Engine(LabelPropagationEngine):
+        async def cluster(
+            self, request: GraphExploreRequest, subgraph: Subgraph, intents: Intents
+        ) -> Clustering:
+            # The second layer only renames the first, and the last one splits it.
+            return Clustering(
+                "repeating",
+                {p.id: (int(p.id) // 6, 5, int(p.id) % 2) for p in subgraph.papers},
+            )
+
+    response = await GraphExplorePipeline(Loader(), engine=Engine()).run(request(layers=3))
+    assert [len(layer.clusters) for layer in response.hierarchy] == [2, 4]
+    assert all(len(node.cluster_path) == 2 for node in response.nodes)
+
+
+def test_a_loaded_paper_holds_nothing_that_the_response_does_not_show() -> None:
+    # Such as an abstract, which public search can hide and which naming would pass on.
+    assert {field.name for field in fields(LoadedPaper)} - {"similarity"} <= set(
+        GraphNode.model_fields
+    )
+
+
 async def test_names_come_from_whole_words() -> None:
     seen: list[str] = []
 
@@ -957,17 +1116,17 @@ async def test_names_come_from_whole_words() -> None:
         model_id = "llm-v1"
 
         async def summarize(self, cluster_input: ClusterNamingInput) -> ClusterLabel:
-            seen.extend(cluster_input.texts)
+            seen.extend(cluster_input.titles)
             return ClusterLabel(label="Generated", label_source="llm")
 
     async def read(text: str) -> str:
         seen.clear()
-        papers = tuple(LoadedPaper(id=seed, hop=0, title=text, text=text) for seed in REQUEST.seeds)
+        papers = tuple(LoadedPaper(id=seed, hop=0, title=text) for seed in REQUEST.seeds)
         citations = (LoadedCitation("6", "1"),)
         await GraphExplorePipeline(
             Loader(Subgraph(papers, citations)), namer=CachedClusterNamer(Summarizer())
-        ).run(request(allow_llm_labels=True, layers=1))
-        assert len(set(seen)) == 1 and len(seen) == 4
+        ).run(request(layers=1), generate_labels=True)
+        assert len(set(seen)) == 1 and len(seen) == 2
         return seen[0]
 
     assert await read("x" * 395 + " photosynthesis") == "x" * 395

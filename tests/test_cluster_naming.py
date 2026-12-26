@@ -123,7 +123,7 @@ async def generated(cluster: ClusterNamingInput) -> ClusterLabel:
 
 
 LAYER = {
-    key: ClusterDocuments(member_ids=(str(key * 10 + 1), str(key * 10 + 2)), texts=tuple(texts))
+    key: ClusterDocuments(member_ids=(str(key * 10 + 1), str(key * 10 + 2)), titles=tuple(texts))
     for key, texts in TOPICS.items()
 }
 
@@ -165,12 +165,34 @@ async def test_a_null_summarizer_only_gives_instant_labels() -> None:
 async def test_a_lone_paper_or_missing_text_needs_no_model() -> None:
     summarizer = Summarizer(generated)
     layer = {
-        0: ClusterDocuments(member_ids=("1",), texts=("Citation intent",)),
-        1: ClusterDocuments(member_ids=("2", "3"), texts=()),
+        0: ClusterDocuments(member_ids=("1",), titles=("Citation intent",)),
+        1: ClusterDocuments(member_ids=("2", "3"), titles=()),
     }
     (named,) = await CachedClusterNamer(summarizer).name([layer], allow_llm=True)
     assert not summarizer.seen
     assert [named[key].label.label for key in (0, 1)] == ["Citation Intent", ""]
+
+
+async def test_the_number_of_model_calls_is_limited() -> None:
+    async def failing(cluster: ClusterNamingInput) -> ClusterLabel:
+        raise ConnectionError
+
+    cache = InMemoryLabelCache()
+    coarse = {0: ClusterDocuments(member_ids=("1", "2"), titles=("Citation intent",))}
+    broken, summarizer = Summarizer(failing), Summarizer(generated)
+    # A failed call costs money too.
+    await CachedClusterNamer(broken, cache, max_calls=2).name([coarse, LAYER], allow_llm=True)
+    assert len(broken.seen) == 2
+    namer = CachedClusterNamer(summarizer, cache, max_calls=2)
+    first = await namer.name([coarse, LAYER], allow_llm=True)
+    assert len(summarizer.seen) == 2
+    # The coarse layer comes first, and the rest keep their keyphrases.
+    assert first[0][0].label.label_source == "llm"
+    assert [first[1][i].label.label_source for i in range(3)] == ["llm", "ctfidf", "ctfidf"]
+    # Cached labels cost no call, so the next graph gets the others.
+    again = await namer.name([coarse, LAYER], allow_llm=True)
+    assert len(summarizer.seen) == 4
+    assert {name.label.label_source for name in again[1].values()} == {"llm"}
 
 
 def test_cache_key_covers_every_part_unambiguously() -> None:
@@ -220,7 +242,8 @@ async def test_a_failed_or_late_label_falls_back_alone(caplog: pytest.LogCapture
         {"budget": float("nan")},
         {"budget": float("inf")},
         {"concurrency": 0},
-        {"max_texts": 0},
+        {"max_titles": 0},
+        {"max_calls": 0},
     ],
 )
 def test_limits_that_allow_no_label_are_refused(limits: dict[str, Any]) -> None:

@@ -10,6 +10,8 @@ import logging
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import partial
+from hashlib import sha256
 from math import fsum, inf, isfinite, log1p
 from time import perf_counter
 from typing import Annotated, Any, Protocol, cast, get_args
@@ -30,6 +32,7 @@ from openknowledge_contracts.graph import (
     ClusterLayer,
     ClusterSummary,
     DiscoverySource,
+    DuplicateLayer,
     GraphEdge,
     GraphExploreRequest,
     GraphExploreResponse,
@@ -50,9 +53,8 @@ logger = logging.getLogger("openknowledge.graph")
 REPRESENTATIVES = 5
 # Seconds that each optional stage may take, unless the pipeline is given others.
 STAGE_TIMEOUT = 2.0
-# Characters that naming reads of a paper's title, and as many of its text. Whole abstracts would
-# take seconds at full size.
-NAMING_TEXT = 400
+# Characters that naming reads of a title.
+NAMING_TITLE = 400
 # Stated for a source that names no model, since null means that its signal was not used.
 UNKNOWN_MODEL = "unknown"
 UNNAMED = NamedCluster((), ClusterLabel(label="", label_source="ctfidf"))
@@ -65,14 +67,18 @@ _HIT: TypeAdapter[tuple[str, float]] = TypeAdapter(tuple[CorpusId, FiniteFloat])
 
 @dataclass(frozen=True, slots=True)
 class LoadedPaper:
+    """What a store knows of a paper.
+
+    There is no abstract or TLDR, since public search can hide them: a label made from one would
+    publish it, and a language model would receive it.
+    """
+
     id: CorpusId
     hop: int
     title: str | None = None
     year: int | None = None
     venue: str | None = None
     citation_count: NonNegativeInt | None = None
-    # A TLDR or abstract. It only helps to name clusters and is not returned.
-    text: str | None = None
     # Cosine similarity to the seeds. The pipeline sets it on papers from semantic expansion only.
     similarity: float | None = None
 
@@ -92,6 +98,17 @@ _ATTACHED: TypeAdapter[tuple[tuple[LoadedPaper, ...], tuple[LoadedCitation, ...]
 
 
 @dataclass(frozen=True, slots=True)
+class DuplicateGrouping:
+    """The verified groups whose listings share a node."""
+
+    layer: DuplicateLayer
+    build: int
+    # The node of each requested seed that the store has. It represents the seed's group, so it can
+    # be a listing that nobody asked for.
+    seed_nodes: Mapping[str, str]
+
+
+@dataclass(frozen=True, slots=True)
 class Subgraph:
     papers: tuple[LoadedPaper, ...]
     citations: tuple[LoadedCitation, ...] = ()
@@ -100,6 +117,8 @@ class Subgraph:
     # Only the loader knows whether max_nodes or max_edges made it leave something out.
     nodes_truncated: bool = False
     edges_truncated: bool = False
+    # Null if every listing is a node of its own.
+    grouping: DuplicateGrouping | None = None
     # Unit vectors for the engine and scorer, from the pipeline's vector lookup, which is their only
     # source of embeddings. Papers without a vector are absent.
     vectors: Mapping[CorpusId, Sequence[float]] = field(
@@ -152,7 +171,9 @@ class SubgraphLoader(Protocol):
     async def load(self, request: GraphExploreRequest) -> Subgraph:
         """Expand the seeds within the request's hop, node and edge limits.
 
-        Mark the result as truncated if the node or edge limit left something out.
+        Mark the result as truncated if the node or edge limit left something out. A hop that does
+        not fit keeps the papers with the lowest IDs, as ``frontier_selection`` states. With
+        duplicate groups, every paper is the one that represents its group.
         """
         ...
 
@@ -162,7 +183,8 @@ class SubgraphLoader(Protocol):
         """Return only what adding the candidates to the subgraph brings.
 
         That is their metadata and the citations among them and with the subgraph, most important
-        first, since the pipeline cuts them at max_edges. Leave out papers the store lacks.
+        first, since the pipeline cuts them at max_edges. Leave out papers the store lacks and,
+        with duplicate groups, those that do not represent their group.
         The pipeline drops the least similar papers beyond max_nodes.
         """
         ...
@@ -219,6 +241,8 @@ class ClusterEngine(Protocol):
         self, request: GraphExploreRequest, subgraph: Subgraph, intents: Intents
     ) -> Clustering:
         """Partition the papers into at most ``request.layers`` nested layers.
+
+        The pipeline drops a layer that splits no cluster.
 
         Archetypes are not an input: they are roles within a cluster, not topics.
         """
@@ -281,6 +305,10 @@ class LabelPropagationEngine:
     The first layer holds the connected components. Each further layer splits every cluster by
     label propagation. A citation weighs 1 plus the neighbours that its two papers share, so that a
     lone link between two dense groups does not merge them.
+
+    A hash of the paper and the label settles ties. If the same label won all of them, it would
+    spread through the graph and merge dense groups into one cluster. That can still happen where
+    almost half of the citations lead out of their group.
     """
 
     rounds = 20
@@ -305,7 +333,10 @@ class LabelPropagationEngine:
         groups = [sorted(links, key=int)]
         for layer in range(request.layers):
             split = self._components if layer == 0 else self._propagate
-            groups = [part for group in groups for part in split(group, links)]
+            parts = [part for group in groups for part in split(group, links)]
+            if layer > 0 and len(parts) == len(groups):
+                break  # Another round would split nothing either.
+            groups = parts
             for label, group in enumerate(groups):
                 for paper in group:
                     paths[paper] = (*paths[paper], label)
@@ -331,11 +362,11 @@ class LabelPropagationEngine:
     def _propagate(
         self, group: Sequence[str], links: Mapping[str, Mapping[str, float]]
     ) -> list[list[str]]:
-        labels = {paper: i for i, paper in enumerate(group)}
+        labels = {paper: paper for paper in group}
         for _ in range(self.rounds):
             changed = False
             for paper in group:
-                votes: defaultdict[int, float] = defaultdict(float)
+                votes: defaultdict[str, float] = defaultdict(float)
                 for other, weight in links[paper].items():
                     if other in labels:
                         votes[labels[other]] += weight
@@ -343,14 +374,20 @@ class LabelPropagationEngine:
                     continue
                 best = max(votes.values())
                 if votes.get(labels[paper]) != best:
-                    labels[paper] = min(label for label, vote in votes.items() if vote == best)
+                    tied = [label for label, vote in votes.items() if vote == best]
+                    labels[paper] = min(tied, key=partial(_tie_break, paper))
                     changed = True
             if not changed:
                 break
-        parts: defaultdict[int, list[str]] = defaultdict(list)
+        parts: defaultdict[str, list[str]] = defaultdict(list)
         for paper in group:
             parts[labels[paper]].append(paper)
         return list(parts.values())
+
+
+def _tie_break(paper: str, label: str) -> bytes:
+    """Return a sort key that is the same in every process, unlike ``hash``."""
+    return sha256(f"{paper} {label}".encode()).digest()
 
 
 class BaselineScorer:
@@ -413,6 +450,7 @@ class BaselineScorer:
                     available=name in signals,
                     raw=raw,
                     normalized=normalized,
+                    assumed=None,
                     requested_weight=weights.get(name, 0.0),
                     weight_effective=share,
                     contribution=share * (normalized or 0.0),
@@ -425,6 +463,7 @@ class BaselineScorer:
             total=total,
             display_score=round(5 * total, 2),
             preset=preset,
+            retraction_factor=None,
             active_signals=tuple(detail.signal for detail in breakdown if detail.available),
             missing_signals=tuple(detail.signal for detail in breakdown if not detail.available),
             breakdown=tuple(breakdown),
@@ -476,7 +515,14 @@ class GraphExplorePipeline:
         if not all(0 < seconds < inf for seconds in self._timeouts.values()):
             raise ValueError("timeouts must be positive and finite")
 
-    async def run(self, request: GraphExploreRequest) -> GraphExploreResponse:
+    async def run(
+        self, request: GraphExploreRequest, *, generate_labels: bool = False
+    ) -> GraphExploreResponse:
+        """Explore the graph.
+
+        ``generate_labels`` lets a language model improve the labels that the request asks for. That
+        costs money, so it is the server's decision and no part of the request.
+        """
         start = perf_counter()
         subgraph = _checked(request, await self._loader.load(request))
         degraded: list[OptionalStage] = []
@@ -506,7 +552,7 @@ class GraphExplorePipeline:
         )
         layers, paths = _layers(request, [paper.id for paper in ranked], clustering.paths)
         edges = _edges(subgraph, intents, clustering.weights)
-        names = await self._name(request, layers, ranked)
+        names = await self._name(request, layers, ranked, generate_labels)
         roles = None if archetypes.model is None else archetypes.by_paper
         hierarchy = tuple(
             ClusterLayer(
@@ -517,10 +563,14 @@ class GraphExplorePipeline:
             )
             for depth, layer in enumerate(layers)
         )
+        grouping = subgraph.grouping
         generated = any(name.label.label_source == "llm" for layer in names for name in layer)
         return GraphExploreResponse(
             provenance=GraphProvenance(
                 releases=dict(subgraph.releases),
+                duplicate_layer=grouping.layer if grouping else None,
+                group_build=grouping.build if grouping else None,
+                seed_nodes=_seed_nodes(request, subgraph),
                 embedding_model=subgraph.embedding_model,
                 intent_model=intents.model,
                 archetype_model=archetypes.model,
@@ -613,21 +663,22 @@ class GraphExplorePipeline:
         request: GraphExploreRequest,
         layers: Sequence[Sequence[_Cluster]],
         papers: Sequence[LoadedPaper],
+        generate: bool,
     ) -> list[list[NamedCluster]]:
         if not request.include_labels:
             return [[UNNAMED] * len(layer) for layer in layers]
-        texts = {p.id: tuple(_excerpt(text) for text in (p.title, p.text) if text) for p in papers}
+        titles = {paper.id: _excerpt(paper.title) for paper in papers if paper.title}
         documents = [
             {
                 cluster_id: ClusterDocuments(
                     member_ids=tuple(cluster.members),
-                    texts=tuple(text for member in cluster.members for text in texts[member]),
+                    titles=tuple(titles[member] for member in cluster.members if member in titles),
                 )
                 for cluster_id, cluster in enumerate(layer)
             }
             for layer in layers
         ]
-        named = await self._namer.name(documents, allow_llm=request.allow_llm_labels)
+        named = await self._namer.name(documents, allow_llm=generate)
         return [[names[cluster_id] for cluster_id in range(len(names))] for names in named]
 
 
@@ -637,13 +688,27 @@ def _source(paper: LoadedPaper) -> DiscoverySource:
     return "citation" if paper.similarity is None else "semantic_ann"
 
 
+def _seed_nodes(request: GraphExploreRequest, subgraph: Subgraph) -> dict[str, str]:
+    """Return the node of each seed that the store has."""
+    if subgraph.grouping is not None:
+        return dict(subgraph.grouping.seed_nodes)
+    found = {paper.id for paper in subgraph.papers}
+    return {seed: seed for seed in request.seeds if seed in found}
+
+
 def _checked(request: GraphExploreRequest, subgraph: Subgraph) -> Subgraph:
     """Refuse a subgraph beyond the request's limits, and drop citations that cannot be drawn."""
     if len(subgraph.papers) > request.max_nodes or any(
         not 0 <= paper.hop <= request.k for paper in subgraph.papers
     ):
         raise ValueError("the loader exceeded the request's node or hop limit")
-    if any((paper.hop == 0) != (paper.id in request.seeds) for paper in subgraph.papers):
+    seed_nodes = _seed_nodes(request, subgraph)
+    if not seed_nodes.keys() <= set(request.seeds):
+        raise ValueError("the loader mapped a paper that is no seed")
+    starts = {paper.id for paper in subgraph.papers if paper.hop == 0}
+    if starts != set(seed_nodes.values()) or any(
+        paper.hop > 0 and paper.id in request.seeds for paper in subgraph.papers
+    ):
         raise ValueError("the loader gave hop 0 to a paper that is no seed, or not to a seed")
     citations = _drawable(subgraph.papers, subgraph.citations)
     if len(citations) > request.max_edges:
@@ -710,9 +775,9 @@ def _model(name: str | None, *, used: bool) -> str | None:
 
 def _excerpt(text: str) -> str:
     """Cut a text at the last whole word that fits, or anywhere if it has no spaces."""
-    if len(text) <= NAMING_TEXT or text[NAMING_TEXT].isspace():
-        return text[:NAMING_TEXT]
-    cut = text[:NAMING_TEXT]
+    if len(text) <= NAMING_TITLE or text[NAMING_TITLE].isspace():
+        return text[:NAMING_TITLE]
+    cut = text[:NAMING_TITLE]
     return cut.rsplit(maxsplit=1)[0] if any(map(str.isspace, cut)) else cut
 
 
@@ -739,7 +804,7 @@ def _layers(
     """Number the clusters of each layer from 0, largest first, whatever labels the engine used.
 
     A cluster is a distinct prefix of the engine's paths, which makes the layers nested. Members
-    keep the order of ``ranked``.
+    keep the order of ``ranked``. A layer that splits no cluster of the one above is dropped.
     """
     if not ranked:
         return [], {}
@@ -752,6 +817,8 @@ def _layers(
         groups: defaultdict[tuple[int, ...], list[str]] = defaultdict(list)
         for paper in ranked:
             groups[labels[paper][: level + 1]].append(paper)
+        if layers and len(groups) == len(layers[-1]):
+            continue
         layer: list[_Cluster] = []
         for members in sorted(groups.values(), key=lambda m: (-len(m), min(map(int, m)))):
             above = paths[members[0]]
