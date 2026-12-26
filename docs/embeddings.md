@@ -370,8 +370,15 @@ Prerequisites outside the code:
   config pins.
 - **Images:** `tag` runs on the control VM, so its `pipelines` pin must include these
   commands. Tasks run the `pipelines-gpu` digest given once with `--image-digest`.
+- **Task time limit:** the caps below assume a limit of 1,200 s per task, the Granite
+  ledger's, so pass `-e OKP_EMBED_BATCH_MAX_RUN_SECONDS=1200` to `docker compose exec` with
+  each `tag`. The worst case of a task is 3 attempts × (limit + 0.1 h): 1.3 VM-hours at
+  1,200 s. With the default of 2,700 s it is 2.55 VM-hours, so `tag` refuses both commands
+  (2.55 above 1.3, about 842 above 430); nothing is submitted.
 
 ```sh
+# Each as: sudo docker compose -f /opt/openknowledge/control/compose.yaml exec -T \
+#   -e OKP_EMBED_BATCH_MAX_RUN_SECONDS=1200 pipelines okp embeddings …
 okp embeddings tag --run archetype-v05-r1 --shards 15 --image-digest sha256:<pipelines-gpu> --max-tasks 1 --max-vm-hours 1.3
 okp embeddings tag-report --run archetype-v05-r1 --shards 15 --name l4-test --job <job name>
 okp embeddings tag-validate --run archetype-v05-r1 --shards 15 --name l4-test
