@@ -182,6 +182,8 @@ def _combine(
     total = min(1.0, math.fsum(part.contribution for part in breakdown))
     if retraction_factor is not None:
         total *= retraction_factor
+    # Otherwise rounding, for example in an assumed average, would order papers that are equal.
+    total = round(total, 12)
     return OKScoreResult(
         corpusid=corpusid,
         total=total,

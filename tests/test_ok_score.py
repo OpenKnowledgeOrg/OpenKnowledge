@@ -88,6 +88,7 @@ def random_graph(seed: int, n: int = 30) -> tuple[list[PaperSignalInput], list[C
             citation_percentile=maybe(rng.random()),
             archetype_main_tags=maybe((rng.choice(["survey", "opinion", "unheard_of"]),)),
             archetype_unsure=rng.random() < 0.2,
+            retracted=maybe(rng.random() < 0.2),
         )
         for i in range(1, n + 1)
     ]
@@ -99,8 +100,10 @@ def check_invariants(result: OKScoreResult) -> None:
     parts = result.breakdown
     assert tuple(part.signal for part in parts) == SIGNALS
     assert math.isfinite(result.total) and 0 <= result.total <= 1
-    assert result.display_score == pytest.approx(5 * result.total, abs=0.005)
-    assert sum(part.contribution for part in parts) == pytest.approx(result.total, abs=1e-9)
+    assert result.display_score == pytest.approx(5 * result.total, abs=0.005 + 1e-9)
+    factor = 1 if result.retraction_factor is None else result.retraction_factor
+    total = factor * sum(part.contribution for part in parts)
+    assert total == pytest.approx(result.total, abs=1e-9)
     assert result.active_signals == tuple(part.signal for part in parts if part.available)
     assert set(result.active_signals) | set(result.missing_signals) == set(SIGNALS)
     counted = any(part.available and part.requested_weight > 0 for part in parts)
@@ -420,7 +423,7 @@ def test_invariants_hold_with_random_gaps(preset: PresetName) -> None:
         for result in results:
             check_invariants(result)
             assert result.preset == preset
-        keys = [(-result.total, int(result.corpusid)) for result in results]
+        keys = [(-r.total, not r.has_signal, int(r.corpusid)) for r in results]
         assert keys == sorted(keys)
         shuffled = scorer.score_subgraph(
             papers[::-1], edges[::-1], preset=preset, reference_year=YEAR
@@ -513,6 +516,17 @@ def test_equal_scores_are_ordered_by_the_number_of_the_id() -> None:
     assert {row.top_10 for row in report.rows} == {("9", "10", "100")}
 
 
+def test_rounding_in_an_average_does_not_break_a_tie() -> None:
+    # The average of 0.35, 0.35 and 0.35 is 0.3499999999999999.
+    papers = [
+        PaperSignalInput(corpusid=id, bm25_score=0, citation_percentile=None if id == "1" else 0.35)
+        for id in "1234"
+    ]
+    results = OKScorer().score_subgraph(papers, (), reference_year=YEAR)
+    assert [result.corpusid for result in results] == ["1", "2", "3", "4"]
+    assert len({result.total for result in results}) == 1
+
+
 def test_absent_embeddings_leave_the_other_signals_alone() -> None:
     papers = [paper("1", bm25=9, cosine=None), paper("2", bm25=1, cosine=None)]
     first, second = OKScorer().score_subgraph(papers, CYCLE, reference_year=YEAR)
@@ -538,7 +552,8 @@ def test_a_single_slider_ranks_by_that_signal_alone(signal: SignalName) -> None:
     for result in results:
         check_invariants(result)
         part = next(part for part in result.breakdown if part.signal == signal)
-        assert result.total == (part.normalized or 0)
+        factor = 1 if result.retraction_factor is None else result.retraction_factor
+        assert result.total == pytest.approx(factor * (part.normalized or 0), abs=1e-9)
 
 
 def test_a_switched_off_signal_never_ranks_a_paper() -> None:
