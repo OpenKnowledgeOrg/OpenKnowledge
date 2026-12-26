@@ -653,10 +653,11 @@ async def test_an_export_keeps_its_place_until_its_worker_thread_is_done(
     hosted: Hosted, search: list[list[str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("services.app.library.EXPORT_SECONDS", 0.3)
-    working = threading.Event()
+    started, working = threading.Event(), threading.Event()
     encoded = _encoded
 
     def slow(writing: Writing, entries: list[Entry], *, done: bool) -> bytes:
+        started.set()
         working.wait(10)
         return encoded(writing, entries, done=done)
 
@@ -665,10 +666,13 @@ async def test_an_export_keeps_its_place_until_its_worker_thread_is_done(
         await a.put(f"{LIBRARY}/papers/7")
         ris = {"format": "ris"}
         late = asyncio.create_task(a.get(f"{LIBRARY}/export", params=ris))
-        await asyncio.sleep(0.6)
-        # Past its time, but the thread still writes: the place stays taken.
-        assert (await a.get(f"{LIBRARY}/export", params=ris)).status_code == 429
-        working.set()
+        try:
+            assert await asyncio.to_thread(started.wait, 10)
+            await asyncio.sleep(0.5)
+            # Past its time, but the thread still writes: the place stays taken.
+            assert (await a.get(f"{LIBRARY}/export", params=ris)).status_code == 429
+        finally:
+            working.set()
         assert ((await late).status_code, (await late).json()["code"]) == (503, "export_timeout")
         assert (await a.get(f"{LIBRARY}/export", params=ris)).is_success
 
