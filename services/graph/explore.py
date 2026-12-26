@@ -548,7 +548,7 @@ class GraphExplorePipeline:
 
         ranked = sorted(
             subgraph.papers,
-            key=lambda p: (-scores[p.id].total, -(p.citation_count or 0), int(p.id)),
+            key=lambda p: (-scores[p.id].total, not _measured(scores[p.id]), int(p.id)),
         )
         layers, paths = _layers(request, [paper.id for paper in ranked], clustering.paths)
         edges = _edges(subgraph, intents, clustering.weights)
@@ -682,6 +682,11 @@ class GraphExplorePipeline:
         return [[names[cluster_id] for cluster_id in range(len(names))] for names in named]
 
 
+def _measured(score: NodeOKScore) -> bool:
+    """Whether anything that counts was measured. If not, a total of 0 means unknown."""
+    return any(detail.available and detail.requested_weight > 0 for detail in score.breakdown)
+
+
 def _source(paper: LoadedPaper) -> DiscoverySource:
     if paper.hop == 0:
         return "seed"
@@ -706,10 +711,11 @@ def _checked(request: GraphExploreRequest, subgraph: Subgraph) -> Subgraph:
     if not seed_nodes.keys() <= set(request.seeds):
         raise ValueError("the loader mapped a paper that is no seed")
     starts = {paper.id for paper in subgraph.papers if paper.hop == 0}
-    if starts != set(seed_nodes.values()) or any(
-        paper.hop > 0 and paper.id in request.seeds for paper in subgraph.papers
-    ):
+    if starts != set(seed_nodes.values()):
         raise ValueError("the loader gave hop 0 to a paper that is no seed, or not to a seed")
+    found = {paper.id for paper in subgraph.papers}
+    if any(seed_nodes.get(seed) != seed for seed in found.intersection(request.seeds)):
+        raise ValueError("the loader did not map a seed to itself although it is a node")
     citations = _drawable(subgraph.papers, subgraph.citations)
     if len(citations) > request.max_edges:
         raise ValueError("the loader exceeded the request's edge limit")

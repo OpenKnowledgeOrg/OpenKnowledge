@@ -204,6 +204,18 @@ CHANGES: dict[str, tuple[Change, str]] = {
         lambda d: d["provenance"]["seed_nodes"].update({"7": "6"}),
         "without duplicate groups",
     ),
+    "seed shown apart from its node": (
+        lambda d: d["provenance"].update(
+            duplicate_layer="work", group_build=1, seed_nodes={"1": "1", "6": "6", "2": "6"}
+        ),
+        "leads to another node",
+    ),
+    "swapped seeds": (
+        lambda d: d["provenance"].update(
+            duplicate_layer="work", group_build=1, seed_nodes={"1": "6", "6": "1"}
+        ),
+        "leads to another node",
+    ),
     "seed without its node": (lambda d: d["provenance"]["seed_nodes"].popitem(), "hop 0"),
     "wrong semantic count": (
         lambda d: d["provenance"].update(semantic_candidates_added=1),
@@ -363,14 +375,29 @@ async def test_a_missing_signal_can_count_with_an_assumed_value_and_a_retraction
 ):
     data = await explored()
     score = data["nodes"][0]["ok_score"]
-    signal(data, "archetype_boost").update(
-        assumed=0.5, requested_weight=1, weight_effective=0.5, contribution=0.25
-    )
-    score["retraction_factor"] = 0.4
+    for name, value, weight in (
+        ("relevance", 1.0, 0.4),
+        ("graph_authority", 0.7, 0.4),
+        ("archetype_boost", 0.5, 0.2),
+    ):
+        measured = name != "archetype_boost"
+        signal(data, name).update(
+            normalized=value if measured else None,
+            assumed=None if measured else value,
+            requested_weight=weight,
+            weight_effective=weight,
+            contribution=value * weight,
+        )
+    score.update(total=0.312, display_score=1.56, retraction_factor=0.4)
     read = GraphExploreResponse.model_validate_json(json.dumps(data)).nodes[0].ok_score
+    assert sum(d.weight_effective for d in read.breakdown) == pytest.approx(1)
+    assert read.retraction_factor is not None
+    assert read.total == pytest.approx(
+        sum(d.contribution for d in read.breakdown) * read.retraction_factor, rel=0, abs=1e-12
+    )
     detail = next(d for d in read.breakdown if d.signal == "archetype_boost")
     assert (detail.available, detail.normalized, detail.assumed) == (False, None, 0.5)
-    assert detail.signal in read.missing_signals and read.retraction_factor == 0.4
+    assert detail.signal in read.missing_signals
 
 
 async def test_pipeline_without_any_model() -> None:
@@ -1025,34 +1052,89 @@ def grouped(seed_nodes: Mapping[str, str]) -> Subgraph:
 
 
 async def test_a_seed_is_shown_as_the_paper_that_represents_its_group() -> None:
-    pipeline = GraphExplorePipeline(Loader(grouped({"1": "1", "6": "6", "9": "6"})))
-    response = await pipeline.run(request(seeds=["9", "1", "6", "404"]))
+    def pipeline_for(seed_nodes: Mapping[str, str]) -> GraphExplorePipeline:
+        return GraphExplorePipeline(Loader(grouped(seed_nodes)))
+
+    response = await pipeline_for({"1": "1", "6": "6", "9": "6"}).run(
+        request(seeds=["9", "1", "6", "404"])
+    )
     assert {node.id for node in response.nodes if node.hop == 0} == {"1", "6"}
     made = response.provenance
     assert (made.duplicate_layer, made.group_build) == ("work", 7)
     # Both versions of the work lead to its node. The store lacks paper 404.
     assert made.seed_nodes == {"1": "1", "6": "6", "9": "6"}
     assert GraphExploreResponse.model_validate_json(response.model_dump_json()) == response
+    # Nobody asked for paper 6 itself.
+    response = await pipeline_for({"1": "1", "9": "6"}).run(request(seeds=["1", "9"]))
+    assert response.provenance.seed_nodes == {"1": "1", "9": "6"}
+    assert next(node for node in response.nodes if node.id == "6").discovery_source == "seed"
     # The contract cannot import the layers of the duplicate groups.
     assert get_args(DuplicateLayer) == get_args(Layer.__value__)
 
 
 @pytest.mark.parametrize(
-    "seed_nodes",
+    ("seeds", "seed_nodes", "message"),
     [
-        {"1": "1"},  # Paper 6 is at hop 0 for no reason.
-        {"1": "1", "9": "8"},  # Paper 8 is at hop 1.
-        {"1": "1", "7": "6"},  # Nobody asked for paper 7.
-        {"1": "1", "9": "6", "404": "404"},  # Not a node.
+        (["1", "9"], {"1": "1"}, "gave hop 0"),  # Paper 6 is at hop 0 for no reason.
+        (["1", "9"], {"1": "1", "9": "8"}, "gave hop 0"),  # Paper 8 is at hop 1.
+        (["1", "9"], {"1": "1", "7": "6"}, "mapped a paper"),  # Nobody asked for paper 7.
+        (["1", "9", "404"], {"1": "1", "9": "6", "404": "404"}, "gave hop 0"),  # Not a node.
+        (["1", "6", "9"], {"1": "1", "9": "6"}, "to itself"),  # Nor is paper 6 a mapped seed.
+        (["1", "6"], {"1": "6", "6": "1"}, "to itself"),
+        (["1", "2", "9"], {"1": "1", "9": "6", "2": "6"}, "to itself"),  # Paper 2 is a node too.
     ],
 )
 async def test_a_seed_map_that_differs_from_the_nodes_is_an_error(
-    seed_nodes: dict[str, str],
+    seeds: list[str], seed_nodes: dict[str, str], message: str
 ) -> None:
-    with pytest.raises(ValueError, match="no seed"):
-        await GraphExplorePipeline(Loader(grouped(seed_nodes))).run(
-            request(seeds=["1", "9", "404"])
+    with pytest.raises(ValueError, match=message):
+        await GraphExplorePipeline(Loader(grouped(seed_nodes))).run(request(seeds=seeds))
+
+
+async def test_a_measured_zero_ranks_before_an_unknown_score_and_citations_break_no_tie() -> None:
+    def scored(paper: LoadedPaper) -> NodeOKScore:
+        # Only relevance counts. The seed and paper 30 have it, but it is 0.
+        known = paper.id in ("1", "30")
+        details = tuple(
+            ScoreSignalDetail(
+                signal=name,
+                available=available,
+                raw=None,
+                normalized=0.0 if available else None,
+                assumed=None,
+                requested_weight=weight,
+                weight_effective=0,
+                contribution=0,
+                explanation="",
+            )
+            for name, available, weight in (("relevance", known, 1), ("graph_authority", True, 0))
         )
+        return NodeOKScore(
+            total=0,
+            display_score=0,
+            preset="custom",
+            retraction_factor=None,
+            active_signals=tuple(d.signal for d in details if d.available),
+            missing_signals=tuple(d.signal for d in details if not d.available),
+            breakdown=details,
+        )
+
+    class Scorer(BaselineScorer):
+        async def score(
+            self, request: GraphExploreRequest, subgraph: Subgraph, archetypes: Archetypes
+        ) -> Mapping[str, NodeOKScore]:
+            return {paper.id: scored(paper) for paper in subgraph.papers}
+
+    papers = tuple(
+        LoadedPaper(id=paper, hop=0 if paper == "1" else 1, citation_count=count)
+        for paper, count in (("20", 999), ("3", 5), ("30", 1), ("1", 0))
+    )
+    citations = tuple(LoadedCitation(paper.id, "1") for paper in papers[:-1])
+    response = await GraphExplorePipeline(Loader(Subgraph(papers, citations)), scorer=Scorer()).run(
+        request(seeds=["1"])
+    )
+    assert [node.id for node in response.nodes] == ["1", "30", "3", "20"]
+    assert response.hierarchy[0].clusters[0].representative_ids == ("1", "30", "3", "20")
 
 
 async def test_label_propagation_finds_planted_communities() -> None:

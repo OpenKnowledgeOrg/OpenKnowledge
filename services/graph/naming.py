@@ -332,12 +332,21 @@ class NullClusterSummarizer:
         return ClusterLabel(label=instant_label(cluster_input.keyphrases), label_source="ctfidf")
 
 
-def label_cache_key(
-    member_ids: Sequence[str], keyphrases: Sequence[str], prompt_version: str
-) -> str:
-    """Address a label by content. The order of members does not matter."""
-    content = json.dumps([sorted(member_ids), list(keyphrases), prompt_version])
-    return sha256(content.encode()).hexdigest()
+# Part of every cache key. Raise it if what a summarizer sees changes, as in version 2, which no
+# longer reads abstracts.
+_INPUT_VERSION = 2
+
+
+def label_cache_key(cluster_input: ClusterNamingInput, prompt_version: str) -> str:
+    """Address a label by all that its summarizer sees. The order of members does not matter."""
+    content = [
+        _INPUT_VERSION,
+        prompt_version,
+        sorted(cluster_input.member_ids),
+        cluster_input.keyphrases,
+        sorted(cluster_input.titles),
+    ]
+    return sha256(json.dumps(content).encode()).hexdigest()
 
 
 class CachedClusterNamer:
@@ -421,7 +430,7 @@ class CachedClusterNamer:
         # A new model must not be credited with the old one's labels.
         model = None if summarizer is None else summarizer.model_id
         version = json.dumps([model, self._prompt_version])
-        return label_cache_key(cluster.member_ids, cluster.keyphrases, version)
+        return label_cache_key(cluster, version)
 
     async def _generate(
         self,
@@ -430,19 +439,16 @@ class CachedClusterNamer:
         labels: dict[str, ClusterLabel],
     ) -> None:
         """Add the labels that are ready within the budget."""
+        # The cache can be a remote store, so the slots limit its calls too.
         slots = asyncio.Semaphore(self._concurrency)
-        calls = 0
 
-        async def one(key: str, cluster: ClusterNamingInput) -> None:
-            # The cache can be a remote store, so the slots limit its calls too.
+        async def look_up(key: str) -> None:
             async with slots:
                 if cached := await self._cached(key):
                     labels[key] = cached
-                    return
-                nonlocal calls
-                if calls == self._max_calls:
-                    return
-                calls += 1
+
+        async def generate(key: str, cluster: ClusterNamingInput) -> None:
+            async with slots:
                 try:
                     label = _usable(await summarizer.summarize(cluster))
                 except Exception as error:
@@ -455,11 +461,17 @@ class CachedClusterNamer:
                     _warn("label cache", error)
 
         try:
-            async with asyncio.timeout(self._budget), asyncio.TaskGroup() as group:
-                for key, cluster in wanted.items():
-                    group.create_task(one(key, cluster))
+            async with asyncio.timeout(self._budget):
+                async with asyncio.TaskGroup() as group:
+                    for key in wanted:
+                        group.create_task(look_up(key))
+                # Only now is it known which clusters come first among those without a label.
+                missing = [key for key in wanted if key not in labels][: self._max_calls]
+                async with asyncio.TaskGroup() as group:
+                    for key in missing:
+                        group.create_task(generate(key, wanted[key]))
         except TimeoutError as error:
-            _warn("summarizer", error)
+            _warn("cache or summarizer", error)
 
     async def _cached(self, key: str) -> ClusterLabel | None:
         try:

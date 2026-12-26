@@ -360,6 +360,8 @@ class GraphExploreResponse(_Response):
         seeds = {node.id for node in self.nodes if node.hop == 0}
         if seeds != set(self.provenance.seed_nodes.values()):
             raise ValueError("seed_nodes differ from the nodes at hop 0")
+        if any(self.provenance.seed_nodes.get(paper, paper) != paper for paper in paths):
+            raise ValueError("a seed that is a node itself leads to another node")
         semantic = sum(node.discovery_source == "semantic_ann" for node in self.nodes)
         if semantic != self.provenance.semantic_candidates_added:
             raise ValueError("semantic_candidates_added differs from the semantic nodes")

@@ -195,11 +195,42 @@ async def test_the_number_of_model_calls_is_limited() -> None:
     assert {name.label.label_source for name in again[1].values()} == {"llm"}
 
 
+async def test_a_slow_cache_does_not_give_the_calls_to_a_finer_layer() -> None:
+    class Slow(InMemoryLabelCache):
+        async def get(self, cache_key: str) -> ClusterLabel | None:
+            if not self.asked:
+                self.asked = True  # The coarse cluster is looked up first.
+                await asyncio.sleep(0.05)
+            return None
+
+        asked = False
+
+    coarse = {0: ClusterDocuments(member_ids=("1", "2"), titles=("Citation intent",))}
+    namer = CachedClusterNamer(Summarizer(generated), Slow(), max_calls=1)
+    top, fine = await namer.name([coarse, LAYER], allow_llm=True)
+    assert top[0].label.label_source == "llm"
+    assert {name.label.label_source for name in fine.values()} == {"ctfidf"}
+
+
 def test_cache_key_covers_every_part_unambiguously() -> None:
-    key = label_cache_key(["1", "2"], ["a"], "v1")
-    assert key == label_cache_key(["2", "1"], ["a"], "v1") and len(key) == 64
-    others = [(["12"], ["a"], "v1"), (["1", "2"], ["b"], "v1"), (["1", "2"], ["a"], "v2")]
-    assert key not in {label_cache_key(*other) for other in others}
+    def key(
+        members: tuple[str, ...] = ("1", "2"),
+        phrases: tuple[str, ...] = ("a",),
+        titles: tuple[str, ...] = ("One", "Two"),
+        version: str = "v1",
+    ) -> str:
+        cluster = ClusterNamingInput(member_ids=members, keyphrases=phrases, titles=titles)
+        return label_cache_key(cluster, version)
+
+    assert key() == key(members=("2", "1"), titles=("Two", "One")) and len(key()) == 64
+    others = {
+        key(members=("12",)),
+        key(phrases=("b",)),
+        key(titles=("One", "Three")),
+        key(titles=("OneTwo",)),
+        key(version="v2"),
+    }
+    assert len(others) == 5 and key() not in others
 
 
 async def test_a_full_cache_drops_the_least_recently_used_label() -> None:
