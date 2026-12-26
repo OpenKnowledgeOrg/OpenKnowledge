@@ -242,8 +242,16 @@ def _all_words(
         if not _WORD.search(written):
             continue
         fixed = _WORD.sub(lambda m: fixes.get(m[0].lower(), m[0]) if kept(m[0]) else " ", piece)
-        if sorted_search and re.fullmatch(r"[0-9]{4}", written):
-            every.append({"bool": {"should": [match(written), {"term": {"year": int(written)}}]}})
+        if sorted_search and (
+            year := re.fullmatch(r"\W*([0-9]{4})(?:[-–]([0-9]{4}))?\W*", written)
+        ):
+            start, end = year.groups()
+            published: JsonValue = (
+                {"range": {"year": {"gte": int(start), "lte": int(end)}}}
+                if end
+                else {"term": {"year": int(start)}}
+            )
+            every.append({"bool": {"should": [match(written), published]}})
         elif fixed != written:
             every.append({"bool": {"should": [match(written), match(fixed)]}})
         else:
@@ -282,7 +290,9 @@ def build_query(
     exact = identifier(q)
     sorted_search = request.sort != "relevance"
     if sorted_search and not exact:
-        q = unicodedata.normalize("NFC", q).replace(",", " ")
+        # Keep numeric commas as the analyzer does, including in 1,2-dichloroethane.
+        q = re.sub(r";|(?<![0-9]),|,(?![0-9])", " ", unicodedata.normalize("NFC", q))
+        q = re.sub(r"(?<=\s)et\s+al\b\.?", " ", q, flags=re.I)
     fixed = _WORD.sub(lambda m: (fixes or {}).get(m[0].lower(), m[0]), q)
     added = [*(fixes or {}).values()]
     filters: list[JsonValue] = []
