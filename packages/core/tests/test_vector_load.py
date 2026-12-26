@@ -1,5 +1,6 @@
 """The load of a run's int8 vectors, over an in-memory table; the e2e test uses ClickHouse."""
 
+import json
 from pathlib import Path
 from typing import Any, cast
 
@@ -149,6 +150,43 @@ async def test_a_shard_embedded_again_needs_another_validation() -> None:
     assert (await load(store, table, shards="0-2")).to_load == 3
     await validate(store)
     assert (await load(store, table)).to_load == 1
+
+
+async def test_a_receipt_that_changed_beside_the_same_vectors_needs_another_validation() -> None:
+    store, table = await a_run(), Table()
+    path = PATHS.vector_receipt(1)
+    receipt = json.loads(store.data(path))
+    receipt["rows"] = 0  # which a load would take for a shard with nothing to insert
+    await store.replace(path, json.dumps(receipt).encode(), content_type="application/json")
+    assert "shards 1 changed" in (await load(store, table, dry_run=True)).refusals[0]
+    with pytest.raises(RunRefused, match="shards 1 changed since .*; validate again"):
+        await load(store, table)
+    assert table.inserted == []
+
+
+async def test_a_damaged_validation_report_is_refused() -> None:
+    store, table = await a_run(), Table()
+    path = PATHS.report("validation-all.json")
+    whole = json.loads(store.data(path))
+    checks = whole["checks"]
+    for damaged in (
+        b"{",
+        b"[]",
+        {**whole, "passed": "no"},
+        {**whole, "run": "another-run"},
+        {**whole, "checks": checks[:-1]},
+        {**whole, "checks": [*checks, checks[0]]},
+        {**whole, "checks": [*checks[:-1], {**checks[-1], "status": "failed"}]},
+    ):
+        data = damaged if isinstance(damaged, bytes) else json.dumps(damaged).encode()
+        await store.replace(path, data, content_type="application/json")
+        (refusal,) = (await load(store, table, dry_run=True)).refusals
+        assert "is missing, failed or damaged" in refusal
+    contradictory = {**whole, "checks": [{**checks[0], "status": "empty"}, *checks[1:]]}
+    await store.replace(path, json.dumps(contradictory).encode(), content_type="application/json")
+    with pytest.raises(RunRefused, match="shards 0 changed"):
+        await load(store, table)
+    assert table.inserted == []
 
 
 async def test_a_dry_run_reports_every_refusal_and_writes_nothing() -> None:

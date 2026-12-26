@@ -228,8 +228,8 @@ okp embeddings load-vectors --run granite-r2-v1 --bucket openknowledge-508216-cu
   shards that are whole are skipped, and shards that are partial or were embedded again are loaded.
 - **Validation first:** the load is refused unless `okp embeddings validate --shards all --name all`
   has passed, also for a load of a few shards, so an incomplete run cannot be loaded.
-  `--validation` takes another report name. A selected shard that was embedded again since then
-  needs a new validation.
+  `--validation` takes another report name. A selected shard that was embedded again since then,
+  or whose receipt now claims other rows, needs a new validation.
 - **Checks:** each download must match its CRC32C and the run's config. Each shard's papers are
   counted after its insert and once more at the end.
 - **Shards with fewer papers than before:** the load stops until the old rows are deleted, since

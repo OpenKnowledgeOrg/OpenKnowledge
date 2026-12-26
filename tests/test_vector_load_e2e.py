@@ -16,6 +16,7 @@ from click.testing import CliRunner
 from pydantic import HttpUrl, SecretStr
 
 from openknowledge_adapters import clickhouse, gcs
+from openknowledge_contracts.manifests import ObjectPath
 from openknowledge_core.embedding_runs import (
     ClickHouseVectorLookup,
     EmbeddingBatch,
@@ -98,6 +99,11 @@ def sql(ports: dict[str, str]) -> Iterator[Callable[[str], str]]:
     yield call
 
 
+async def validate(store: gcs.GcsArtifactStore) -> None:
+    command = ValidateRun(bucket=PATHS.bucket, run=CONFIG.run, shards="all", name="all")
+    assert (await RunValidation(store, clock).validate(command)).passed
+
+
 @pytest.fixture
 def run_of_five(
     ports: dict[str, str], on_gcs: Callable[[Callable[[gcs.GcsArtifactStore], Any]], None]
@@ -114,8 +120,7 @@ def run_of_five(
         for shard in range(4):
             await put_shard(store, PATHS, shard, papers(shard))
         await put_shard(store, PATHS, 4, {})
-        command = ValidateRun(bucket=PATHS.bucket, run=CONFIG.run, shards="all", name="all")
-        assert (await RunValidation(store, clock).validate(command)).passed
+        await validate(store)
 
     on_gcs(work)
 
@@ -217,19 +222,25 @@ def test_a_load_that_broke_off_resumes_where_it_stopped(
     okp: Callable[..., tuple[int, str]],
     on_gcs: Callable[[Callable[[gcs.GcsArtifactStore], Any]], None],
 ) -> None:
-    receipt = PATHS.vector_receipt(1)
-    kept: list[bytes] = []
+    # A validation compares receipts only, so it misses a row that both claim and the file lacks.
+    kept: dict[ObjectPath, bytes] = {}
 
     async def damage(store: gcs.GcsArtifactStore) -> None:
-        stored = await store.stat(receipt)
-        assert stored is not None
-        stream = await store.open_read(stored.ref)
-        kept.append(b"".join([chunk async for chunk in stream.chunks]))
-        wrong = json.dumps(json.loads(kept[0]) | {"rows": ROWS + 1}).encode()
-        await store.replace(receipt, wrong, content_type="application/json")
+        for path in (PATHS.input_receipt(1), PATHS.vector_receipt(1)):
+            stored = await store.stat(path)
+            assert stored is not None
+            stream = await store.open_read(stored.ref)
+            kept[path] = b"".join([chunk async for chunk in stream.chunks])
+            receipt = json.loads(kept[path])
+            receipt["rows"] += 1
+            receipt["rows_by_text_source"]["s2_abstract"] += 1
+            await store.replace(path, json.dumps(receipt).encode(), content_type="application/json")
+        await validate(store)
 
     async def repair(store: gcs.GcsArtifactStore) -> None:
-        await store.replace(receipt, kept[0], content_type="application/json")
+        for path, data in kept.items():
+            await store.replace(path, data, content_type="application/json")
+        await validate(store)
 
     on_gcs(damage)
     code, output = okp()

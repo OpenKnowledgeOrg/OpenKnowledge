@@ -54,6 +54,8 @@ from openknowledge_core.embedding_runs.models import (
     ShardPlan,
     SourceMetrics,
     TextSource,
+    ValidationCheck,
+    ValidationReport,
     VectorReceipt,
     compact,
     pilot_shards,
@@ -797,10 +799,10 @@ class RunValidation:
         selected = select_shards(command.shards, plan.shards, plan.pilot)
         states = await documents.states(selected, None if lock is None else lock.image_digest)
         failures: list[str] = []
-        checks: list[dict[str, object]] = []
+        checks: list[ValidationCheck] = []
         for state in states:
             if state.status == "empty":
-                checks.append({"shard": state.shard, "status": "empty"})
+                checks.append(ValidationCheck(shard=state.shard, status="empty"))
                 continue
             done, source = state.vectors, state.input
             if state.status != "done" or done is None or source is None:
@@ -811,27 +813,28 @@ class RunValidation:
             if done.rows != sum(source.rows_by_text_source.values()):
                 failures.append(f"shard {state.shard}: {done.rows} rows, inputs say otherwise")
             checks.append(
-                {
-                    "shard": state.shard,
-                    "status": "done",
-                    "vectors_generation": done.vectors.generation,
-                    "rows": done.rows,
-                    "int8_cosine_min": done.check.int8_cosine_min,
-                    "norms": done.check.norms,
-                }
+                ValidationCheck(
+                    shard=state.shard,
+                    status="done",
+                    vectors_generation=done.vectors.generation,
+                    rows=done.rows,
+                    int8_cosine_min=done.check.int8_cosine_min,
+                    norms=done.check.norms,
+                )
             )
         passed = not failures
-        report = {
-            "run": config.run,
-            "config_sha256": config.sha256,
-            "shards": list(selected),
-            "passed": passed,
-            "failures": failures,
-            "checks": checks,
-            "written_at": self._clock().isoformat(),
-        }
+        report = ValidationReport(
+            run=config.run,
+            config_sha256=config.sha256,
+            shards=tuple(selected),
+            passed=passed,
+            failures=tuple(failures),
+            checks=tuple(checks),
+            written_at=self._clock(),
+        )
         path = command.paths.report(f"validation-{command.name}.json")
-        await self._store.replace(path, json.dumps(report, indent=2).encode(), content_type=JSON)
+        data = report.model_dump_json(indent=2, exclude_unset=True).encode()
+        await self._store.replace(path, data, content_type=JSON)
         return ValidateResult(
             report=path, shards=len(selected), passed=passed, failures=tuple(failures[:50])
         )
@@ -842,32 +845,29 @@ async def require_validated(
 ) -> None:
     """Refuse unless validation ``name`` passed for all ``shards`` and ``states`` are as it saw."""
     path = command.paths.report(f"validation-{name}.json")
-    stored = await store.stat(path)
-    data = None if stored is None else await read_small(store, stored, DOCUMENT_LIMIT)
-    report = cast(dict[str, object], json.loads(data)) if data else {}
-    covered = cast(list[int], report.get("shards", []))
-    if (
-        report.get("passed") is not True
-        or report.get("config_sha256") != command.config.sha256
-        or sorted(covered) != list(range(shards))
-    ):
+    try:
+        found = await read_document(store, path, ValidationReport)
+    except ShardInvalid:  # damaged or edited, which another validation repairs
+        found = None
+    if found is None or not found[0].covers(command.config, shards):
         raise RunRefused(
-            f"{path} is missing, failed or does not cover every shard; run "
+            f"{path} is missing, failed or damaged, or does not cover every shard; run "
             f"okp embeddings validate --shards all --name {name} first"
         )
     checked = {
-        cast(int, check["shard"]): check.get("vectors_generation")
-        for check in cast(list[dict[str, object]], report.get("checks", []))
+        check.shard: (check.status, check.vectors_generation, check.rows)
+        for check in found[0].checks
     }
-    changed = tuple(
-        state.shard
-        for state in states
-        if state.status not in ("done", "empty")
-        or checked.get(state.shard)
-        != (None if state.vectors is None else state.vectors.vectors.generation)
-    )
+    changed = tuple(state.shard for state in states if checked[state.shard] != _seen(state))
     if changed:
         raise RunRefused(f"shards {compact(changed)} changed since {path}; validate again")
+
+
+def _seen(state: ShardState) -> tuple[Status, int | None, int]:
+    """What a validation records of the shard, down to the rows its receipt claims."""
+    if state.vectors is None:
+        return state.status, None, 0
+    return state.status, state.vectors.vectors.generation, state.vectors.rows
 
 
 class InputCleanup:

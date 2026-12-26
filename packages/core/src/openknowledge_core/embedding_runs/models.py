@@ -359,6 +359,44 @@ class VectorReceipt(Document):
     completed_at: AwareDatetime
 
 
+class ValidationCheck(BaseModel):
+    """What a validation found of one shard; ``empty`` ones have no vectors."""
+
+    model_config = ConfigDict(frozen=True)
+
+    shard: NonNegativeInt
+    status: Literal["done", "empty"]
+    vectors_generation: PositiveInt | None = None
+    rows: NonNegativeInt = 0
+    int8_cosine_min: float | None = None
+    norms: dict[TextSource, tuple[float, float, float]] | None = None
+
+
+class ValidationReport(BaseModel):
+    """``reports/validation-<name>.json``, which a load and a cleanup rely on."""
+
+    model_config = ConfigDict(frozen=True)
+
+    run: RunId
+    config_sha256: Sha256Hex
+    shards: tuple[NonNegativeInt, ...]
+    passed: bool
+    failures: tuple[str, ...]
+    checks: tuple[ValidationCheck, ...]
+    """One per shard that is done or empty."""
+    written_at: AwareDatetime
+
+    def covers(self, config: RunConfig, shards: int) -> bool:
+        """Whether it passed for every one of ``shards`` shards of ``config``'s run."""
+        every = list(range(shards))
+        return (
+            self.passed
+            and (self.run, self.config_sha256) == (config.run, config.sha256)
+            and sorted(self.shards) == every
+            and sorted(check.shard for check in self.checks) == every
+        )
+
+
 class EmbedJob(BaseModel):
     """Embed these shards of one run, one Batch task each."""
 
