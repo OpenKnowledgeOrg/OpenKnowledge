@@ -93,6 +93,13 @@ def covered(body: dict[str, Any]) -> list[list[str]] | None:
     if not bonus:
         return None
     assert len(bonus) == 1 and bonus[0]["boost"] == 30
+    clauses = [
+        m
+        for word in bonus[0]["filter"]["bool"]["must"]
+        for m in word.get("bool", {}).get("should", [word])
+    ]
+    # Every term the analyzer makes of a piece, all in the title or all in the authors.
+    assert all(m["multi_match"]["operator"] == "and" for m in clauses)
     return [
         [m["multi_match"]["query"] for m in word["bool"]["should"]]
         if "bool" in word
@@ -118,6 +125,8 @@ def test_cover_bonus_counts_only_the_words_a_title_keeps() -> None:
     assert bonus("that's graph") is None
     assert bonus("teh graph") is None
     assert bonus("teh graph smiht") == [["graph"], ["smiht", "smith"]]
+    # One clause per piece between spaces; the index's analyzer splits it as it split the title.
+    assert bonus("graph 3.14 u-net") == [["graph"], ["3.14"], ["u-net"]]
     # At most seven words, also in scripts that split into more words than they hold.
     assert bonus("one two three four five six seven")
     assert bonus("x\u0301" * 250) is None

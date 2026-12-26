@@ -206,8 +206,9 @@ def _best_field(
     }
 
 
-def _in_title_or_authors(word: str) -> JsonValue:
-    return {"multi_match": {"query": word, "fields": ["title", "authors.name"]}}
+def _in_title_or_authors(text: str) -> JsonValue:
+    # Every term the analyzer makes of the text, all in the title or all in the authors.
+    return {"multi_match": {"query": text, "fields": ["title", "authors.name"], "operator": "and"}}
 
 
 def _cover(q: str, fixes: Mapping[str, str]) -> JsonValue | None:
@@ -221,17 +222,27 @@ def _cover(q: str, fixes: Mapping[str, str]) -> JsonValue | None:
     def stop(word: str) -> bool:
         return re.sub(r"['’]s$", "", word.lower()) in _STOP
 
-    # A word corrected to a stop word ("teh" to "the") counts as one, as the title drops it.
-    words = [w for w in _WORD.findall(q) if not stop(w) and not stop(fixes.get(w.lower(), w))]
+    def kept(word: str) -> bool:
+        # A word corrected to a stop word ("teh" to "the") counts as one, as the title drops it.
+        return not stop(word) and not stop(fixes.get(word.lower(), word))
+
     # Some scripts split into many more words than they hold; the bonus stays at a short search.
-    if not 2 <= len(words) <= _COVER_WORDS or is_title(q):
+    if not 2 <= sum(map(kept, _WORD.findall(q))) <= _COVER_WORDS or is_title(q):
         return None
-    every: list[JsonValue] = [
-        {"bool": {"should": [_in_title_or_authors(w), _in_title_or_authors(fixes[w.lower()])]}}
-        if w.lower() in fixes
-        else _in_title_or_authors(w)
-        for w in words
-    ]
+    every: list[JsonValue] = []
+    # One clause per piece between spaces, so the index's analyzer splits it as it split the
+    # title: "3.14" stays one term, and "神经" becomes two that must both be there.
+    for piece in q.split():
+        written = _WORD.sub(lambda m: m[0] if kept(m[0]) else " ", piece)
+        if not _WORD.search(written):
+            continue
+        fixed = _WORD.sub(lambda m: fixes.get(m[0].lower(), m[0]) if kept(m[0]) else " ", piece)
+        clause = _in_title_or_authors(written)
+        every.append(
+            clause
+            if fixed == written
+            else {"bool": {"should": [clause, _in_title_or_authors(fixed)]}}
+        )
     return {"constant_score": {"filter": {"bool": {"must": every}}, "boost": _COVER_BOOST}}
 
 

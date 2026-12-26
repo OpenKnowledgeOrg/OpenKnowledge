@@ -268,6 +268,10 @@ def test_cover_bonus_finds_the_paper_with_every_word(ports: dict[str, str]) -> N
             {"corpusid": str(i), "title": f"Protein folding {i}", "authors": [{"name": "J. Smith"}]}
             for i in range(3, 11)
         ),
+        # The analyzer keeps "802.11" as one term and splits Han text into one term per character.
+        {"corpusid": "11", "title": "802.11 wireless networks", "authors": [{"name": "Kim"}]},
+        {"corpusid": "12", "title": "神 graph", "authors": [{"name": "Wu"}]},
+        {"corpusid": "13", "title": "神经 graph", "authors": [{"name": "Wu"}]},
     ]
     rows = [line for paper in papers for line in ('{"index":{}}', json.dumps(paper))]
     bulk = httpx.post(
@@ -292,3 +296,18 @@ def test_cover_bonus_finds_the_paper_with_every_word(ports: dict[str, str]) -> N
     # A corrected word counts too, as written or as corrected.
     _, body = build_query(SearchRequest(q="smiht graph"), fixes={"smiht": "smith"})
     assert ranked(body) == ["1", "2"]
+
+    def covered(q: str) -> set[str]:
+        """The papers that earn the bonus, as the index's analyzer decides it."""
+        _, body = build_query(SearchRequest(q=q))
+        rescore = cast(list[Any], body["rescore"])
+        scored: list[dict[str, Any]] = rescore[0]["query"]["rescore_query"]["bool"]["should"]
+        [cover] = [clause for clause in scored if "constant_score" in clause]
+        payload = httpx.post(f"{url}/_search", json={"query": cover, "size": 20})
+        return {
+            hit["_source"]["corpusid"] for hit in payload.raise_for_status().json()["hits"]["hits"]
+        }
+
+    assert covered("802.11 wireless") == {"11"}
+    # Every character of a Han word, not only one of them.
+    assert covered("graph 神经") == {"13"}
