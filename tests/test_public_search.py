@@ -476,7 +476,7 @@ async def test_search_ends_before_the_app_gives_up(monkeypatch: pytest.MonkeyPat
 
 @pytest.mark.parametrize(
     ("found", "sort", "status"),
-    [(["42"], "relevance", 200), ([], "relevance", 504), ([], "year_desc", 200)],
+    [(["42"], "relevance", 200), ([], "relevance", 504), ([], "year_desc", 504)],
 )
 async def test_a_second_search_gets_the_time_left(
     monkeypatch: pytest.MonkeyPatch, found: list[str], sort: str, status: int

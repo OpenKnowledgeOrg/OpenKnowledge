@@ -204,12 +204,10 @@ def routes(config: Settings) -> APIRouter:
             )
             if not fixes and not nothing and not sorted_empty:
                 return first
-            if not page.data and query.sort == "relevance":
-                return await ask(query, auth, deadline, fixes=fixes)
+            if not page.data:
+                return await ask(query, auth, deadline, fixes=fixes, empty_retry=sorted_empty)
             try:
-                return await ask(
-                    query, auth, deadline - _FALLBACK_SECONDS, fixes=fixes, empty_retry=sorted_empty
-                )
+                return await ask(query, auth, deadline - _FALLBACK_SECONDS, fixes=fixes)
             except Problem:
                 return first
 
