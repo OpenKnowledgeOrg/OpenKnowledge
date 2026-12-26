@@ -9,6 +9,7 @@ from pydantic import AwareDatetime, BaseModel, Field, StrictBool, TypeAdapter
 from openknowledge_contracts.api import CorpusId
 from services.app.user.zotero import Store
 from services.app.zotero.client import Key, Zotero
+from services.problem import Problem
 
 
 class Approval(BaseModel, extra="forbid"):
@@ -26,10 +27,38 @@ class Batch(BaseModel, extra="forbid"):
     approve: list[Approval] = Field(default_factory=list[Approval], max_length=50)
 
 
+type State = Literal[
+    "missing",
+    "uncertain",
+    "trashed",
+    "collision",
+    "present",
+    "ask_add",
+    "denied",
+    "locked",
+    "conflict",
+    "rate_limited",
+    "unavailable",
+    "invalid",
+    "failed",
+    "confirmed",
+    "recheck",
+    "skipped",
+]
+_REFUSED = {400, 403, 409, 413, 429}
+_FAILURES: dict[int, State] = {
+    403: "denied",
+    409: "locked",
+    412: "conflict",
+    429: "rate_limited",
+    503: "unavailable",
+}
+
+
 class Result(BaseModel):
     paper: str
     note: bool
-    state: str
+    state: State
     key: str | None = None
     version: int | None = None
     title: str | None = None
@@ -135,9 +164,13 @@ async def send(
         await store.mark(batch.user, adopted, "confirmed")
     if writes:
         # Even if the answer never arrives, the next page must reconcile these keys first.
-        client.ready()
         await store.mark(batch.user, new, "pending")
-        reply = Written.model_validate(await client.api("/items", list(writes.values())))
+        try:
+            reply = Written.model_validate(await client.api("/items", list(writes.values())))
+        except Problem as error:
+            if new and error.status in _REFUSED:
+                await store.mark(batch.user, new, "reserved")
+            raise
         confirmed: list[str] = []
         rejected: list[str] = []
         for n, key in enumerate(writes):
@@ -146,14 +179,8 @@ async def send(
             result.state = "uncertain"
             if i in reply.failed:
                 code = reply.failed[i].code
-                result.state = {
-                    403: "denied",
-                    409: "locked",
-                    412: "conflict",
-                    429: "rate_limited",
-                    503: "unavailable",
-                }.get(code, "invalid" if 400 <= code < 500 else "failed")
-                if key in new and code in (400, 403, 422, 429):
+                result.state = _FAILURES.get(code, "invalid" if 400 <= code < 500 else "failed")
+                if key in new and code in _REFUSED:
                     rejected.append(key)
             elif i in reply.successful:
                 item = reply.successful[i].data

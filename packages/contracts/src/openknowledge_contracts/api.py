@@ -241,8 +241,8 @@ class LogoutResponse(BaseModel):
 
 class SessionResponse(BaseModel):
     mode: LoginMode
-    # Search and paper pages work without login.
     zotero: bool = False
+    # Search and paper pages work without login.
     public_search: bool
     # POST /feedback stores what the form sends.
     feedback: bool = False

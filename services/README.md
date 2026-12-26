@@ -118,6 +118,9 @@ instance with one worker** until they are shared.
 
 | Setting | Value |
 | --- | --- |
+| `OK_ZOTERO_CLIENT_KEY` | Optional OAuth client identifier. Set all three Zotero settings in WorkOS mode to enable sending |
+| `OK_ZOTERO_CLIENT_SECRET` | Zotero OAuth client secret |
+| `OK_ZOTERO_KEY_SECRET` | Separate key from `Fernet.generate_key()`. During rotation use comma-separated keys, newest first |
 | `OK_COOKIE_KEY` | From `Fernet.generate_key()`. A new key signs everybody out |
 | `OK_DATABASE_INSTANCE` | Cloud SQL instance as `project:region:name`, reached over its private address |
 | `OK_DATABASE_USER` | IAM database user of the app's service account, without `.gserviceaccount.com` |
