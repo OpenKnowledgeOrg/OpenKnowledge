@@ -177,8 +177,8 @@ class LabelBucket(BaseModel):
     source: SampleSource = Field(validation_alias=AliasPath("sample", "hits", "hits", 0, "_source"))
 
     def label(self) -> str:
-        if self.source.venue:
-            return self.source.venue
+        if venue := excerpt(self.source.venue, 512):
+            return venue
         values = (f.get("category") for f in self.source.s2fieldsofstudy or [])
         return next((v for v in values if v and v.lower() == self.key), self.key)
 
