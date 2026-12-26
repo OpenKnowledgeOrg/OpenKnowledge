@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import date
+from itertools import product
 from typing import Any, cast
 
 import httpx
@@ -17,6 +18,7 @@ from openknowledge_contracts.api import (
     MAX_LOOKUP,
     MAX_PAGE,
     Citation,
+    Flow,
     PaperBatch,
     SearchRequest,
 )
@@ -171,6 +173,7 @@ def test_a_base_pass_then_a_diff_pass_keep_the_index_current(ports: dict[str, st
     assert paper_ids(ports, title.replace("Medical", "Clinical")) == ["104"]
     assert all(document(ports, key) is not None for key in ("101", "102", "18446744073709551615"))
     asyncio.run(check_author_pages(f"http://127.0.0.1:{ports['OPENSEARCH_PORT']}"))
+    asyncio.run(check_long_sorted_retry(f"http://127.0.0.1:{ports['OPENSEARCH_PORT']}"))
 
 
 async def check_author_pages(origin: str) -> None:
@@ -206,6 +209,33 @@ async def check_author_pages(origin: str) -> None:
         assert past.json()["names"] == first["names"]
         missing = await client.get("/api/v1/authors/999")
         assert missing.status_code == 404 and missing.json()["code"] == "author_not_found"
+
+
+async def check_long_sorted_retry(origin: str) -> None:
+    """Seven misspelled words, each like over 50 terms per field, stay under the clause limit."""
+    words = "brovalkin cradoplex drimestok flonarbik grapotlek klomerdup pritozvak".split()
+    texts = [
+        " ".join(w[:3] + a + w[4:6] + b + w[7:] for w in words)
+        for a, b in product("bcdfghj", "klmnpqrt")
+    ]
+    async with httpx.AsyncClient(base_url=origin) as store:
+        for i, text in enumerate([" ".join(w[:4] + "y" + w[5:] for w in words), *texts]):
+            paper = {
+                "corpusid": str(2000 + i),
+                **dict.fromkeys(("title", "tldr", "abstract"), text),
+                "authors": [{"name": text}],
+                "citationcount": 100 - i,
+            }
+            (await store.put(f"/papers/_doc/{2000 + i}", json=paper)).raise_for_status()
+        (await store.post("/papers/_refresh")).raise_for_status()
+        flows: tuple[Flow, ...] = ("paper", "topic")
+        async with search_client(origin) as client:
+            for flow in flows:
+                request = SearchRequest(q=" ".join(words), sort="citations_desc", flow=flow)
+                first = await store.post("/papers/_search", json=build_query(request)[1])
+                assert first.raise_for_status().json()["hits"]["total"]["value"] == 0
+                found = await client.post("/api/v1/papers", json=request.model_dump(mode="json"))
+                assert found.raise_for_status().json()["data"][0]["id"] == "2000"
 
 
 def test_store_bounds_paper_text_before_transport(ports: dict[str, str]) -> None:

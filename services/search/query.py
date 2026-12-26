@@ -59,6 +59,8 @@ _SPELLING: dict[str, JsonValue] = {
     "min_doc_freq": 1000,
 }
 _FUZZY: dict[str, JsonValue] = {"fuzziness": "AUTO", "prefix_length": 1, "max_expansions": 25}
+# The store refuses a query of more than 1,024 clauses, and each similar word is one per field.
+_FUZZY_CLAUSES = 1000
 
 
 def _arxiv_id(value: str) -> str:
@@ -235,10 +237,11 @@ def _all_words(
     empty_retry: bool = False,
 ) -> JsonValue | None:
     """Each meaningful word must occur in a field, as written or corrected."""
+    # Short misspellings can have many close terms. Only expand this far on an empty sort.
+    expansions = min(50, _FUZZY_CLAUSES // (len(fields) * max(1, estimated_words(q))))
 
     def match(text: str, *, fuzzy: bool = False) -> JsonValue:
-        # Short misspellings can have many close terms. Only expand this far on an empty sort.
-        settings = {**_FUZZY, "max_expansions": 50} if fuzzy else {}
+        settings = {**_FUZZY, "max_expansions": expansions} if fuzzy else {}
         return {"multi_match": {"query": text, "fields": fields, "operator": "and", **settings}}
 
     def stop(word: str) -> bool:
