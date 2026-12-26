@@ -222,15 +222,16 @@ def test_cache_key_covers_every_part_unambiguously() -> None:
         cluster = ClusterNamingInput(member_ids=members, keyphrases=phrases, titles=titles)
         return label_cache_key(cluster, version)
 
-    assert key() == key(members=("2", "1"), titles=("Two", "One")) and len(key()) == 64
+    assert key() == key(members=("2", "1")) and len(key()) == 64
     others = {
         key(members=("12",)),
         key(phrases=("b",)),
         key(titles=("One", "Three")),
+        key(titles=("Two", "One")),  # the first ones matter most
         key(titles=("OneTwo",)),
         key(version="v2"),
     }
-    assert len(others) == 5 and key() not in others
+    assert len(others) == 6 and key() not in others
 
 
 async def test_a_full_cache_drops_the_least_recently_used_label() -> None:

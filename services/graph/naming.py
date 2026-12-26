@@ -338,13 +338,13 @@ _INPUT_VERSION = 2
 
 
 def label_cache_key(cluster_input: ClusterNamingInput, prompt_version: str) -> str:
-    """Address a label by all that its summarizer sees. The order of members does not matter."""
+    """Address a label by all that its summarizer sees. Only the order of members is ignored."""
     content = [
         _INPUT_VERSION,
         prompt_version,
         sorted(cluster_input.member_ids),
         cluster_input.keyphrases,
-        sorted(cluster_input.titles),
+        cluster_input.titles,
     ]
     return sha256(json.dumps(content).encode()).hexdigest()
 
