@@ -30,6 +30,7 @@ from services.app.user.cookies import LOGIN_COOKIE, Cookies
 from services.app.user.database import CloudSQL, Connect, pool
 from services.app.user.identity import Account, Grant
 from services.app.user.workos import WorkOS
+from services.app.zotero.client import sign_out
 from services.http import Problem, RateLimited
 
 # For everything one request needs from WorkOS and Postgres.
@@ -260,6 +261,7 @@ class Sessions:
             authenticated = state != "anonymous"
             return SessionResponse(
                 mode=mode,
+                zotero=self._config.zotero,
                 public_search=self._config.ok_public_search,
                 feedback=self._config.ok_feedback,
                 authenticated=authenticated,
@@ -311,10 +313,13 @@ class Sessions:
 
         # Never reads the body, which says nothing, so that a slow sender cannot hold a request.
         @router.post("/auth/logout")
-        async def logout(request: Request) -> LogoutResponse:
+        async def logout(request: Request, response: Response) -> LogoutResponse:
             grant = self._grant_to_change(request)
             url = await self._end(request, self._hosted, grant) if self._hosted else _HOME
             self.cookies.drop(request)
+            if self._config.zotero:
+                with _failure_logged(request):
+                    await sign_out(request, response, grant.sid, self._config)
             return LogoutResponse(redirect_url=url)
 
         return router

@@ -1,6 +1,6 @@
 from typing import Annotated, Self
 
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, MultiFernet
 from pydantic import AfterValidator, Field, SecretStr, model_validator
 
 from openknowledge_contracts.api import LoginMode
@@ -32,6 +32,22 @@ class Settings(CallerSettings):
     workos_api_key: Token | None = None
     # Seals the cookies. A new key signs everybody out.
     ok_cookie_key: Annotated[SecretStr, AfterValidator(_cookie_key)] | None = None
+    ok_zotero_client_key: Token | None = None
+    ok_zotero_client_secret: Token | None = None
+    ok_zotero_key_secret: SecretStr | None = None
+
+    @property
+    def zotero_cipher(self) -> MultiFernet:
+        assert self.ok_zotero_key_secret
+        keys = self.ok_zotero_key_secret.get_secret_value().split(",")
+        if self.ok_cookie_key and self.ok_cookie_key.get_secret_value() in keys:
+            raise ValueError("Use separate encryption keys for Zotero")
+        return MultiFernet([Fernet(k) for k in keys])
+
+    @property
+    def zotero(self) -> bool:
+        return self.ok_zotero_key_secret is not None
+
     # The Cloud SQL instance as project:region:name, and the IAM database user of this service.
     ok_database_instance: str | None = Field(
         default=None, pattern=r"^[a-z0-9.:-]+:[a-z0-9-]+:[a-z0-9-]+$"
@@ -51,6 +67,17 @@ class Settings(CallerSettings):
 
     @model_validator(mode="after")
     def deployment(self) -> Self:
+        if self.zotero or self.ok_zotero_client_key or self.ok_zotero_client_secret:
+            if not (
+                self.ok_app_mode == "workos"
+                and self.zotero
+                and self.ok_zotero_client_key
+                and self.ok_zotero_client_secret
+            ):
+                raise ValueError(
+                    "Zotero requires WorkOS, client key, client secret and encryption keys"
+                )
+            _ = self.zotero_cipher
         if self.ok_search_auth == "cloud_run" and self.ok_search_audience != self.ok_search_url:
             raise ValueError("Cloud Run search URL must match its audience")
         if self.ok_public_search:
