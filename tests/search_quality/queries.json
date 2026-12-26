@@ -1,0 +1,4247 @@
+{
+ "papers": {
+  "aiayn": {
+   "id": "arxiv:1706.03762",
+   "title": "Attention Is All You Need",
+   "corpusids": [
+    "13756489"
+   ]
+  },
+  "resnet": {
+   "id": "arxiv:1512.03385",
+   "title": "Deep Residual Learning for Image Recognition",
+   "corpusids": [
+    "206594692"
+   ]
+  },
+  "bert": {
+   "id": "arxiv:1810.04805",
+   "title": "BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding",
+   "corpusids": [
+    "52967399"
+   ]
+  },
+  "adam": {
+   "id": "arxiv:1412.6980",
+   "title": "Adam: A Method for Stochastic Optimization",
+   "corpusids": [
+    "6628106"
+   ]
+  },
+  "gan": {
+   "id": "arxiv:1406.2661",
+   "title": "Generative Adversarial Nets",
+   "corpusids": [
+    "276883628"
+   ]
+  },
+  "lstm": {
+   "id": "doi:10.1162/neco.1997.9.8.1735",
+   "title": "Long Short-Term Memory",
+   "corpusids": [
+    "1915014"
+   ]
+  },
+  "unet": {
+   "id": "arxiv:1505.04597",
+   "title": "U-Net: Convolutional Networks for Biomedical Image Segmentation",
+   "corpusids": [
+    "3719281"
+   ]
+  },
+  "yolo": {
+   "id": "arxiv:1506.02640",
+   "title": "You Only Look Once: Unified, Real-Time Object Detection",
+   "corpusids": [
+    "206594738"
+   ]
+  },
+  "gpt3": {
+   "id": "arxiv:2005.14165",
+   "title": "Language Models are Few-Shot Learners",
+   "corpusids": [
+    "218971783"
+   ]
+  },
+  "word2vec": {
+   "id": "arxiv:1301.3781",
+   "title": "Efficient Estimation of Word Representations in Vector Space",
+   "corpusids": [
+    "5959482"
+   ]
+  },
+  "sklearn": {
+   "id": "arxiv:1201.0490",
+   "title": "Scikit-learn: Machine Learning in Python",
+   "corpusids": [
+    "10659969"
+   ]
+  },
+  "alphago": {
+   "id": "doi:10.1038/nature16961",
+   "title": "Mastering the game of Go with deep neural networks and tree search",
+   "corpusids": [
+    "515925"
+   ]
+  },
+  "google": {
+   "id": "doi:10.1016/S0169-7552(98)00110-X",
+   "title": "The anatomy of a large-scale hypertextual Web search engine",
+   "corpusids": [
+    "7587743"
+   ]
+  },
+  "lowry": {
+   "id": "doi:10.1016/S0021-9258(19)52451-6",
+   "title": "Protein measurement with the Folin phenol reagent",
+   "corpusids": [
+    "677129"
+   ]
+  },
+  "crispr": {
+   "id": "doi:10.1126/science.1225829",
+   "title": "A Programmable Dual-RNA-Guided DNA Endonuclease in Adaptive Bacterial Immunity",
+   "corpusids": [
+    "14088426"
+   ]
+  },
+  "alphafold": {
+   "id": "doi:10.1038/s41586-021-03819-2",
+   "title": "Highly accurate protein structure prediction with AlphaFold",
+   "corpusids": [
+    "235959867"
+   ]
+  },
+  "genome": {
+   "id": "doi:10.1038/35057062",
+   "title": "Initial sequencing and analysis of the human genome",
+   "corpusids": [
+    "207763235"
+   ]
+  },
+  "ipsc": {
+   "id": "doi:10.1016/j.cell.2006.07.024",
+   "title": "Induction of Pluripotent Stem Cells from Mouse Embryonic and Adult Fibroblast Cultures by Defined Factors",
+   "corpusids": [
+    "1565219"
+   ]
+  },
+  "covid": {
+   "id": "doi:10.1056/NEJMoa2002032",
+   "title": "Clinical Characteristics of Coronavirus Disease 2019 in China",
+   "corpusids": [
+    "285904076"
+   ]
+  },
+  "graphene": {
+   "id": "doi:10.1126/science.1102896",
+   "title": "Electric Field Effect in Atomically Thin Carbon Films",
+   "corpusids": [
+    "5729649"
+   ]
+  },
+  "gw": {
+   "id": "doi:10.1103/PhysRevLett.116.061102",
+   "title": "Observation of Gravitational Waves from a Binary Black Hole Merger",
+   "corpusids": [
+    "126307599"
+   ]
+  },
+  "b3lyp": {
+   "id": "doi:10.1063/1.464913",
+   "title": "Density-functional thermochemistry. III. The role of exact exchange",
+   "corpusids": [
+    "52389061"
+   ]
+  },
+  "pbe": {
+   "id": "doi:10.1103/PhysRevLett.77.3865",
+   "title": "Generalized Gradient Approximation Made Simple",
+   "corpusids": [
+    "6425905"
+   ]
+  },
+  "tpb": {
+   "id": "doi:10.1016/0749-5978(91)90020-T",
+   "title": "The theory of planned behavior",
+   "corpusids": [
+    "260959149"
+   ]
+  },
+  "prospect": {
+   "id": "doi:10.2307/1914185",
+   "title": "Prospect Theory: An Analysis of Decision under Risk",
+   "corpusids": [
+    "222357440",
+    "269643223"
+   ]
+  },
+  "fdr": {
+   "id": "doi:10.1111/j.2517-6161.1995.tb02031.x",
+   "title": "Controlling the false discovery rate: a practical and powerful approach to multiple testing",
+   "corpusids": [
+    "45174121"
+   ]
+  },
+  "lasso": {
+   "id": "doi:10.1111/j.2517-6161.1996.tb02080.x",
+   "title": "Regression Shrinkage and Selection via the Lasso",
+   "corpusids": [
+    "16162039"
+   ]
+  },
+  "thematic": {
+   "id": "doi:10.1191/1478088706qp063oa",
+   "title": "Using thematic analysis in psychology",
+   "corpusids": [
+    "10075179"
+   ]
+  },
+  "commons": {
+   "id": "doi:10.1126/science.162.3859.1243",
+   "title": "The Tragedy of the Commons",
+   "corpusids": [
+    "269083431"
+   ]
+  },
+  "shannon": {
+   "id": "doi:10.1002/j.1538-7305.1948.tb01338.x",
+   "title": "A Mathematical Theory of Communication",
+   "corpusids": [
+    "55379485"
+   ]
+  },
+  "rf": {
+   "id": "doi:10.1023/A:1010933404324",
+   "title": "Random Forests",
+   "corpusids": [
+    "89141"
+   ]
+  },
+  "einstein": {
+   "id": "doi:10.1002/andp.19053221004",
+   "title": "Zur Elektrodynamik bewegter Körper",
+   "corpusids": [
+    "121641201"
+   ]
+  },
+  "o164798534": {
+   "id": "doi:10.3126/BJHS.V4I1.23938",
+   "title": "Correlative Analysis Between Serum Anti-mullerian Hormone Concentration and LH:FSH Ratio as Women's Age Advances: A Hospital-based Study",
+   "corpusids": [
+    "164798534"
+   ],
+   "group": "ordinary",
+   "bucket": "c0_5",
+   "citations": 1,
+   "year": 2019,
+   "field": "Medicine",
+   "half": "a"
+  },
+  "o136828376": {
+   "id": "doi:10.5006/c2006-06034",
+   "title": "Peelable Coating to Protect New Construction Coating Systems",
+   "corpusids": [
+    "136828376"
+   ],
+   "group": "ordinary",
+   "bucket": "c0_5",
+   "citations": 1,
+   "year": 2006,
+   "field": "Engineering",
+   "half": "b"
+  },
+  "o219039275": {
+   "id": "doi:10.25248/reac.e3193.2020",
+   "title": "Fobia social e a autopercepção do desempenho de estudantes de medicina submetidos à metodologia ativa em Sergipe",
+   "corpusids": [
+    "219039275"
+   ],
+   "group": "ordinary",
+   "bucket": "c0_5",
+   "citations": 0,
+   "year": 2020,
+   "field": "Psychology",
+   "half": "a"
+  },
+  "o108574154": {
+   "id": "doi:10.1061/(ASCE)0742-597X(1999)15:6(3)",
+   "title": "The Significance and Value of Labor",
+   "corpusids": [
+    "108574154"
+   ],
+   "group": "ordinary",
+   "bucket": "c0_5",
+   "citations": 1,
+   "year": 1999,
+   "field": "Engineering",
+   "half": "b"
+  },
+  "o147361433": {
+   "id": "doi:10.1017/CBO9780511910449.005",
+   "title": "Human Personality: SYLLABUSES",
+   "corpusids": [
+    "147361433"
+   ],
+   "group": "ordinary",
+   "bucket": "c0_5",
+   "citations": 0,
+   "year": 2011,
+   "field": "Psychology",
+   "half": "a"
+  },
+  "o244141655": {
+   "id": "doi:10.1201/9781003200307-6",
+   "title": "Thangkas: The Other Dimension",
+   "corpusids": [
+    "244141655"
+   ],
+   "group": "ordinary",
+   "bucket": "c0_5",
+   "citations": 0,
+   "year": 2021,
+   "field": "none",
+   "half": "b"
+  },
+  "o264565527": {
+   "id": "doi:10.1007/s12204-023-2656-1",
+   "title": "Intelligent Heart Rate Extraction Method Based on Millimeter Wave Radar",
+   "corpusids": [
+    "264565527"
+   ],
+   "group": "ordinary",
+   "bucket": "c0_5",
+   "citations": 3,
+   "year": 2023,
+   "field": "none",
+   "half": "a"
+  },
+  "o292045321": {
+   "id": "doi:10.1109/ISCER70245.2026.11681186",
+   "title": "MD-Informed Tri-Dexel Simulation and Force Calibration for Micro/Nano Cutting Process Control",
+   "corpusids": [
+    "292045321"
+   ],
+   "group": "ordinary",
+   "bucket": "c0_5",
+   "citations": 0,
+   "year": 2026,
+   "field": "none",
+   "half": "b"
+  },
+  "o276385955": {
+   "id": "doi:10.36948/ijfmr.2025.v07i01.36575",
+   "title": "From Vedas to Virtual Reality: A Conceptual Framework for the Evolution of Indian Knowledge Systems",
+   "corpusids": [
+    "276385955"
+   ],
+   "group": "ordinary",
+   "bucket": "c0_5",
+   "citations": 0,
+   "year": 2025,
+   "field": "none",
+   "half": "a"
+  },
+  "o95825232": {
+   "id": "doi:10.1063/1.453741",
+   "title": "Phase transitions of lipid bilayers. I. Density of states calculation",
+   "corpusids": [
+    "95825232"
+   ],
+   "group": "ordinary",
+   "bucket": "c0_5",
+   "citations": 3,
+   "year": 1987,
+   "field": "Chemistry",
+   "half": "b"
+  },
+  "o282746463": {
+   "id": "doi:10.1080/17425247.2025.2586170",
+   "title": "Have we finally found the ideal nucleic acid carrier with lipo-xenopeptides?",
+   "corpusids": [
+    "282746463"
+   ],
+   "group": "ordinary",
+   "bucket": "c0_5",
+   "citations": 0,
+   "year": 2025,
+   "field": "Medicine",
+   "half": "a"
+  },
+  "o194411662": {
+   "id": "doi:10.5965/2175234605092013210",
+   "title": "O 31º PANORAMA DA ARTE BRASILEIRA COMO MONTAGEM EM WARBURG",
+   "corpusids": [
+    "194411662"
+   ],
+   "group": "ordinary",
+   "bucket": "c0_5",
+   "citations": 0,
+   "year": 2013,
+   "field": "Art",
+   "half": "b"
+  },
+  "o115509581": {
+   "id": "doi:10.1016/J.MECHATRONICS.2017.09.008",
+   "title": "Sensing and control interface for precise gap control",
+   "corpusids": [
+    "115509581"
+   ],
+   "group": "ordinary",
+   "bucket": "c0_5",
+   "citations": 5,
+   "year": 2017,
+   "field": "Engineering",
+   "half": "a"
+  },
+  "o139002704": {
+   "id": "doi:10.2472/JSMS.40.424",
+   "title": "Powder processing and tensile properties of SiC whisker reinforced Al composites.",
+   "corpusids": [
+    "139002704"
+   ],
+   "group": "ordinary",
+   "bucket": "c0_5",
+   "citations": 2,
+   "year": 1991,
+   "field": "Materials Science",
+   "half": "b"
+  },
+  "o167445729": {
+   "id": "doi:10.2139/ssrn.1751803",
+   "title": "Private Sector Participation and Performance of Urban Water Utilities in the People’s Republic of China",
+   "corpusids": [
+    "167445729"
+   ],
+   "group": "ordinary",
+   "bucket": "c0_5",
+   "citations": 5,
+   "year": 2010,
+   "field": "Environmental Science",
+   "half": "a"
+  },
+  "o285038896": {
+   "id": "doi:10.1177/1179173X261417480",
+   "title": "The Association Between Smoker Protection Laws and Smoking, Employment, and Attempting to Quit Smoking",
+   "corpusids": [
+    "285038896"
+   ],
+   "group": "ordinary",
+   "bucket": "c0_5",
+   "citations": 0,
+   "year": 2026,
+   "field": "Law",
+   "half": "b"
+  },
+  "o44949386": {
+   "id": "doi:10.1109/PVSC.2012.6318202",
+   "title": "Thermal effects due to environmental variables in photovoltaic cells",
+   "corpusids": [
+    "44949386"
+   ],
+   "group": "ordinary",
+   "bucket": "c0_5",
+   "citations": 1,
+   "year": 2012,
+   "field": "Environmental Science",
+   "half": "a"
+  },
+  "o148581502": {
+   "id": "doi:10.1080/03612759.2018.1388096",
+   "title": "The United Nations in International History",
+   "corpusids": [
+    "148581502"
+   ],
+   "group": "ordinary",
+   "bucket": "c0_5",
+   "citations": 2,
+   "year": 2018,
+   "field": "History",
+   "half": "b"
+  },
+  "o60937426": {
+   "id": "doi:10.15587/1729-4061.2015.47415",
+   "title": "Development of the hybrid adaptive method for noise reduction in the bitmap image of the part drawing",
+   "corpusids": [
+    "60937426"
+   ],
+   "group": "ordinary",
+   "bucket": "c0_5",
+   "citations": 0,
+   "year": 2015,
+   "field": "Engineering",
+   "half": "a"
+  },
+  "o198281309": {
+   "id": "doi:10.32637/ORLI.V49I1.287",
+   "title": "Hubungan kadar CA 125 dengan karakteristik klinis Diffuse Large B cell Lymphoma",
+   "corpusids": [
+    "198281309"
+   ],
+   "group": "ordinary",
+   "bucket": "c0_5",
+   "citations": 1,
+   "year": 2019,
+   "field": "Medicine",
+   "half": "b"
+  },
+  "o91568986": {
+   "id": "doi:10.1016/S0167-2991(08)62993-6",
+   "title": "Role of Sulphate Decomposition in the Emission and Control of Hydrogen Sulphide from Autocatalysts",
+   "corpusids": [
+    "91568986"
+   ],
+   "group": "ordinary",
+   "bucket": "c6_50",
+   "citations": 14,
+   "year": 1991,
+   "field": "Chemistry",
+   "half": "a"
+  },
+  "o42592759": {
+   "id": "doi:10.1103/PHYSREVB.54.11561",
+   "title": "Quasiparticle lifetime in a two-dimensional electron system in the limit of low temperature and excitation energy.",
+   "corpusids": [
+    "42592759"
+   ],
+   "group": "ordinary",
+   "bucket": "c6_50",
+   "citations": 17,
+   "year": 1996,
+   "field": "Physics",
+   "half": "b"
+  },
+  "o226206477": {
+   "id": "doi:10.1016/j.arthro.2020.10.033",
+   "title": "Treatment of Labral Calcification in the Setting of Femoroacetabular Impingement Syndrome with Arthroscopic Calcification Excision, Labral Repair and Osteoplasty Improves Outcomes.",
+   "corpusids": [
+    "226206477"
+   ],
+   "group": "ordinary",
+   "bucket": "c6_50",
+   "citations": 17,
+   "year": 2020,
+   "field": "Medicine",
+   "half": "a"
+  },
+  "o153789550": {
+   "id": "doi:10.2202/1542-0485.1035",
+   "title": "Agricultural Marketing Institutions: A Response to Quality Disputes",
+   "corpusids": [
+    "153789550"
+   ],
+   "group": "ordinary",
+   "bucket": "c6_50",
+   "citations": 12,
+   "year": 2003,
+   "field": "Agricultural and Food Sciences",
+   "half": "b"
+  },
+  "o28713114": {
+   "id": "doi:10.1111/J.1360-0443.1988.TB00480.X",
+   "title": "Substance problems: the future of specialist services.",
+   "corpusids": [
+    "28713114"
+   ],
+   "group": "ordinary",
+   "bucket": "c6_50",
+   "citations": 6,
+   "year": 1988,
+   "field": "Medicine",
+   "half": "a"
+  },
+  "o125296096": {
+   "id": "doi:10.1016/J.COCOM.2017.09.006",
+   "title": "Magnetic and thermodynamic properties of a simple-well hexagonal spin nanotube",
+   "corpusids": [
+    "125296096"
+   ],
+   "group": "ordinary",
+   "bucket": "c6_50",
+   "citations": 8,
+   "year": 2017,
+   "field": "Physics",
+   "half": "b"
+  },
+  "o264659687": {
+   "id": "doi:10.1111/J.1439-037X.2012.00512.X",
+   "title": "A Comparison of Plant Temperatures as Measured by Thermal Imaging and Infrared Thermometry: Thermal Imaging and IR Thermometry",
+   "corpusids": [
+    "264659687"
+   ],
+   "group": "ordinary",
+   "bucket": "c6_50",
+   "citations": 46,
+   "year": 2012,
+   "field": "Environmental Science",
+   "half": "a"
+  },
+  "o93038002": {
+   "id": "doi:10.1016/S0040-4039(01)99552-8",
+   "title": "Allylic oxidation of olefins by mercuric acetate",
+   "corpusids": [
+    "93038002"
+   ],
+   "group": "ordinary",
+   "bucket": "c6_50",
+   "citations": 46,
+   "year": 1972,
+   "field": "Chemistry",
+   "half": "b"
+  },
+  "o203870557": {
+   "id": "doi:10.3186/JJPHYTOPATH.44.218",
+   "title": "In vitro Selection of Mutants of Pyricularia oryzae Resistant to Fungicides",
+   "corpusids": [
+    "203870557"
+   ],
+   "group": "ordinary",
+   "bucket": "c6_50",
+   "citations": 7,
+   "year": 1978,
+   "field": "Biology",
+   "half": "a"
+  },
+  "o80969837": {
+   "id": "doi:10.1007/978-3-642-38922-1_237",
+   "title": "The Family Methylococcaceae",
+   "corpusids": [
+    "80969837"
+   ],
+   "group": "ordinary",
+   "bucket": "c6_50",
+   "citations": 43,
+   "year": 2014,
+   "field": "Biology",
+   "half": "b"
+  },
+  "o14298005": {
+   "id": "doi:10.1111/j.1440-1789.1998.tb00091.x",
+   "title": "New‐variant Creutzfeldt‐Jakob disease",
+   "corpusids": [
+    "14298005"
+   ],
+   "group": "ordinary",
+   "bucket": "c6_50",
+   "citations": 6,
+   "year": 1998,
+   "field": "Medicine",
+   "half": "a"
+  },
+  "o95228103": {
+   "id": "doi:10.1016/S0143-7208(01)00067-5",
+   "title": "Effective refractive index of calcium carbonate pigment slurries by a surface-plasmon-resonance sensor",
+   "corpusids": [
+    "95228103"
+   ],
+   "group": "ordinary",
+   "bucket": "c6_50",
+   "citations": 10,
+   "year": 2002,
+   "field": "Chemistry",
+   "half": "b"
+  },
+  "o196188961": {
+   "id": "doi:10.1007/978-981-13-7082-3_27",
+   "title": "Intelligent Fatigue Detection by Using ACS and by Avoiding False Alarms of Fatigue Detection",
+   "corpusids": [
+    "196188961"
+   ],
+   "group": "ordinary",
+   "bucket": "c6_50",
+   "citations": 6,
+   "year": 2019,
+   "field": "Engineering",
+   "half": "a"
+  },
+  "o3570668": {
+   "id": "doi:10.3389/fpls.2018.00266",
+   "title": "Optimized Method of Extracting Rice Chloroplast DNA for High-Quality Plastome Resequencing and de Novo Assembly",
+   "corpusids": [
+    "3570668"
+   ],
+   "group": "ordinary",
+   "bucket": "c6_50",
+   "citations": 36,
+   "year": 2018,
+   "field": "Biology",
+   "half": "b"
+  },
+  "o1089652": {
+   "id": "doi:10.18452/1264",
+   "title": "Building a Terminology Network for Search: The KoMoHe Project",
+   "corpusids": [
+    "1089652"
+   ],
+   "group": "ordinary",
+   "bucket": "c6_50",
+   "citations": 33,
+   "year": 2008,
+   "field": "Computer Science",
+   "half": "a"
+  },
+  "o45015113": {
+   "id": "doi:10.1111/J.1748-0361.2005.TB00098.X",
+   "title": "Psychosocial work characteristics predict cardiovascular disease risk factors and health functioning in rural women: the Wisconsin Rural Women's Health Study.",
+   "corpusids": [
+    "45015113"
+   ],
+   "group": "ordinary",
+   "bucket": "c6_50",
+   "citations": 24,
+   "year": 2005,
+   "field": "Medicine",
+   "half": "b"
+  },
+  "o123357832": {
+   "id": "doi:10.1038/SCIENTIFICAMERICAN1204-20",
+   "title": "Firing on half-cylinders.",
+   "corpusids": [
+    "123357832"
+   ],
+   "group": "ordinary",
+   "bucket": "c6_50",
+   "citations": 6,
+   "year": 2004,
+   "field": "Engineering",
+   "half": "a"
+  },
+  "o276107434": {
+   "id": "doi:10.48550/arXiv.2502.02337",
+   "title": "Rule-ATT&CK Mapper (RAM): Mapping SIEM Rules to TTPs Using LLMs",
+   "corpusids": [
+    "276107434"
+   ],
+   "group": "ordinary",
+   "bucket": "c6_50",
+   "citations": 21,
+   "year": 2025,
+   "field": "Computer Science",
+   "half": "b"
+  },
+  "o34006351": {
+   "id": "doi:10.1016/S0264-410X(88)80013-6",
+   "title": "Virulence genes of poxviruses and reoviruses.",
+   "corpusids": [
+    "34006351"
+   ],
+   "group": "ordinary",
+   "bucket": "c6_50",
+   "citations": 7,
+   "year": 1988,
+   "field": "Biology",
+   "half": "a"
+  },
+  "o269631675": {
+   "id": "doi:10.1016/j.msea.2024.146612",
+   "title": "Residual stress relief strategy in thick weldments via local induction heat treatment: simulation and neutron diffraction experiment",
+   "corpusids": [
+    "269631675"
+   ],
+   "group": "ordinary",
+   "bucket": "c6_50",
+   "citations": 20,
+   "year": 2024,
+   "field": "none",
+   "half": "b"
+  },
+  "o1663886": {
+   "id": "doi:10.1016/S0020-0190(97)00164-6",
+   "title": "On the Efficiency of Polynomial Time Approximation Schemes",
+   "corpusids": [
+    "1663886"
+   ],
+   "group": "ordinary",
+   "bucket": "c51_500",
+   "citations": 120,
+   "year": 1997,
+   "field": "Computer Science",
+   "half": "a"
+  },
+  "o58925768": {
+   "id": "doi:10.1177/030981680207700108",
+   "title": "The Political Economy of New Labour: Labouring Under False Pretences?",
+   "corpusids": [
+    "58925768"
+   ],
+   "group": "ordinary",
+   "bucket": "c51_500",
+   "citations": 233,
+   "year": 2002,
+   "field": "Political Science",
+   "half": "b"
+  },
+  "o247975290": {
+   "id": "doi:10.1007/s11356-022-20028-0",
+   "title": "A bibliometric analysis on the research trends of climate change effects on economic vulnerability",
+   "corpusids": [
+    "247975290"
+   ],
+   "group": "ordinary",
+   "bucket": "c51_500",
+   "citations": 75,
+   "year": 2022,
+   "field": "Environmental Science",
+   "half": "a"
+  },
+  "o94431240": {
+   "id": "doi:10.1002/CHIN.201340082",
+   "title": "Heterogeneous Suzuki Cross‐Coupling Reaction Catalyzed by Magnetically Recyclable Nanocatalyst.",
+   "corpusids": [
+    "94431240"
+   ],
+   "group": "ordinary",
+   "bucket": "c51_500",
+   "citations": 61,
+   "year": 2013,
+   "field": "Chemistry",
+   "half": "b"
+  },
+  "o8768431": {
+   "id": "doi:10.1152/AJPCELL.00117.2002",
+   "title": "Depolarization-induced slow calcium transients activate early genes in skeletal muscle cells.",
+   "corpusids": [
+    "8768431"
+   ],
+   "group": "ordinary",
+   "bucket": "c51_500",
+   "citations": 92,
+   "year": 2003,
+   "field": "Biology",
+   "half": "a"
+  },
+  "o42934390": {
+   "id": "doi:10.1016/0005-2736(72)90306-9",
+   "title": "Raman active vibrations in long-chain fatty acids and phospholipid sonicates.",
+   "corpusids": [
+    "42934390"
+   ],
+   "group": "ordinary",
+   "bucket": "c51_500",
+   "citations": 165,
+   "year": 1972,
+   "field": "Chemistry",
+   "half": "b"
+  },
+  "o13252723": {
+   "id": "doi:10.1073/pnas.0802345105",
+   "title": "Bves directly interacts with GEFT, and controls cell shape and movement through regulation of Rac1/Cdc42 activity",
+   "corpusids": [
+    "13252723"
+   ],
+   "group": "ordinary",
+   "bucket": "c51_500",
+   "citations": 69,
+   "year": 2008,
+   "field": "Biology",
+   "half": "a"
+  },
+  "o19041922": {
+   "id": "doi:10.1016/j.juro.2010.08.085",
+   "title": "Predictors of outcome for blunt high grade renal injury treated with conservative intent.",
+   "corpusids": [
+    "19041922"
+   ],
+   "group": "ordinary",
+   "bucket": "c51_500",
+   "citations": 90,
+   "year": 2011,
+   "field": "Medicine",
+   "half": "b"
+  },
+  "o52953401": {
+   "id": "doi:10.1080/23249935.2018.1493549",
+   "title": "Understanding public transit patterns with open geodemographics to facilitate public transport planning",
+   "corpusids": [
+    "52953401"
+   ],
+   "group": "ordinary",
+   "bucket": "c51_500",
+   "citations": 59,
+   "year": 2018,
+   "field": "Geography",
+   "half": "a"
+  },
+  "o210870844": {
+   "id": "doi:10.3390/ijms21020649",
+   "title": "MicroRNAs in Vascular Eye Diseases",
+   "corpusids": [
+    "210870844"
+   ],
+   "group": "ordinary",
+   "bucket": "c51_500",
+   "citations": 53,
+   "year": 2020,
+   "field": "Medicine",
+   "half": "b"
+  },
+  "o197017956": {
+   "id": "doi:10.1039/c9ra02910a",
+   "title": "Fe3O4/SO3H@zeolite-Y as a novel multi-functional and magnetic nanocatalyst for clean and soft synthesis of imidazole and perimidine derivatives",
+   "corpusids": [
+    "197017956"
+   ],
+   "group": "ordinary",
+   "bucket": "c51_500",
+   "citations": 53,
+   "year": 2019,
+   "field": "Chemistry",
+   "half": "a"
+  },
+  "o164350363": {
+   "id": "doi:10.1109/TMM.2019.2915033",
+   "title": "Deep Hierarchical Encoder–Decoder Network for Image Captioning",
+   "corpusids": [
+    "164350363"
+   ],
+   "group": "ordinary",
+   "bucket": "c51_500",
+   "citations": 125,
+   "year": 2019,
+   "field": "Computer Science",
+   "half": "b"
+  },
+  "o142951501": {
+   "id": "doi:10.1111/J.1750-4716.2011.00083.X",
+   "title": "Not so bad after all : how relational closeness buffers the association between relationship conflict and helpful and deviant group behaviors",
+   "corpusids": [
+    "142951501"
+   ],
+   "group": "ordinary",
+   "bucket": "c51_500",
+   "citations": 52,
+   "year": 2011,
+   "field": "Psychology",
+   "half": "a"
+  },
+  "o23263827": {
+   "id": "doi:10.1128/jvi.70.5.3298-3301.1996",
+   "title": "Assessment of the serological relatedness of genital human papillomaviruses by hemagglutination inhibition",
+   "corpusids": [
+    "23263827"
+   ],
+   "group": "ordinary",
+   "bucket": "c51_500",
+   "citations": 192,
+   "year": 1996,
+   "field": "Medicine",
+   "half": "b"
+  },
+  "o25167196": {
+   "id": "doi:10.1002/mds.20753",
+   "title": "Parkinsonism, dysautonomia, and intranuclear inclusions in a fragile X carrier: A clinical–pathological study",
+   "corpusids": [
+    "25167196"
+   ],
+   "group": "ordinary",
+   "bucket": "c51_500",
+   "citations": 73,
+   "year": 2006,
+   "field": "Medicine",
+   "half": "a"
+  },
+  "o4412965": {
+   "id": "doi:10.1038/nature03860",
+   "title": "Voltage-dependent electrogenic chloride/proton exchange by endosomal CLC proteins",
+   "corpusids": [
+    "4412965"
+   ],
+   "group": "ordinary",
+   "bucket": "c51_500",
+   "citations": 486,
+   "year": 2005,
+   "field": "Biology",
+   "half": "b"
+  },
+  "o136859359": {
+   "id": "doi:10.1016/S0924-0136(96)02721-5",
+   "title": "Properties of electron beam welded SAF 2205 duplex stainless steel",
+   "corpusids": [
+    "136859359"
+   ],
+   "group": "ordinary",
+   "bucket": "c51_500",
+   "citations": 56,
+   "year": 1997,
+   "field": "Materials Science",
+   "half": "a"
+  },
+  "o167716121": {
+   "id": "doi:10.1108/10610420810864702",
+   "title": "Brand building in software SMEs: an empirical study",
+   "corpusids": [
+    "167716121"
+   ],
+   "group": "ordinary",
+   "bucket": "c51_500",
+   "citations": 130,
+   "year": 2008,
+   "field": "Business",
+   "half": "b"
+  },
+  "o25949328": {
+   "id": "doi:10.1002/jbmr.5650110914",
+   "title": "Mineral anisotropy in mineralized tissues is similar among species and mineral growth occurs independently of collagen orientation in rats: Results from acoustic velocity measurements",
+   "corpusids": [
+    "25949328"
+   ],
+   "group": "ordinary",
+   "bucket": "c51_500",
+   "citations": 52,
+   "year": 1996,
+   "field": "Biology",
+   "half": "a"
+  },
+  "o38421126": {
+   "id": "doi:10.1016/S0043-1354(02)00197-5",
+   "title": "Hydrogenotrophic denitrification in a microporous membrane bioreactor.",
+   "corpusids": [
+    "38421126"
+   ],
+   "group": "ordinary",
+   "bucket": "c51_500",
+   "citations": 90,
+   "year": 2002,
+   "field": "Environmental Science",
+   "half": "b"
+  },
+  "o117341142": {
+   "id": "doi:10.2307/3619540",
+   "title": "Mathematics in communication theory",
+   "corpusids": [
+    "117341142"
+   ],
+   "group": "ordinary",
+   "bucket": "overlap:shannon",
+   "citations": 8,
+   "year": 1989,
+   "field": "Mathematics"
+  },
+  "o285729570": {
+   "id": "doi:10.1109/ICONSTEM65670.2025.11374860",
+   "title": "U-Net Convolutional Networks for Real-Time Biomedical Image Segmentation and Anomaly Detection",
+   "corpusids": [
+    "285729570"
+   ],
+   "group": "ordinary",
+   "bucket": "overlap:unet",
+   "citations": 5,
+   "year": 2025,
+   "field": "none"
+  },
+  "o49135692": {
+   "id": "doi:10.4018/978-1-4666-5202-6.CH025",
+   "title": "Behavioral Planning Theory",
+   "corpusids": [
+    "49135692"
+   ],
+   "group": "ordinary",
+   "bucket": "overlap:tpb",
+   "citations": 4,
+   "year": 2014,
+   "field": "Psychology"
+  },
+  "o238094043": {
+   "id": "doi:10.0322/BLTEST.PUB.6",
+   "title": "Test Publication / Deep Residual Learning for Image Recognition",
+   "corpusids": [
+    "238094043"
+   ],
+   "group": "ordinary",
+   "bucket": "overlap:resnet",
+   "citations": 0,
+   "year": 2020,
+   "field": "Computer Science"
+  },
+  "o241393984": {
+   "id": "doi:10.3410/f.740477161.793587546",
+   "title": "Faculty Opinions recommendation of Highly accurate protein structure prediction with AlphaFold.",
+   "corpusids": [
+    "241393984"
+   ],
+   "group": "ordinary",
+   "bucket": "overlap:alphafold",
+   "citations": 5,
+   "year": 2021,
+   "field": "none"
+  },
+  "o292470693": {
+   "id": "doi:10.71017/djmi.4.12.d-0553",
+   "title": "A Programmable Dual-RNA–Guided DNA Endonuclease in Adaptive Bacterial Immunity: A Contemporary Review",
+   "corpusids": [
+    "292470693"
+   ],
+   "group": "ordinary",
+   "bucket": "overlap:crispr",
+   "citations": 0,
+   "year": 2025,
+   "field": "none"
+  },
+  "o233877966": {
+   "id": "doi:10.1109/ICPR48806.2021.9412014",
+   "title": "On learning Random Forests for Random Forest-clustering",
+   "corpusids": [
+    "233877966"
+   ],
+   "group": "ordinary",
+   "bucket": "overlap:rf",
+   "citations": 15,
+   "year": 2021,
+   "field": "Computer Science"
+  },
+  "o216867827": {
+   "id": "doi:10.48550/arXiv.2004.14996",
+   "title": "SegaBERT: Pre-training of Segment-aware BERT for Language Understanding",
+   "corpusids": [
+    "216867827"
+   ],
+   "group": "ordinary",
+   "bucket": "overlap:bert",
+   "citations": 8,
+   "year": 2020,
+   "field": "Computer Science"
+  },
+  "o122300416": {
+   "id": "doi:10.1002/ANDP.19133460805",
+   "title": "Zur relativitätstheoretischen Elektrodynamik bewegter Körper",
+   "corpusids": [
+    "122300416"
+   ],
+   "group": "ordinary",
+   "bucket": "overlap:einstein",
+   "citations": 16,
+   "field": "none"
+  },
+  "o225763030": {
+   "id": "doi:10.22214/ijraset.2020.6098",
+   "title": "An Overview of You Only Look Once: Unified, Real-Time Object Detection",
+   "corpusids": [
+    "225763030"
+   ],
+   "group": "ordinary",
+   "bucket": "overlap:yolo",
+   "citations": 30,
+   "year": 2020,
+   "field": "Computer Science"
+  }
+ },
+ "queries": [
+  {
+   "q": "attention is all you need",
+   "kind": "title",
+   "expect": [
+    "aiayn"
+   ]
+  },
+  {
+   "q": "Deep Residual Learning for Image Recognition",
+   "kind": "title",
+   "expect": [
+    "resnet"
+   ]
+  },
+  {
+   "q": "BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding",
+   "kind": "title",
+   "expect": [
+    "bert"
+   ]
+  },
+  {
+   "q": "Adam: A Method for Stochastic Optimization",
+   "kind": "title",
+   "expect": [
+    "adam"
+   ]
+  },
+  {
+   "q": "generative adversarial nets",
+   "kind": "title",
+   "expect": [
+    "gan"
+   ]
+  },
+  {
+   "q": "long short-term memory",
+   "kind": "title",
+   "expect": [
+    "lstm"
+   ]
+  },
+  {
+   "q": "U-Net: Convolutional Networks for Biomedical Image Segmentation",
+   "kind": "title",
+   "expect": [
+    "unet"
+   ]
+  },
+  {
+   "q": "language models are few-shot learners",
+   "kind": "title",
+   "expect": [
+    "gpt3"
+   ]
+  },
+  {
+   "q": "Efficient Estimation of Word Representations in Vector Space",
+   "kind": "title",
+   "expect": [
+    "word2vec"
+   ]
+  },
+  {
+   "q": "Scikit-learn: Machine Learning in Python",
+   "kind": "title",
+   "expect": [
+    "sklearn"
+   ]
+  },
+  {
+   "q": "Mastering the game of Go with deep neural networks and tree search",
+   "kind": "title",
+   "expect": [
+    "alphago"
+   ]
+  },
+  {
+   "q": "The anatomy of a large-scale hypertextual Web search engine",
+   "kind": "title",
+   "expect": [
+    "google"
+   ]
+  },
+  {
+   "q": "Protein measurement with the Folin phenol reagent",
+   "kind": "title",
+   "expect": [
+    "lowry"
+   ]
+  },
+  {
+   "q": "Highly accurate protein structure prediction with AlphaFold",
+   "kind": "title",
+   "expect": [
+    "alphafold"
+   ]
+  },
+  {
+   "q": "Initial sequencing and analysis of the human genome",
+   "kind": "title",
+   "expect": [
+    "genome"
+   ]
+  },
+  {
+   "q": "Clinical Characteristics of Coronavirus Disease 2019 in China",
+   "kind": "title",
+   "expect": [
+    "covid"
+   ]
+  },
+  {
+   "q": "Electric Field Effect in Atomically Thin Carbon Films",
+   "kind": "title",
+   "expect": [
+    "graphene"
+   ]
+  },
+  {
+   "q": "Observation of Gravitational Waves from a Binary Black Hole Merger",
+   "kind": "title",
+   "expect": [
+    "gw"
+   ]
+  },
+  {
+   "q": "generalized gradient approximation made simple",
+   "kind": "title",
+   "expect": [
+    "pbe"
+   ]
+  },
+  {
+   "q": "the theory of planned behavior",
+   "kind": "title",
+   "expect": [
+    "tpb"
+   ]
+  },
+  {
+   "q": "Prospect Theory: An Analysis of Decision under Risk",
+   "kind": "title",
+   "expect": [
+    "prospect"
+   ]
+  },
+  {
+   "q": "Regression Shrinkage and Selection via the Lasso",
+   "kind": "title",
+   "expect": [
+    "lasso"
+   ]
+  },
+  {
+   "q": "using thematic analysis in psychology",
+   "kind": "title",
+   "expect": [
+    "thematic"
+   ]
+  },
+  {
+   "q": "the tragedy of the commons",
+   "kind": "title",
+   "expect": [
+    "commons"
+   ]
+  },
+  {
+   "q": "random forests",
+   "kind": "title",
+   "expect": [
+    "rf"
+   ]
+  },
+  {
+   "q": "atention is all you nead",
+   "kind": "typo",
+   "expect": [
+    "aiayn"
+   ]
+  },
+  {
+   "q": "deep residul learning for image recognitoin",
+   "kind": "typo",
+   "expect": [
+    "resnet"
+   ]
+  },
+  {
+   "q": "adam a methd for stochastic optimisation",
+   "kind": "typo",
+   "expect": [
+    "adam"
+   ]
+  },
+  {
+   "q": "generative adversarial netwroks",
+   "kind": "typo",
+   "expect": [
+    "gan"
+   ]
+  },
+  {
+   "q": "long shortterm memory",
+   "kind": "typo",
+   "expect": [
+    "lstm"
+   ]
+  },
+  {
+   "q": "unet convolutional networks for biomedical image segmentaton",
+   "kind": "typo",
+   "expect": [
+    "unet"
+   ]
+  },
+  {
+   "q": "language models are few shot lerners",
+   "kind": "typo",
+   "expect": [
+    "gpt3"
+   ]
+  },
+  {
+   "q": "efficent estimation of word representations in vectr space",
+   "kind": "typo",
+   "expect": [
+    "word2vec"
+   ]
+  },
+  {
+   "q": "mastering the game of go with deep neural netwroks and tree search",
+   "kind": "typo",
+   "expect": [
+    "alphago"
+   ]
+  },
+  {
+   "q": "protien measurement with the folin phenol reagent",
+   "kind": "typo",
+   "expect": [
+    "lowry"
+   ]
+  },
+  {
+   "q": "highly acurate protein structure prediction with alphafold",
+   "kind": "typo",
+   "expect": [
+    "alphafold"
+   ]
+  },
+  {
+   "q": "electric feild effect in atomicaly thin carbon films",
+   "kind": "typo",
+   "expect": [
+    "graphene"
+   ]
+  },
+  {
+   "q": "prospect theroy an analysis of decision under risk",
+   "kind": "typo",
+   "expect": [
+    "prospect"
+   ]
+  },
+  {
+   "q": "controling the false discovery rate",
+   "kind": "typo",
+   "expect": [
+    "fdr"
+   ]
+  },
+  {
+   "q": "tragedy of the comons",
+   "kind": "typo",
+   "expect": [
+    "commons"
+   ]
+  },
+  {
+   "q": "attention all you need",
+   "kind": "partial",
+   "expect": [
+    "aiayn"
+   ]
+  },
+  {
+   "q": "residual learning image recognition",
+   "kind": "partial",
+   "expect": [
+    "resnet"
+   ]
+  },
+  {
+   "q": "pre-training deep bidirectional transformers",
+   "kind": "partial",
+   "expect": [
+    "bert"
+   ]
+  },
+  {
+   "q": "method for stochastic optimization",
+   "kind": "partial",
+   "expect": [
+    "adam"
+   ]
+  },
+  {
+   "q": "convolutional networks biomedical image segmentation",
+   "kind": "partial",
+   "expect": [
+    "unet"
+   ]
+  },
+  {
+   "q": "unified real-time object detection",
+   "kind": "partial",
+   "expect": [
+    "yolo"
+   ]
+  },
+  {
+   "q": "few-shot learners",
+   "kind": "partial",
+   "expect": [
+    "gpt3"
+   ]
+  },
+  {
+   "q": "word representations in vector space",
+   "kind": "partial",
+   "expect": [
+    "word2vec"
+   ]
+  },
+  {
+   "q": "game of go deep neural networks tree search",
+   "kind": "partial",
+   "expect": [
+    "alphago"
+   ]
+  },
+  {
+   "q": "dual-RNA-guided DNA endonuclease",
+   "kind": "partial",
+   "expect": [
+    "crispr"
+   ]
+  },
+  {
+   "q": "pluripotent stem cells mouse fibroblast defined factors",
+   "kind": "partial",
+   "expect": [
+    "ipsc"
+   ]
+  },
+  {
+   "q": "gravitational waves binary black hole merger",
+   "kind": "partial",
+   "expect": [
+    "gw"
+   ]
+  },
+  {
+   "q": "role of exact exchange",
+   "kind": "partial",
+   "expect": [
+    "b3lyp"
+   ]
+  },
+  {
+   "q": "false discovery rate multiple testing",
+   "kind": "partial",
+   "expect": [
+    "fdr"
+   ]
+  },
+  {
+   "q": "mathematical theory of communication",
+   "kind": "partial",
+   "expect": [
+    "shannon"
+   ]
+  },
+  {
+   "q": "vaswani 2017",
+   "kind": "author_year",
+   "expect": [
+    "aiayn"
+   ]
+  },
+  {
+   "q": "kingma ba 2015",
+   "kind": "author_year",
+   "expect": [
+    "adam"
+   ]
+  },
+  {
+   "q": "goodfellow 2014",
+   "kind": "author_year",
+   "expect": [
+    "gan"
+   ]
+  },
+  {
+   "q": "hochreiter 1997",
+   "kind": "author_year",
+   "expect": [
+    "lstm"
+   ]
+  },
+  {
+   "q": "jumper 2021",
+   "kind": "author_year",
+   "expect": [
+    "alphafold"
+   ]
+  },
+  {
+   "q": "novoselov 2004",
+   "kind": "author_year",
+   "expect": [
+    "graphene"
+   ]
+  },
+  {
+   "q": "kahneman tversky 1979",
+   "kind": "author_year",
+   "expect": [
+    "prospect"
+   ]
+  },
+  {
+   "q": "benjamini hochberg 1995",
+   "kind": "author_year",
+   "expect": [
+    "fdr"
+   ]
+  },
+  {
+   "q": "tibshirani 1996",
+   "kind": "author_year",
+   "expect": [
+    "lasso"
+   ]
+  },
+  {
+   "q": "braun clarke 2006",
+   "kind": "author_year",
+   "expect": [
+    "thematic"
+   ]
+  },
+  {
+   "q": "breiman 2001",
+   "kind": "author_year",
+   "expect": [
+    "rf"
+   ]
+  },
+  {
+   "q": "lowry 1951",
+   "kind": "author_year",
+   "expect": [
+    "lowry"
+   ]
+  },
+  {
+   "q": "vaswani attention",
+   "kind": "author_word",
+   "expect": [
+    "aiayn"
+   ]
+  },
+  {
+   "q": "devlin bert",
+   "kind": "author_word",
+   "expect": [
+    "bert"
+   ]
+  },
+  {
+   "q": "ronneberger segmentation",
+   "kind": "author_word",
+   "expect": [
+    "unet"
+   ]
+  },
+  {
+   "q": "hardin commons",
+   "kind": "author_word",
+   "expect": [
+    "commons"
+   ]
+  },
+  {
+   "q": "ajzen planned behavior",
+   "kind": "author_word",
+   "expect": [
+    "tpb"
+   ]
+  },
+  {
+   "q": "yamanaka pluripotent",
+   "kind": "author_word",
+   "expect": [
+    "ipsc"
+   ]
+  },
+  {
+   "q": "jinek crispr",
+   "kind": "author_word",
+   "expect": [
+    "crispr"
+   ]
+  },
+  {
+   "q": "lander human genome",
+   "kind": "author_word",
+   "expect": [
+    "genome"
+   ]
+  },
+  {
+   "q": "abbott gravitational waves",
+   "kind": "author_word",
+   "expect": [
+    "gw"
+   ]
+  },
+  {
+   "q": "becke exact exchange",
+   "kind": "author_word",
+   "expect": [
+    "b3lyp"
+   ]
+  },
+  {
+   "q": "mikolov word representations",
+   "kind": "author_word",
+   "expect": [
+    "word2vec"
+   ]
+  },
+  {
+   "q": "silver go tree search",
+   "kind": "author_word",
+   "expect": [
+    "alphago"
+   ]
+  },
+  {
+   "q": "BERT",
+   "kind": "abbreviation",
+   "expect": [
+    "bert"
+   ]
+  },
+  {
+   "q": "ResNet",
+   "kind": "abbreviation",
+   "expect": [
+    "resnet"
+   ]
+  },
+  {
+   "q": "YOLO",
+   "kind": "abbreviation",
+   "expect": [
+    "yolo"
+   ]
+  },
+  {
+   "q": "GPT-3",
+   "kind": "abbreviation",
+   "expect": [
+    "gpt3"
+   ]
+  },
+  {
+   "q": "U-Net",
+   "kind": "abbreviation",
+   "expect": [
+    "unet"
+   ]
+  },
+  {
+   "q": "LSTM",
+   "kind": "abbreviation",
+   "expect": [
+    "lstm"
+   ]
+  },
+  {
+   "q": "AlphaFold",
+   "kind": "abbreviation",
+   "expect": [
+    "alphafold"
+   ]
+  },
+  {
+   "q": "word2vec",
+   "kind": "abbreviation",
+   "expect": [
+    "word2vec"
+   ]
+  },
+  {
+   "q": "adam optimizer",
+   "kind": "abbreviation",
+   "expect": [
+    "adam"
+   ]
+  },
+  {
+   "q": "B3LYP",
+   "kind": "abbreviation",
+   "expect": [
+    "b3lyp"
+   ]
+  },
+  {
+   "q": "PBE functional",
+   "kind": "abbreviation",
+   "expect": [
+    "pbe"
+   ]
+  },
+  {
+   "q": "scikit-learn",
+   "kind": "abbreviation",
+   "expect": [
+    "sklearn"
+   ]
+  },
+  {
+   "q": "1706.03762",
+   "kind": "identifier",
+   "expect": [
+    "aiayn"
+   ]
+  },
+  {
+   "q": "arXiv:1810.04805v2",
+   "kind": "identifier",
+   "expect": [
+    "bert"
+   ]
+  },
+  {
+   "q": "https://arxiv.org/abs/1512.03385v1",
+   "kind": "identifier",
+   "expect": [
+    "resnet"
+   ]
+  },
+  {
+   "q": "10.1038/s41586-021-03819-2",
+   "kind": "identifier",
+   "expect": [
+    "alphafold"
+   ]
+  },
+  {
+   "q": "https://doi.org/10.1126/science.1225829",
+   "kind": "identifier",
+   "expect": [
+    "crispr"
+   ]
+  },
+  {
+   "q": "10.48550/arXiv.2005.14165",
+   "kind": "identifier",
+   "expect": [
+    "gpt3"
+   ]
+  },
+  {
+   "q": "DOI:10.1103/PHYSREVLETT.116.061102",
+   "kind": "identifier",
+   "expect": [
+    "gw"
+   ]
+  },
+  {
+   "q": "doi:10.1016/j.cell.2006.07.024",
+   "kind": "identifier",
+   "expect": [
+    "ipsc"
+   ]
+  },
+  {
+   "q": "pmid:32109013",
+   "kind": "identifier",
+   "expect": [
+    "covid"
+   ]
+  },
+  {
+   "q": "1406.2661",
+   "kind": "identifier",
+   "expect": [
+    "gan"
+   ]
+  },
+  {
+   "q": "Zur Elektrodynamik bewegter Körper",
+   "kind": "german_title",
+   "expect": [
+    "einstein"
+   ]
+  },
+  {
+   "q": "zur elektrodynamik bewegter korper",
+   "kind": "german_title",
+   "expect": [
+    "einstein"
+   ]
+  },
+  {
+   "q": "graph neural networks",
+   "kind": "topic_short",
+   "flow": "topic"
+  },
+  {
+   "q": "microplastics ocean",
+   "kind": "topic_short",
+   "flow": "topic"
+  },
+  {
+   "q": "soil carbon sequestration",
+   "kind": "topic_short",
+   "flow": "topic"
+  },
+  {
+   "q": "quantum error correction",
+   "kind": "topic_short",
+   "flow": "topic"
+  },
+  {
+   "q": "gut microbiome depression",
+   "kind": "topic_short",
+   "flow": "topic"
+  },
+  {
+   "q": "perovskite solar cells stability",
+   "kind": "topic_short",
+   "flow": "topic"
+  },
+  {
+   "q": "federated learning privacy",
+   "kind": "topic_short",
+   "flow": "topic"
+  },
+  {
+   "q": "minimum wage employment",
+   "kind": "topic_short",
+   "flow": "topic"
+  },
+  {
+   "q": "antibiotic resistance wastewater",
+   "kind": "topic_short",
+   "flow": "topic"
+  },
+  {
+   "q": "CRISPR off-target effects",
+   "kind": "topic_short",
+   "flow": "topic"
+  },
+  {
+   "q": "sleep deprivation memory",
+   "kind": "topic_short",
+   "flow": "topic"
+  },
+  {
+   "q": "urban heat island",
+   "kind": "topic_short",
+   "flow": "topic"
+  },
+  {
+   "q": "dark matter detection",
+   "kind": "topic_short",
+   "flow": "topic"
+  },
+  {
+   "q": "bilingual children language acquisition",
+   "kind": "topic_short",
+   "flow": "topic"
+  },
+  {
+   "q": "how does sleep affect memory consolidation",
+   "kind": "topic_question",
+   "flow": "topic"
+  },
+  {
+   "q": "what causes antibiotic resistance in hospitals",
+   "kind": "topic_question",
+   "flow": "topic"
+  },
+  {
+   "q": "does remote work affect productivity",
+   "kind": "topic_question",
+   "flow": "topic"
+  },
+  {
+   "q": "how do transformers handle long context",
+   "kind": "topic_question",
+   "flow": "topic"
+  },
+  {
+   "q": "what is the effect of minimum wage on employment",
+   "kind": "topic_question",
+   "flow": "topic"
+  },
+  {
+   "q": "which biomarkers predict alzheimer's disease early",
+   "kind": "topic_question",
+   "flow": "topic"
+  },
+  {
+   "q": "how does deforestation affect rainfall in the amazon",
+   "kind": "topic_question",
+   "flow": "topic"
+  },
+  {
+   "q": "can large language models reason about mathematics",
+   "kind": "topic_question",
+   "flow": "topic"
+  },
+  {
+   "q": "what are the health effects of intermittent fasting",
+   "kind": "topic_question",
+   "flow": "topic"
+  },
+  {
+   "q": "how do vaccines induce long-term immunity",
+   "kind": "topic_question",
+   "flow": "topic"
+  },
+  {
+   "q": "Auswirkungen des Klimawandels auf die Landwirtschaft",
+   "kind": "topic_german",
+   "flow": "topic"
+  },
+  {
+   "q": "maschinelles Lernen in der Medizin",
+   "kind": "topic_german",
+   "flow": "topic"
+  },
+  {
+   "q": "Wie wirkt sich Social Media auf die psychische Gesundheit von Jugendlichen aus?",
+   "kind": "topic_german",
+   "flow": "topic"
+  },
+  {
+   "q": "Energiewende Speicher",
+   "kind": "topic_german",
+   "flow": "topic"
+  },
+  {
+   "q": "Bodenerosion",
+   "kind": "topic_german",
+   "flow": "topic"
+  },
+  {
+   "q": "Mikroplastik im Meer",
+   "kind": "topic_german",
+   "flow": "topic"
+  },
+  {
+   "q": "the of and",
+   "kind": "odd"
+  },
+  {
+   "q": "🙂",
+   "kind": "odd"
+  },
+  {
+   "q": "???",
+   "kind": "odd"
+  },
+  {
+   "q": "a",
+   "kind": "odd"
+  },
+  {
+   "q": "' OR 1=1 --",
+   "kind": "odd"
+  },
+  {
+   "q": "Schrödinger equation",
+   "kind": "odd"
+  },
+  {
+   "q": "e-cigarette",
+   "kind": "odd"
+  },
+  {
+   "q": "\"vitamin a deficiency\"",
+   "kind": "odd"
+  },
+  {
+   "q": "c++ templates",
+   "kind": "odd"
+  },
+  {
+   "q": "α-synuclein aggregation",
+   "kind": "odd"
+  },
+  {
+   "q": "data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data data",
+   "kind": "odd",
+   "status": 400
+  },
+  {
+   "q": "graph neural networks",
+   "kind": "topic_paper"
+  },
+  {
+   "q": "microplastics ocean",
+   "kind": "topic_paper"
+  },
+  {
+   "q": "soil carbon sequestration",
+   "kind": "topic_paper"
+  },
+  {
+   "q": "quantum error correction",
+   "kind": "topic_paper"
+  },
+  {
+   "q": "gut microbiome depression",
+   "kind": "topic_paper"
+  },
+  {
+   "q": "perovskite solar cells stability",
+   "kind": "topic_paper"
+  },
+  {
+   "q": "federated learning privacy",
+   "kind": "topic_paper"
+  },
+  {
+   "q": "minimum wage employment",
+   "kind": "topic_paper"
+  },
+  {
+   "q": "antibiotic resistance wastewater",
+   "kind": "topic_paper"
+  },
+  {
+   "q": "CRISPR off-target effects",
+   "kind": "topic_paper"
+  },
+  {
+   "q": "sleep deprivation memory",
+   "kind": "topic_paper"
+  },
+  {
+   "q": "urban heat island",
+   "kind": "topic_paper"
+  },
+  {
+   "q": "dark matter detection",
+   "kind": "topic_paper"
+  },
+  {
+   "q": "bilingual children language acquisition",
+   "kind": "topic_paper"
+  },
+  {
+   "q": "how does sleep affect memory consolidation",
+   "kind": "topic_paper"
+  },
+  {
+   "q": "what causes antibiotic resistance in hospitals",
+   "kind": "topic_paper"
+  },
+  {
+   "q": "does remote work affect productivity",
+   "kind": "topic_paper"
+  },
+  {
+   "q": "how do transformers handle long context",
+   "kind": "topic_paper"
+  },
+  {
+   "q": "what is the effect of minimum wage on employment",
+   "kind": "topic_paper"
+  },
+  {
+   "q": "which biomarkers predict alzheimer's disease early",
+   "kind": "topic_paper"
+  },
+  {
+   "q": "Correlative Analysis Between Serum Anti-mullerian Hormone Concentration and LH:FSH Ratio as Women's Age Advances: A Hospital-based Study",
+   "kind": "title",
+   "expect": [
+    "o164798534"
+   ]
+  },
+  {
+   "q": "correlative analysis between serum anti-mullerian hormone cocnentration and lh:fsh ratio as women's age advances: a hospital-based study",
+   "kind": "typo",
+   "expect": [
+    "o164798534"
+   ]
+  },
+  {
+   "q": "analysis between serum anti mullerian",
+   "kind": "partial",
+   "expect": [
+    "o164798534"
+   ]
+  },
+  {
+   "q": "mallick 2019",
+   "kind": "author_year",
+   "expect": [
+    "o164798534"
+   ]
+  },
+  {
+   "q": "mallick concentration",
+   "kind": "author_word",
+   "expect": [
+    "o164798534"
+   ]
+  },
+  {
+   "q": "Peelable Coating to Protect New Construction Coating Systems",
+   "kind": "title",
+   "expect": [
+    "o136828376"
+   ]
+  },
+  {
+   "q": "peelable coating to protect new cosntruction coating systems",
+   "kind": "typo",
+   "expect": [
+    "o136828376"
+   ]
+  },
+  {
+   "q": "coating protect new construction coating",
+   "kind": "partial",
+   "expect": [
+    "o136828376"
+   ]
+  },
+  {
+   "q": "wilds 2006",
+   "kind": "author_year",
+   "expect": [
+    "o136828376"
+   ]
+  },
+  {
+   "q": "wilds construction",
+   "kind": "author_word",
+   "expect": [
+    "o136828376"
+   ]
+  },
+  {
+   "q": "Fobia social e a autopercepção do desempenho de estudantes de medicina submetidos à metodologia ativa em Sergipe",
+   "kind": "title",
+   "expect": [
+    "o219039275"
+   ]
+  },
+  {
+   "q": "fobia social e a auotpercepção do desempenho de estudantes de medicina submetidos à metodologia ativa em sergipe",
+   "kind": "typo",
+   "expect": [
+    "o219039275"
+   ]
+  },
+  {
+   "q": "social e autopercepção do desempenho",
+   "kind": "partial",
+   "expect": [
+    "o219039275"
+   ]
+  },
+  {
+   "q": "silveira 2020",
+   "kind": "author_year",
+   "expect": [
+    "o219039275"
+   ]
+  },
+  {
+   "q": "silveira autopercepção",
+   "kind": "author_word",
+   "expect": [
+    "o219039275"
+   ]
+  },
+  {
+   "q": "The Significance and Value of Labor",
+   "kind": "title",
+   "expect": [
+    "o108574154"
+   ]
+  },
+  {
+   "q": "the singificance and value of labor",
+   "kind": "typo",
+   "expect": [
+    "o108574154"
+   ]
+  },
+  {
+   "q": "russell 1999",
+   "kind": "author_year",
+   "expect": [
+    "o108574154"
+   ]
+  },
+  {
+   "q": "russell significance",
+   "kind": "author_word",
+   "expect": [
+    "o108574154"
+   ]
+  },
+  {
+   "q": "Human Personality: SYLLABUSES",
+   "kind": "title",
+   "expect": [
+    "o147361433"
+   ]
+  },
+  {
+   "q": "human pesronality: syllabuses",
+   "kind": "typo",
+   "expect": [
+    "o147361433"
+   ]
+  },
+  {
+   "q": "myers 2011",
+   "kind": "author_year",
+   "expect": [
+    "o147361433"
+   ]
+  },
+  {
+   "q": "myers personality",
+   "kind": "author_word",
+   "expect": [
+    "o147361433"
+   ]
+  },
+  {
+   "q": "Thangkas: The Other Dimension",
+   "kind": "title",
+   "expect": [
+    "o244141655"
+   ]
+  },
+  {
+   "q": "thangkas: the other diemnsion",
+   "kind": "typo",
+   "expect": [
+    "o244141655"
+   ]
+  },
+  {
+   "q": "ernst 2021",
+   "kind": "author_year",
+   "expect": [
+    "o244141655"
+   ]
+  },
+  {
+   "q": "ernst dimension",
+   "kind": "author_word",
+   "expect": [
+    "o244141655"
+   ]
+  },
+  {
+   "q": "Intelligent Heart Rate Extraction Method Based on Millimeter Wave Radar",
+   "kind": "title",
+   "expect": [
+    "o264565527"
+   ]
+  },
+  {
+   "q": "inetlligent heart rate extraction method based on millimeter wave radar",
+   "kind": "typo",
+   "expect": [
+    "o264565527"
+   ]
+  },
+  {
+   "q": "heart rate extraction method based",
+   "kind": "partial",
+   "expect": [
+    "o264565527"
+   ]
+  },
+  {
+   "q": "feng 2023",
+   "kind": "author_year",
+   "expect": [
+    "o264565527"
+   ]
+  },
+  {
+   "q": "feng intelligent",
+   "kind": "author_word",
+   "expect": [
+    "o264565527"
+   ]
+  },
+  {
+   "q": "MD-Informed Tri-Dexel Simulation and Force Calibration for Micro/Nano Cutting Process Control",
+   "kind": "title",
+   "expect": [
+    "o292045321"
+   ]
+  },
+  {
+   "q": "md-informed tri-dexel simulation and force cailbration for micro/nano cutting process control",
+   "kind": "typo",
+   "expect": [
+    "o292045321"
+   ]
+  },
+  {
+   "q": "informed tri dexel simulation force",
+   "kind": "partial",
+   "expect": [
+    "o292045321"
+   ]
+  },
+  {
+   "q": "wu 2026",
+   "kind": "author_year",
+   "expect": [
+    "o292045321"
+   ]
+  },
+  {
+   "q": "wu calibration",
+   "kind": "author_word",
+   "expect": [
+    "o292045321"
+   ]
+  },
+  {
+   "q": "From Vedas to Virtual Reality: A Conceptual Framework for the Evolution of Indian Knowledge Systems",
+   "kind": "title",
+   "expect": [
+    "o276385955"
+   ]
+  },
+  {
+   "q": "from vedas to virtual reality: a cocneptual framework for the evolution of indian knowledge systems",
+   "kind": "typo",
+   "expect": [
+    "o276385955"
+   ]
+  },
+  {
+   "q": "vedas virtual reality conceptual framework",
+   "kind": "partial",
+   "expect": [
+    "o276385955"
+   ]
+  },
+  {
+   "q": "shrimali 2025",
+   "kind": "author_year",
+   "expect": [
+    "o276385955"
+   ]
+  },
+  {
+   "q": "shrimali conceptual",
+   "kind": "author_word",
+   "expect": [
+    "o276385955"
+   ]
+  },
+  {
+   "q": "Phase transitions of lipid bilayers. I. Density of states calculation",
+   "kind": "title",
+   "expect": [
+    "o95825232"
+   ]
+  },
+  {
+   "q": "phase trnasitions of lipid bilayers. i. density of states calculation",
+   "kind": "typo",
+   "expect": [
+    "o95825232"
+   ]
+  },
+  {
+   "q": "transitions lipid bilayers i density",
+   "kind": "partial",
+   "expect": [
+    "o95825232"
+   ]
+  },
+  {
+   "q": "tevlin 1987",
+   "kind": "author_year",
+   "expect": [
+    "o95825232"
+   ]
+  },
+  {
+   "q": "tevlin transitions",
+   "kind": "author_word",
+   "expect": [
+    "o95825232"
+   ]
+  },
+  {
+   "q": "Have we finally found the ideal nucleic acid carrier with lipo-xenopeptides?",
+   "kind": "title",
+   "expect": [
+    "o282746463"
+   ]
+  },
+  {
+   "q": "have we finally found the ideal nucleic acid carrier with lipo-xeonpeptides?",
+   "kind": "typo",
+   "expect": [
+    "o282746463"
+   ]
+  },
+  {
+   "q": "we finally found ideal nucleic",
+   "kind": "partial",
+   "expect": [
+    "o282746463"
+   ]
+  },
+  {
+   "q": "wagner 2025",
+   "kind": "author_year",
+   "expect": [
+    "o282746463"
+   ]
+  },
+  {
+   "q": "wagner xenopeptides",
+   "kind": "author_word",
+   "expect": [
+    "o282746463"
+   ]
+  },
+  {
+   "q": "O 31º PANORAMA DA ARTE BRASILEIRA COMO MONTAGEM EM WARBURG",
+   "kind": "title",
+   "expect": [
+    "o194411662"
+   ]
+  },
+  {
+   "q": "o 31º panorama da arte brsaileira como montagem em warburg",
+   "kind": "typo",
+   "expect": [
+    "o194411662"
+   ]
+  },
+  {
+   "q": "31º panorama da arte brasileira",
+   "kind": "partial",
+   "expect": [
+    "o194411662"
+   ]
+  },
+  {
+   "q": "barreto 2013",
+   "kind": "author_year",
+   "expect": [
+    "o194411662"
+   ]
+  },
+  {
+   "q": "barreto brasileira",
+   "kind": "author_word",
+   "expect": [
+    "o194411662"
+   ]
+  },
+  {
+   "q": "Sensing and control interface for precise gap control",
+   "kind": "title",
+   "expect": [
+    "o115509581"
+   ]
+  },
+  {
+   "q": "sensing and control inetrface for precise gap control",
+   "kind": "typo",
+   "expect": [
+    "o115509581"
+   ]
+  },
+  {
+   "q": "control interface precise gap control",
+   "kind": "partial",
+   "expect": [
+    "o115509581"
+   ]
+  },
+  {
+   "q": "andonian 2017",
+   "kind": "author_year",
+   "expect": [
+    "o115509581"
+   ]
+  },
+  {
+   "q": "andonian interface",
+   "kind": "author_word",
+   "expect": [
+    "o115509581"
+   ]
+  },
+  {
+   "q": "Powder processing and tensile properties of SiC whisker reinforced Al composites.",
+   "kind": "title",
+   "expect": [
+    "o139002704"
+   ]
+  },
+  {
+   "q": "powder prcoessing and tensile properties of sic whisker reinforced al composites.",
+   "kind": "typo",
+   "expect": [
+    "o139002704"
+   ]
+  },
+  {
+   "q": "processing tensile properties sic whisker",
+   "kind": "partial",
+   "expect": [
+    "o139002704"
+   ]
+  },
+  {
+   "q": "fukaura 1991",
+   "kind": "author_year",
+   "expect": [
+    "o139002704"
+   ]
+  },
+  {
+   "q": "fukaura processing",
+   "kind": "author_word",
+   "expect": [
+    "o139002704"
+   ]
+  },
+  {
+   "q": "Private Sector Participation and Performance of Urban Water Utilities in the People’s Republic of China",
+   "kind": "title",
+   "expect": [
+    "o167445729"
+   ]
+  },
+  {
+   "q": "private sector patricipation and performance of urban water utilities in the people’s republic of china",
+   "kind": "typo",
+   "expect": [
+    "o167445729"
+   ]
+  },
+  {
+   "q": "sector participation performance urban water",
+   "kind": "partial",
+   "expect": [
+    "o167445729"
+   ]
+  },
+  {
+   "q": "jiang 2010",
+   "kind": "author_year",
+   "expect": [
+    "o167445729"
+   ]
+  },
+  {
+   "q": "jiang participation",
+   "kind": "author_word",
+   "expect": [
+    "o167445729"
+   ]
+  },
+  {
+   "q": "The Association Between Smoker Protection Laws and Smoking, Employment, and Attempting to Quit Smoking",
+   "kind": "title",
+   "expect": [
+    "o285038896"
+   ]
+  },
+  {
+   "q": "the asosciation between smoker protection laws and smoking, employment, and attempting to quit smoking",
+   "kind": "typo",
+   "expect": [
+    "o285038896"
+   ]
+  },
+  {
+   "q": "between smoker protection laws smoking",
+   "kind": "partial",
+   "expect": [
+    "o285038896"
+   ]
+  },
+  {
+   "q": "moges 2026",
+   "kind": "author_year",
+   "expect": [
+    "o285038896"
+   ]
+  },
+  {
+   "q": "moges association",
+   "kind": "author_word",
+   "expect": [
+    "o285038896"
+   ]
+  },
+  {
+   "q": "Thermal effects due to environmental variables in photovoltaic cells",
+   "kind": "title",
+   "expect": [
+    "o44949386"
+   ]
+  },
+  {
+   "q": "thermal effects due to enivronmental variables in photovoltaic cells",
+   "kind": "typo",
+   "expect": [
+    "o44949386"
+   ]
+  },
+  {
+   "q": "effects due environmental variables photovoltaic",
+   "kind": "partial",
+   "expect": [
+    "o44949386"
+   ]
+  },
+  {
+   "q": "muthirayan 2012",
+   "kind": "author_year",
+   "expect": [
+    "o44949386"
+   ]
+  },
+  {
+   "q": "muthirayan environmental",
+   "kind": "author_word",
+   "expect": [
+    "o44949386"
+   ]
+  },
+  {
+   "q": "The United Nations in International History",
+   "kind": "title",
+   "expect": [
+    "o148581502"
+   ]
+  },
+  {
+   "q": "the united nations in inetrnational history",
+   "kind": "typo",
+   "expect": [
+    "o148581502"
+   ]
+  },
+  {
+   "q": "nations international history",
+   "kind": "partial",
+   "expect": [
+    "o148581502"
+   ]
+  },
+  {
+   "q": "harper 2018",
+   "kind": "author_year",
+   "expect": [
+    "o148581502"
+   ]
+  },
+  {
+   "q": "harper international",
+   "kind": "author_word",
+   "expect": [
+    "o148581502"
+   ]
+  },
+  {
+   "q": "Development of the hybrid adaptive method for noise reduction in the bitmap image of the part drawing",
+   "kind": "title",
+   "expect": [
+    "o60937426"
+   ]
+  },
+  {
+   "q": "deevlopment of the hybrid adaptive method for noise reduction in the bitmap image of the part drawing",
+   "kind": "typo",
+   "expect": [
+    "o60937426"
+   ]
+  },
+  {
+   "q": "hybrid adaptive method noise reduction",
+   "kind": "partial",
+   "expect": [
+    "o60937426"
+   ]
+  },
+  {
+   "q": "молчанова 2015",
+   "kind": "author_year",
+   "expect": [
+    "o60937426"
+   ]
+  },
+  {
+   "q": "молчанова development",
+   "kind": "author_word",
+   "expect": [
+    "o60937426"
+   ]
+  },
+  {
+   "q": "Hubungan kadar CA 125 dengan karakteristik klinis Diffuse Large B cell Lymphoma",
+   "kind": "title",
+   "expect": [
+    "o198281309"
+   ]
+  },
+  {
+   "q": "hubungan kadar ca 125 dengan kaarkteristik klinis diffuse large b cell lymphoma",
+   "kind": "typo",
+   "expect": [
+    "o198281309"
+   ]
+  },
+  {
+   "q": "kadar ca 125 dengan karakteristik",
+   "kind": "partial",
+   "expect": [
+    "o198281309"
+   ]
+  },
+  {
+   "q": "permana 2019",
+   "kind": "author_year",
+   "expect": [
+    "o198281309"
+   ]
+  },
+  {
+   "q": "permana karakteristik",
+   "kind": "author_word",
+   "expect": [
+    "o198281309"
+   ]
+  },
+  {
+   "q": "Role of Sulphate Decomposition in the Emission and Control of Hydrogen Sulphide from Autocatalysts",
+   "kind": "title",
+   "expect": [
+    "o91568986"
+   ]
+  },
+  {
+   "q": "role of sulphate deocmposition in the emission and control of hydrogen sulphide from autocatalysts",
+   "kind": "typo",
+   "expect": [
+    "o91568986"
+   ]
+  },
+  {
+   "q": "sulphate decomposition emission control hydrogen",
+   "kind": "partial",
+   "expect": [
+    "o91568986"
+   ]
+  },
+  {
+   "q": "diwell 1991",
+   "kind": "author_year",
+   "expect": [
+    "o91568986"
+   ]
+  },
+  {
+   "q": "diwell decomposition",
+   "kind": "author_word",
+   "expect": [
+    "o91568986"
+   ]
+  },
+  {
+   "q": "Quasiparticle lifetime in a two-dimensional electron system in the limit of low temperature and excitation energy.",
+   "kind": "title",
+   "expect": [
+    "o42592759"
+   ]
+  },
+  {
+   "q": "qusaiparticle lifetime in a two-dimensional electron system in the limit of low temperature and excitation energy.",
+   "kind": "typo",
+   "expect": [
+    "o42592759"
+   ]
+  },
+  {
+   "q": "lifetime two dimensional electron system",
+   "kind": "partial",
+   "expect": [
+    "o42592759"
+   ]
+  },
+  {
+   "q": "menashe 1996",
+   "kind": "author_year",
+   "expect": [
+    "o42592759"
+   ]
+  },
+  {
+   "q": "menashe quasiparticle",
+   "kind": "author_word",
+   "expect": [
+    "o42592759"
+   ]
+  },
+  {
+   "q": "Treatment of Labral Calcification in the Setting of Femoroacetabular Impingement Syndrome with Arthroscopic Calcification Excision, Labral Repair and Osteoplasty Improves Outcomes.",
+   "kind": "title",
+   "expect": [
+    "o226206477"
+   ]
+  },
+  {
+   "q": "treatment of labral calcification in the setting of feomroacetabular impingement syndrome with arthroscopic calcification excision, labral repair and osteoplasty improves outcomes.",
+   "kind": "typo",
+   "expect": [
+    "o226206477"
+   ]
+  },
+  {
+   "q": "labral calcification setting femoroacetabular impingement",
+   "kind": "partial",
+   "expect": [
+    "o226206477"
+   ]
+  },
+  {
+   "q": "soriano 2020",
+   "kind": "author_year",
+   "expect": [
+    "o226206477"
+   ]
+  },
+  {
+   "q": "soriano femoroacetabular",
+   "kind": "author_word",
+   "expect": [
+    "o226206477"
+   ]
+  },
+  {
+   "q": "Agricultural Marketing Institutions: A Response to Quality Disputes",
+   "kind": "title",
+   "expect": [
+    "o153789550"
+   ]
+  },
+  {
+   "q": "agircultural marketing institutions: a response to quality disputes",
+   "kind": "typo",
+   "expect": [
+    "o153789550"
+   ]
+  },
+  {
+   "q": "marketing institutions response quality disputes",
+   "kind": "partial",
+   "expect": [
+    "o153789550"
+   ]
+  },
+  {
+   "q": "dimitri 2003",
+   "kind": "author_year",
+   "expect": [
+    "o153789550"
+   ]
+  },
+  {
+   "q": "dimitri agricultural",
+   "kind": "author_word",
+   "expect": [
+    "o153789550"
+   ]
+  },
+  {
+   "q": "Substance problems: the future of specialist services.",
+   "kind": "title",
+   "expect": [
+    "o28713114"
+   ]
+  },
+  {
+   "q": "substance problems: the future of spceialist services.",
+   "kind": "typo",
+   "expect": [
+    "o28713114"
+   ]
+  },
+  {
+   "q": "problems future specialist services",
+   "kind": "partial",
+   "expect": [
+    "o28713114"
+   ]
+  },
+  {
+   "q": "raistrick 1988",
+   "kind": "author_year",
+   "expect": [
+    "o28713114"
+   ]
+  },
+  {
+   "q": "raistrick specialist",
+   "kind": "author_word",
+   "expect": [
+    "o28713114"
+   ]
+  },
+  {
+   "q": "Magnetic and thermodynamic properties of a simple-well hexagonal spin nanotube",
+   "kind": "title",
+   "expect": [
+    "o125296096"
+   ]
+  },
+  {
+   "q": "magnetic and thremodynamic properties of a simple-well hexagonal spin nanotube",
+   "kind": "typo",
+   "expect": [
+    "o125296096"
+   ]
+  },
+  {
+   "q": "thermodynamic properties simple well hexagonal",
+   "kind": "partial",
+   "expect": [
+    "o125296096"
+   ]
+  },
+  {
+   "q": "elmaddahi 2017",
+   "kind": "author_year",
+   "expect": [
+    "o125296096"
+   ]
+  },
+  {
+   "q": "elmaddahi thermodynamic",
+   "kind": "author_word",
+   "expect": [
+    "o125296096"
+   ]
+  },
+  {
+   "q": "A Comparison of Plant Temperatures as Measured by Thermal Imaging and Infrared Thermometry: Thermal Imaging and IR Thermometry",
+   "kind": "title",
+   "expect": [
+    "o264659687"
+   ]
+  },
+  {
+   "q": "a comparison of plant tepmeratures as measured by thermal imaging and infrared thermometry: thermal imaging and ir thermometry",
+   "kind": "typo",
+   "expect": [
+    "o264659687"
+   ]
+  },
+  {
+   "q": "plant temperatures measured thermal imaging",
+   "kind": "partial",
+   "expect": [
+    "o264659687"
+   ]
+  },
+  {
+   "q": "hackl 2012",
+   "kind": "author_year",
+   "expect": [
+    "o264659687"
+   ]
+  },
+  {
+   "q": "hackl temperatures",
+   "kind": "author_word",
+   "expect": [
+    "o264659687"
+   ]
+  },
+  {
+   "q": "Allylic oxidation of olefins by mercuric acetate",
+   "kind": "title",
+   "expect": [
+    "o93038002"
+   ]
+  },
+  {
+   "q": "allylic oxdiation of olefins by mercuric acetate",
+   "kind": "typo",
+   "expect": [
+    "o93038002"
+   ]
+  },
+  {
+   "q": "oxidation olefins mercuric acetate",
+   "kind": "partial",
+   "expect": [
+    "o93038002"
+   ]
+  },
+  {
+   "q": "rappoport 1972",
+   "kind": "author_year",
+   "expect": [
+    "o93038002"
+   ]
+  },
+  {
+   "q": "rappoport oxidation",
+   "kind": "author_word",
+   "expect": [
+    "o93038002"
+   ]
+  },
+  {
+   "q": "In vitro Selection of Mutants of Pyricularia oryzae Resistant to Fungicides",
+   "kind": "title",
+   "expect": [
+    "o203870557"
+   ]
+  },
+  {
+   "q": "in vitro selection of mutants of pyircularia oryzae resistant to fungicides",
+   "kind": "typo",
+   "expect": [
+    "o203870557"
+   ]
+  },
+  {
+   "q": "selection mutants pyricularia oryzae resistant",
+   "kind": "partial",
+   "expect": [
+    "o203870557"
+   ]
+  },
+  {
+   "q": "katagiri 1978",
+   "kind": "author_year",
+   "expect": [
+    "o203870557"
+   ]
+  },
+  {
+   "q": "katagiri pyricularia",
+   "kind": "author_word",
+   "expect": [
+    "o203870557"
+   ]
+  },
+  {
+   "q": "The Family Methylococcaceae",
+   "kind": "title",
+   "expect": [
+    "o80969837"
+   ]
+  },
+  {
+   "q": "the family mehtylococcaceae",
+   "kind": "typo",
+   "expect": [
+    "o80969837"
+   ]
+  },
+  {
+   "q": "bowman 2014",
+   "kind": "author_year",
+   "expect": [
+    "o80969837"
+   ]
+  },
+  {
+   "q": "bowman methylococcaceae",
+   "kind": "author_word",
+   "expect": [
+    "o80969837"
+   ]
+  },
+  {
+   "q": "New‐variant Creutzfeldt‐Jakob disease",
+   "kind": "title",
+   "expect": [
+    "o14298005"
+   ]
+  },
+  {
+   "q": "new‐variant cruetzfeldt‐jakob disease",
+   "kind": "typo",
+   "expect": [
+    "o14298005"
+   ]
+  },
+  {
+   "q": "variant creutzfeldt jakob disease",
+   "kind": "partial",
+   "expect": [
+    "o14298005"
+   ]
+  },
+  {
+   "q": "ironside 1998",
+   "kind": "author_year",
+   "expect": [
+    "o14298005"
+   ]
+  },
+  {
+   "q": "ironside creutzfeldt",
+   "kind": "author_word",
+   "expect": [
+    "o14298005"
+   ]
+  },
+  {
+   "q": "Effective refractive index of calcium carbonate pigment slurries by a surface-plasmon-resonance sensor",
+   "kind": "title",
+   "expect": [
+    "o95228103"
+   ]
+  },
+  {
+   "q": "effective rerfactive index of calcium carbonate pigment slurries by a surface-plasmon-resonance sensor",
+   "kind": "typo",
+   "expect": [
+    "o95228103"
+   ]
+  },
+  {
+   "q": "refractive index calcium carbonate pigment",
+   "kind": "partial",
+   "expect": [
+    "o95228103"
+   ]
+  },
+  {
+   "q": "jääskeläinen 2002",
+   "kind": "author_year",
+   "expect": [
+    "o95228103"
+   ]
+  },
+  {
+   "q": "jääskeläinen refractive",
+   "kind": "author_word",
+   "expect": [
+    "o95228103"
+   ]
+  },
+  {
+   "q": "Intelligent Fatigue Detection by Using ACS and by Avoiding False Alarms of Fatigue Detection",
+   "kind": "title",
+   "expect": [
+    "o196188961"
+   ]
+  },
+  {
+   "q": "inetlligent fatigue detection by using acs and by avoiding false alarms of fatigue detection",
+   "kind": "typo",
+   "expect": [
+    "o196188961"
+   ]
+  },
+  {
+   "q": "fatigue detection using acs avoiding",
+   "kind": "partial",
+   "expect": [
+    "o196188961"
+   ]
+  },
+  {
+   "q": "swathi 2019",
+   "kind": "author_year",
+   "expect": [
+    "o196188961"
+   ]
+  },
+  {
+   "q": "swathi intelligent",
+   "kind": "author_word",
+   "expect": [
+    "o196188961"
+   ]
+  },
+  {
+   "q": "Optimized Method of Extracting Rice Chloroplast DNA for High-Quality Plastome Resequencing and de Novo Assembly",
+   "kind": "title",
+   "expect": [
+    "o3570668"
+   ]
+  },
+  {
+   "q": "optimized method of extracting rice chloroplast dna for high-quality plastome reesquencing and de novo assembly",
+   "kind": "typo",
+   "expect": [
+    "o3570668"
+   ]
+  },
+  {
+   "q": "method extracting rice chloroplast dna",
+   "kind": "partial",
+   "expect": [
+    "o3570668"
+   ]
+  },
+  {
+   "q": "takamatsu 2018",
+   "kind": "author_year",
+   "expect": [
+    "o3570668"
+   ]
+  },
+  {
+   "q": "takamatsu resequencing",
+   "kind": "author_word",
+   "expect": [
+    "o3570668"
+   ]
+  },
+  {
+   "q": "Building a Terminology Network for Search: The KoMoHe Project",
+   "kind": "title",
+   "expect": [
+    "o1089652"
+   ]
+  },
+  {
+   "q": "building a temrinology network for search: the komohe project",
+   "kind": "typo",
+   "expect": [
+    "o1089652"
+   ]
+  },
+  {
+   "q": "terminology network search komohe project",
+   "kind": "partial",
+   "expect": [
+    "o1089652"
+   ]
+  },
+  {
+   "q": "mayr 2008",
+   "kind": "author_year",
+   "expect": [
+    "o1089652"
+   ]
+  },
+  {
+   "q": "mayr terminology",
+   "kind": "author_word",
+   "expect": [
+    "o1089652"
+   ]
+  },
+  {
+   "q": "Psychosocial work characteristics predict cardiovascular disease risk factors and health functioning in rural women: the Wisconsin Rural Women's Health Study.",
+   "kind": "title",
+   "expect": [
+    "o45015113"
+   ]
+  },
+  {
+   "q": "psychosocial work chraacteristics predict cardiovascular disease risk factors and health functioning in rural women: the wisconsin rural women's health study.",
+   "kind": "typo",
+   "expect": [
+    "o45015113"
+   ]
+  },
+  {
+   "q": "work characteristics predict cardiovascular disease",
+   "kind": "partial",
+   "expect": [
+    "o45015113"
+   ]
+  },
+  {
+   "q": "chikani 2005",
+   "kind": "author_year",
+   "expect": [
+    "o45015113"
+   ]
+  },
+  {
+   "q": "chikani characteristics",
+   "kind": "author_word",
+   "expect": [
+    "o45015113"
+   ]
+  },
+  {
+   "q": "Firing on half-cylinders.",
+   "kind": "title",
+   "expect": [
+    "o123357832"
+   ]
+  },
+  {
+   "q": "firing on half-cyilnders.",
+   "kind": "typo",
+   "expect": [
+    "o123357832"
+   ]
+  },
+  {
+   "q": "ashley 2004",
+   "kind": "author_year",
+   "expect": [
+    "o123357832"
+   ]
+  },
+  {
+   "q": "ashley cylinders",
+   "kind": "author_word",
+   "expect": [
+    "o123357832"
+   ]
+  },
+  {
+   "q": "Rule-ATT&CK Mapper (RAM): Mapping SIEM Rules to TTPs Using LLMs",
+   "kind": "title",
+   "expect": [
+    "o276107434"
+   ]
+  },
+  {
+   "q": "att ck mapper ram mapping",
+   "kind": "partial",
+   "expect": [
+    "o276107434"
+   ]
+  },
+  {
+   "q": "wudali 2025",
+   "kind": "author_year",
+   "expect": [
+    "o276107434"
+   ]
+  },
+  {
+   "q": "wudali mapping",
+   "kind": "author_word",
+   "expect": [
+    "o276107434"
+   ]
+  },
+  {
+   "q": "Virulence genes of poxviruses and reoviruses.",
+   "kind": "title",
+   "expect": [
+    "o34006351"
+   ]
+  },
+  {
+   "q": "virulence genes of povxiruses and reoviruses.",
+   "kind": "typo",
+   "expect": [
+    "o34006351"
+   ]
+  },
+  {
+   "q": "genes poxviruses reoviruses",
+   "kind": "partial",
+   "expect": [
+    "o34006351"
+   ]
+  },
+  {
+   "q": "joklik 1988",
+   "kind": "author_year",
+   "expect": [
+    "o34006351"
+   ]
+  },
+  {
+   "q": "joklik poxviruses",
+   "kind": "author_word",
+   "expect": [
+    "o34006351"
+   ]
+  },
+  {
+   "q": "Residual stress relief strategy in thick weldments via local induction heat treatment: simulation and neutron diffraction experiment",
+   "kind": "title",
+   "expect": [
+    "o269631675"
+   ]
+  },
+  {
+   "q": "stress relief strategy thick weldments",
+   "kind": "partial",
+   "expect": [
+    "o269631675"
+   ]
+  },
+  {
+   "q": "wu 2024",
+   "kind": "author_year",
+   "expect": [
+    "o269631675"
+   ]
+  },
+  {
+   "q": "wu diffraction",
+   "kind": "author_word",
+   "expect": [
+    "o269631675"
+   ]
+  },
+  {
+   "q": "On the Efficiency of Polynomial Time Approximation Schemes",
+   "kind": "title",
+   "expect": [
+    "o1663886"
+   ]
+  },
+  {
+   "q": "on the efficiency of polynomial time aprpoximation schemes",
+   "kind": "typo",
+   "expect": [
+    "o1663886"
+   ]
+  },
+  {
+   "q": "polynomial time approximation schemes",
+   "kind": "partial",
+   "expect": [
+    "o1663886"
+   ]
+  },
+  {
+   "q": "cesati 1997",
+   "kind": "author_year",
+   "expect": [
+    "o1663886"
+   ]
+  },
+  {
+   "q": "cesati approximation",
+   "kind": "author_word",
+   "expect": [
+    "o1663886"
+   ]
+  },
+  {
+   "q": "The Political Economy of New Labour: Labouring Under False Pretences?",
+   "kind": "title",
+   "expect": [
+    "o58925768"
+   ]
+  },
+  {
+   "q": "the poiltical economy of new labour: labouring under false pretences?",
+   "kind": "typo",
+   "expect": [
+    "o58925768"
+   ]
+  },
+  {
+   "q": "economy new labour labouring under",
+   "kind": "partial",
+   "expect": [
+    "o58925768"
+   ]
+  },
+  {
+   "q": "hay 2002",
+   "kind": "author_year",
+   "expect": [
+    "o58925768"
+   ]
+  },
+  {
+   "q": "hay political",
+   "kind": "author_word",
+   "expect": [
+    "o58925768"
+   ]
+  },
+  {
+   "q": "A bibliometric analysis on the research trends of climate change effects on economic vulnerability",
+   "kind": "title",
+   "expect": [
+    "o247975290"
+   ]
+  },
+  {
+   "q": "a bibliometric analysis on the research trends of climate change effects on economic vunlerability",
+   "kind": "typo",
+   "expect": [
+    "o247975290"
+   ]
+  },
+  {
+   "q": "analysis research trends climate change",
+   "kind": "partial",
+   "expect": [
+    "o247975290"
+   ]
+  },
+  {
+   "q": "islam 2022",
+   "kind": "author_year",
+   "expect": [
+    "o247975290"
+   ]
+  },
+  {
+   "q": "islam vulnerability",
+   "kind": "author_word",
+   "expect": [
+    "o247975290"
+   ]
+  },
+  {
+   "q": "Heterogeneous Suzuki Cross‐Coupling Reaction Catalyzed by Magnetically Recyclable Nanocatalyst.",
+   "kind": "title",
+   "expect": [
+    "o94431240"
+   ]
+  },
+  {
+   "q": "heetrogeneous suzuki cross‐coupling reaction catalyzed by magnetically recyclable nanocatalyst.",
+   "kind": "typo",
+   "expect": [
+    "o94431240"
+   ]
+  },
+  {
+   "q": "suzuki cross coupling reaction catalyzed",
+   "kind": "partial",
+   "expect": [
+    "o94431240"
+   ]
+  },
+  {
+   "q": "choi 2013",
+   "kind": "author_year",
+   "expect": [
+    "o94431240"
+   ]
+  },
+  {
+   "q": "choi heterogeneous",
+   "kind": "author_word",
+   "expect": [
+    "o94431240"
+   ]
+  },
+  {
+   "q": "Depolarization-induced slow calcium transients activate early genes in skeletal muscle cells.",
+   "kind": "title",
+   "expect": [
+    "o8768431"
+   ]
+  },
+  {
+   "q": "deoplarization-induced slow calcium transients activate early genes in skeletal muscle cells.",
+   "kind": "typo",
+   "expect": [
+    "o8768431"
+   ]
+  },
+  {
+   "q": "induced slow calcium transients activate",
+   "kind": "partial",
+   "expect": [
+    "o8768431"
+   ]
+  },
+  {
+   "q": "carrasco 2003",
+   "kind": "author_year",
+   "expect": [
+    "o8768431"
+   ]
+  },
+  {
+   "q": "carrasco depolarization",
+   "kind": "author_word",
+   "expect": [
+    "o8768431"
+   ]
+  },
+  {
+   "q": "Raman active vibrations in long-chain fatty acids and phospholipid sonicates.",
+   "kind": "title",
+   "expect": [
+    "o42934390"
+   ]
+  },
+  {
+   "q": "raman active vibrations in long-chain fatty acids and phsopholipid sonicates.",
+   "kind": "typo",
+   "expect": [
+    "o42934390"
+   ]
+  },
+  {
+   "q": "active vibrations long chain fatty",
+   "kind": "partial",
+   "expect": [
+    "o42934390"
+   ]
+  },
+  {
+   "q": "lippert 1972",
+   "kind": "author_year",
+   "expect": [
+    "o42934390"
+   ]
+  },
+  {
+   "q": "lippert phospholipid",
+   "kind": "author_word",
+   "expect": [
+    "o42934390"
+   ]
+  },
+  {
+   "q": "Bves directly interacts with GEFT, and controls cell shape and movement through regulation of Rac1/Cdc42 activity",
+   "kind": "title",
+   "expect": [
+    "o13252723"
+   ]
+  },
+  {
+   "q": "bves directly interacts with geft, and controls cell shape and movement through reuglation of rac1/cdc42 activity",
+   "kind": "typo",
+   "expect": [
+    "o13252723"
+   ]
+  },
+  {
+   "q": "directly interacts geft controls cell",
+   "kind": "partial",
+   "expect": [
+    "o13252723"
+   ]
+  },
+  {
+   "q": "smith 2008",
+   "kind": "author_year",
+   "expect": [
+    "o13252723"
+   ]
+  },
+  {
+   "q": "smith regulation",
+   "kind": "author_word",
+   "expect": [
+    "o13252723"
+   ]
+  },
+  {
+   "q": "Predictors of outcome for blunt high grade renal injury treated with conservative intent.",
+   "kind": "title",
+   "expect": [
+    "o19041922"
+   ]
+  },
+  {
+   "q": "predictors of outcome for blunt high grade renal injury treated with cosnervative intent.",
+   "kind": "typo",
+   "expect": [
+    "o19041922"
+   ]
+  },
+  {
+   "q": "outcome blunt high grade renal",
+   "kind": "partial",
+   "expect": [
+    "o19041922"
+   ]
+  },
+  {
+   "q": "mcguire 2011",
+   "kind": "author_year",
+   "expect": [
+    "o19041922"
+   ]
+  },
+  {
+   "q": "mcguire conservative",
+   "kind": "author_word",
+   "expect": [
+    "o19041922"
+   ]
+  },
+  {
+   "q": "Understanding public transit patterns with open geodemographics to facilitate public transport planning",
+   "kind": "title",
+   "expect": [
+    "o52953401"
+   ]
+  },
+  {
+   "q": "understanding public transit patterns with open gedoemographics to facilitate public transport planning",
+   "kind": "typo",
+   "expect": [
+    "o52953401"
+   ]
+  },
+  {
+   "q": "public transit patterns open geodemographics",
+   "kind": "partial",
+   "expect": [
+    "o52953401"
+   ]
+  },
+  {
+   "q": "liu 2018",
+   "kind": "author_year",
+   "expect": [
+    "o52953401"
+   ]
+  },
+  {
+   "q": "liu geodemographics",
+   "kind": "author_word",
+   "expect": [
+    "o52953401"
+   ]
+  },
+  {
+   "q": "MicroRNAs in Vascular Eye Diseases",
+   "kind": "title",
+   "expect": [
+    "o210870844"
+   ]
+  },
+  {
+   "q": "mircornas in vascular eye diseases",
+   "kind": "typo",
+   "expect": [
+    "o210870844"
+   ]
+  },
+  {
+   "q": "vascular eye diseases",
+   "kind": "partial",
+   "expect": [
+    "o210870844"
+   ]
+  },
+  {
+   "q": "liu 2020",
+   "kind": "author_year",
+   "expect": [
+    "o210870844"
+   ]
+  },
+  {
+   "q": "liu micrornas",
+   "kind": "author_word",
+   "expect": [
+    "o210870844"
+   ]
+  },
+  {
+   "q": "Fe3O4/SO3H@zeolite-Y as a novel multi-functional and magnetic nanocatalyst for clean and soft synthesis of imidazole and perimidine derivatives",
+   "kind": "title",
+   "expect": [
+    "o197017956"
+   ]
+  },
+  {
+   "q": "fe3o4/so3h@zeolite-y as a novel multi-functional and magnetic naoncatalyst for clean and soft synthesis of imidazole and perimidine derivatives",
+   "kind": "typo",
+   "expect": [
+    "o197017956"
+   ]
+  },
+  {
+   "q": "so3h zeolite y novel multi",
+   "kind": "partial",
+   "expect": [
+    "o197017956"
+   ]
+  },
+  {
+   "q": "kalhor 2019",
+   "kind": "author_year",
+   "expect": [
+    "o197017956"
+   ]
+  },
+  {
+   "q": "kalhor nanocatalyst",
+   "kind": "author_word",
+   "expect": [
+    "o197017956"
+   ]
+  },
+  {
+   "q": "Deep Hierarchical Encoder–Decoder Network for Image Captioning",
+   "kind": "title",
+   "expect": [
+    "o164350363"
+   ]
+  },
+  {
+   "q": "deep hirearchical encoder–decoder network for image captioning",
+   "kind": "typo",
+   "expect": [
+    "o164350363"
+   ]
+  },
+  {
+   "q": "hierarchical encoder decoder network image",
+   "kind": "partial",
+   "expect": [
+    "o164350363"
+   ]
+  },
+  {
+   "q": "xiao 2019",
+   "kind": "author_year",
+   "expect": [
+    "o164350363"
+   ]
+  },
+  {
+   "q": "xiao hierarchical",
+   "kind": "author_word",
+   "expect": [
+    "o164350363"
+   ]
+  },
+  {
+   "q": "Not so bad after all : how relational closeness buffers the association between relationship conflict and helpful and deviant group behaviors",
+   "kind": "title",
+   "expect": [
+    "o142951501"
+   ]
+  },
+  {
+   "q": "not so bad after all : how relational closeness buffers the association between realtionship conflict and helpful and deviant group behaviors",
+   "kind": "typo",
+   "expect": [
+    "o142951501"
+   ]
+  },
+  {
+   "q": "bad after all relational closeness",
+   "kind": "partial",
+   "expect": [
+    "o142951501"
+   ]
+  },
+  {
+   "q": "rispens 2011",
+   "kind": "author_year",
+   "expect": [
+    "o142951501"
+   ]
+  },
+  {
+   "q": "rispens relationship",
+   "kind": "author_word",
+   "expect": [
+    "o142951501"
+   ]
+  },
+  {
+   "q": "Assessment of the serological relatedness of genital human papillomaviruses by hemagglutination inhibition",
+   "kind": "title",
+   "expect": [
+    "o23263827"
+   ]
+  },
+  {
+   "q": "assessment of the serological relatedness of genital human paipllomaviruses by hemagglutination inhibition",
+   "kind": "typo",
+   "expect": [
+    "o23263827"
+   ]
+  },
+  {
+   "q": "serological relatedness genital human papillomaviruses",
+   "kind": "partial",
+   "expect": [
+    "o23263827"
+   ]
+  },
+  {
+   "q": "roden 1996",
+   "kind": "author_year",
+   "expect": [
+    "o23263827"
+   ]
+  },
+  {
+   "q": "roden papillomaviruses",
+   "kind": "author_word",
+   "expect": [
+    "o23263827"
+   ]
+  },
+  {
+   "q": "Parkinsonism, dysautonomia, and intranuclear inclusions in a fragile X carrier: A clinical–pathological study",
+   "kind": "title",
+   "expect": [
+    "o25167196"
+   ]
+  },
+  {
+   "q": "pakrinsonism, dysautonomia, and intranuclear inclusions in a fragile x carrier: a clinical–pathological study",
+   "kind": "typo",
+   "expect": [
+    "o25167196"
+   ]
+  },
+  {
+   "q": "dysautonomia intranuclear inclusions fragile x",
+   "kind": "partial",
+   "expect": [
+    "o25167196"
+   ]
+  },
+  {
+   "q": "louis 2006",
+   "kind": "author_year",
+   "expect": [
+    "o25167196"
+   ]
+  },
+  {
+   "q": "louis parkinsonism",
+   "kind": "author_word",
+   "expect": [
+    "o25167196"
+   ]
+  },
+  {
+   "q": "Voltage-dependent electrogenic chloride/proton exchange by endosomal CLC proteins",
+   "kind": "title",
+   "expect": [
+    "o4412965"
+   ]
+  },
+  {
+   "q": "voltage-dependent elcetrogenic chloride/proton exchange by endosomal clc proteins",
+   "kind": "typo",
+   "expect": [
+    "o4412965"
+   ]
+  },
+  {
+   "q": "dependent electrogenic chloride proton exchange",
+   "kind": "partial",
+   "expect": [
+    "o4412965"
+   ]
+  },
+  {
+   "q": "scheel 2005",
+   "kind": "author_year",
+   "expect": [
+    "o4412965"
+   ]
+  },
+  {
+   "q": "scheel electrogenic",
+   "kind": "author_word",
+   "expect": [
+    "o4412965"
+   ]
+  },
+  {
+   "q": "Properties of electron beam welded SAF 2205 duplex stainless steel",
+   "kind": "title",
+   "expect": [
+    "o136859359"
+   ]
+  },
+  {
+   "q": "prpoerties of electron beam welded saf 2205 duplex stainless steel",
+   "kind": "typo",
+   "expect": [
+    "o136859359"
+   ]
+  },
+  {
+   "q": "electron beam welded saf 2205",
+   "kind": "partial",
+   "expect": [
+    "o136859359"
+   ]
+  },
+  {
+   "q": "ku 1997",
+   "kind": "author_year",
+   "expect": [
+    "o136859359"
+   ]
+  },
+  {
+   "q": "ku properties",
+   "kind": "author_word",
+   "expect": [
+    "o136859359"
+   ]
+  },
+  {
+   "q": "Brand building in software SMEs: an empirical study",
+   "kind": "title",
+   "expect": [
+    "o167716121"
+   ]
+  },
+  {
+   "q": "brand building in software smes: an emiprical study",
+   "kind": "typo",
+   "expect": [
+    "o167716121"
+   ]
+  },
+  {
+   "q": "building software smes empirical study",
+   "kind": "partial",
+   "expect": [
+    "o167716121"
+   ]
+  },
+  {
+   "q": "ojasalo 2008",
+   "kind": "author_year",
+   "expect": [
+    "o167716121"
+   ]
+  },
+  {
+   "q": "ojasalo empirical",
+   "kind": "author_word",
+   "expect": [
+    "o167716121"
+   ]
+  },
+  {
+   "q": "Mineral anisotropy in mineralized tissues is similar among species and mineral growth occurs independently of collagen orientation in rats: Results from acoustic velocity measurements",
+   "kind": "title",
+   "expect": [
+    "o25949328"
+   ]
+  },
+  {
+   "q": "mineral anisotropy in mineralized tissues is similar among species and mineral growth occurs inedpendently of collagen orientation in rats: results from acoustic velocity measurements",
+   "kind": "typo",
+   "expect": [
+    "o25949328"
+   ]
+  },
+  {
+   "q": "anisotropy mineralized tissues similar among",
+   "kind": "partial",
+   "expect": [
+    "o25949328"
+   ]
+  },
+  {
+   "q": "takano 1996",
+   "kind": "author_year",
+   "expect": [
+    "o25949328"
+   ]
+  },
+  {
+   "q": "takano independently",
+   "kind": "author_word",
+   "expect": [
+    "o25949328"
+   ]
+  },
+  {
+   "q": "Hydrogenotrophic denitrification in a microporous membrane bioreactor.",
+   "kind": "title",
+   "expect": [
+    "o38421126"
+   ]
+  },
+  {
+   "q": "hyrdogenotrophic denitrification in a microporous membrane bioreactor.",
+   "kind": "typo",
+   "expect": [
+    "o38421126"
+   ]
+  },
+  {
+   "q": "denitrification microporous membrane bioreactor",
+   "kind": "partial",
+   "expect": [
+    "o38421126"
+   ]
+  },
+  {
+   "q": "mansell 2002",
+   "kind": "author_year",
+   "expect": [
+    "o38421126"
+   ]
+  },
+  {
+   "q": "mansell hydrogenotrophic",
+   "kind": "author_word",
+   "expect": [
+    "o38421126"
+   ]
+  },
+  {
+   "q": "Mathematics in communication theory",
+   "kind": "overlap",
+   "expect": [
+    "o117341142"
+   ]
+  },
+  {
+   "q": "U-Net Convolutional Networks for Real-Time Biomedical Image Segmentation and Anomaly Detection",
+   "kind": "overlap",
+   "expect": [
+    "o285729570"
+   ]
+  },
+  {
+   "q": "Behavioral Planning Theory",
+   "kind": "overlap",
+   "expect": [
+    "o49135692"
+   ]
+  },
+  {
+   "q": "Test Publication / Deep Residual Learning for Image Recognition",
+   "kind": "overlap",
+   "expect": [
+    "o238094043"
+   ]
+  },
+  {
+   "q": "Faculty Opinions recommendation of Highly accurate protein structure prediction with AlphaFold.",
+   "kind": "overlap",
+   "expect": [
+    "o241393984"
+   ]
+  },
+  {
+   "q": "A Programmable Dual-RNA–Guided DNA Endonuclease in Adaptive Bacterial Immunity: A Contemporary Review",
+   "kind": "overlap",
+   "expect": [
+    "o292470693"
+   ]
+  },
+  {
+   "q": "On learning Random Forests for Random Forest-clustering",
+   "kind": "overlap",
+   "expect": [
+    "o233877966"
+   ]
+  },
+  {
+   "q": "SegaBERT: Pre-training of Segment-aware BERT for Language Understanding",
+   "kind": "overlap",
+   "expect": [
+    "o216867827"
+   ]
+  },
+  {
+   "q": "Zur relativitätstheoretischen Elektrodynamik bewegter Körper",
+   "kind": "overlap",
+   "expect": [
+    "o122300416"
+   ]
+  },
+  {
+   "q": "An Overview of You Only Look Once: Unified, Real-Time Object Detection",
+   "kind": "overlap",
+   "expect": [
+    "o225763030"
+   ]
+  }
+ ]
+}
