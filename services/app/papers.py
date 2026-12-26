@@ -12,6 +12,7 @@ from openknowledge_contracts.api import (
     AuthorLookup,
     AuthorPage,
     AuthorRequest,
+    Citation,
     CorpusId,
     Paper,
     PaperDetail,
@@ -68,6 +69,12 @@ _NO_TEXT = {
 }
 
 
+def hide_author_ids(paper: Paper | Citation, config: Settings) -> None:
+    hidden = config.ok_hidden_author_ids
+    if hidden and paper.author_ids:
+        paper.author_ids = [None if value in hidden else value for value in paper.author_ids]
+
+
 def _without_text[T: Paper](paper: T) -> T:
     return type(paper).model_validate({**paper.model_dump(include=_METADATA), **_NO_TEXT})
 
@@ -107,6 +114,9 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
     router = APIRouter(dependencies=[Depends(admitted)])
 
     def visible[T: Paper](paper: T) -> T:
+        hide_author_ids(paper, config)
+        if isinstance(paper, PaperDetail) and paper.citation:
+            hide_author_ids(paper.citation, config)
         hidden = config.ok_public_search and not config.ok_public_abstracts
         return _without_text(paper) if hidden else paper
 
@@ -117,6 +127,8 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
         author_id: AuthorId,
         query: Annotated[AuthorRequest, Query()],
     ) -> AuthorPage:
+        if author_id in config.ok_hidden_author_ids:
+            raise Problem(404, "author_not_found")
         if config.ok_public_search and query.offset + query.limit > PUBLIC_WINDOW:
             raise Problem(400, "invalid_parameter")
         path = f"authors/{author_id}?{httpx.QueryParams(query.model_dump())}"

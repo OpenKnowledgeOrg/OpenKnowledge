@@ -103,6 +103,29 @@ async def person(hosted: Hosted, subject: str) -> AsyncGenerator[httpx.AsyncClie
         yield browser
 
 
+@pytest.fixture
+def hidden_author(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OK_HIDDEN_AUTHOR_IDS", '["456"]')
+
+
+async def test_library_hides_author_links(
+    hidden_author: None, hosted: Hosted, search: list[list[str]]
+) -> None:
+    async with person(hosted, "user_A") as client:
+        saved = (await client.put(f"{LIBRARY}/papers/7")).raise_for_status().json()
+        assert saved["paper"]["author_ids"] == ["123", None, None, None, None, None]
+        [(stored,)] = await hosted.database.run(
+            "SELECT citation->'author_ids'->>5 FROM app.saved_papers"
+        )
+        assert stored is None
+        await hosted.database.run(
+            """UPDATE app.saved_papers SET citation =
+               jsonb_set(citation, '{author_ids,5}', '"456"')"""
+        )
+        page = (await client.get(f"{LIBRARY}/papers")).raise_for_status().json()
+        assert page["data"][0]["paper"] == saved["paper"]
+
+
 async def test_two_people_never_see_each_others_library(
     hosted: Hosted,
     search: list[list[str]],

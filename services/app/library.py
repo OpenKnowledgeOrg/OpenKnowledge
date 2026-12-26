@@ -35,7 +35,7 @@ from openknowledge_contracts.library import (
 )
 from services.app.export import FORMATS, Entry, Writing
 from services.app.limits import DETAIL, DOWNLOADS, EXPORTS, LIBRARY, LIBRARY_READS, Limiter, Work
-from services.app.papers import search
+from services.app.papers import hide_author_ids, search
 from services.app.settings import Settings
 from services.app.user.identity import Account, Grant
 from services.app.user.library import Library, LibraryFull, Mark, Maxima, unmigrated
@@ -133,6 +133,8 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
             page = await store.papers(account.id, query)
         if page is None:
             raise Problem(404, "folder_not_found")
+        for item in page.data:
+            hide_author_ids(item.paper, config)
         return page
 
     @router.post("/saved")
@@ -153,6 +155,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
         async with checked(request, grant) as account:
             saved = await store.find(account.id, paper_id)
         if saved:
+            hide_author_ids(saved.paper, config)
             return saved
         if grant.subject in saving:
             raise RateLimited()
@@ -166,7 +169,12 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
                 raise Problem(404, "paper_not_found")
             # The first check may have renewed the session.
             async with checked(request, sessions.latest(request, grant)) as account:
-                return await store.save(account.id, Reference.of(found.data[0]))
+                reference = Reference.of(found.data[0])
+                hide_author_ids(reference, config)
+                saved = await store.save(account.id, reference)
+                # A concurrent save may have won with an older reference.
+                hide_author_ids(saved.paper, config)
+                return saved
         finally:
             saving.discard(grant.subject)
 
@@ -189,6 +197,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
             saved = await store.note(account.id, paper_id, change.note)
         if saved is None:
             raise Problem(404, "paper_not_saved")
+        hide_author_ids(saved.paper, config)
         return saved
 
     @router.get("/folders")
