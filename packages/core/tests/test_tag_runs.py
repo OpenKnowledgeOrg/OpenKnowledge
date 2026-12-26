@@ -408,9 +408,44 @@ async def test_a_task_refuses_a_bundle_unlike_its_pinned_sha256(
         update={"classifiers": (config.classifiers[0], title.model_copy(update={"files": files}))}
     )
     monkeypatch.setitem(TAG_RUNS, TAG_RUN, pinned)
-    await submission(store, jobs).tag(tag("1"))
+    with pytest.raises(RunRefused, match="has sha256"):
+        await submission(store, jobs).tag(tag("1"))
+    assert await store.stat(paths().lock) is None and not jobs.submitted
+    # A lock made without that check (by hand, say) still stops the task before it loads.
+    generations = {
+        f"{spec.classifier_id}/{item.name}": store.generation(
+            paths().model(spec.classifier_id, item.name)
+        )
+        for spec in pinned.classifiers
+        for item in spec.files
+    }
+    lock = TagRunLock(
+        run=TAG_RUN,
+        config_sha256=pinned.sha256,
+        image_digest=IMAGE,
+        model_generations=generations,
+        locked_at=clock(),
+    )
+    store.put(paths().lock, lock.model_dump_json().encode())
+    job = TagJob(run=TAG_RUN, bucket=BUCKET, shards=(1,), image_digest=IMAGE, phase="rest")
     with pytest.raises(EncoderUnavailable, match="sha256"):
-        await run_tasks(store, jobs.submitted[0])
+        await run_tasks(store, job)
+
+
+async def test_the_lock_refuses_swapped_bundle_files_of_the_same_size() -> None:
+    store, jobs = await ready(), Jobs()
+    # Both weights files of the real bundles have the same size; only their content differs.
+    swapped = b"x" * len(TITLE["seed2.pt"])
+    upload_bundles(store, TAG_RUN, {TITLE_ID: {"seed2.pt": swapped}})
+    with pytest.raises(RunRefused, match="upload the right file"):
+        await submission(store, jobs).tag(tag("1"))
+    assert await store.stat(paths().lock) is None and not jobs.submitted
+    # Uploading the right file is then enough: nothing was locked to the wrong one.
+    upload_bundles(store, TAG_RUN, {TITLE_ID: {"seed2.pt": TITLE["seed2.pt"]}})
+    result = await submission(store, jobs).tag(tag("1"))
+    assert result.job is not None
+    await run_tasks(store, jobs.submitted[0])
+    assert await store.stat(paths().tag_receipt(1)) is not None
 
 
 async def test_a_task_on_another_image_or_without_lock_refuses() -> None:

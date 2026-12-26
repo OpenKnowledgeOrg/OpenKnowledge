@@ -293,8 +293,9 @@ document the run writes.
   - the base encoder's config and tokenizer files under `base/`.
 
   The config pins each file's sha256 and size and each calibration's sha256. The first `tag`
-  job records each file's generation in `run.json`. A task reads exactly those generations
-  and checks their sha256, and loads one classifier at a time, only for a shard that has
+  job reads every file, checks its size and sha256, and only then records each file's
+  generation in `run.json`, so a wrong upload is refused before anything is locked to it. A
+  task reads exactly those generations and checks their sha256 again, and loads one classifier at a time, only for a shard that has
   papers of its kind.
 - **Text:** the input's cleaned title and abstract as a tokenizer pair, the abstract
   truncated (both, for the rare title too long alone), as the model was trained. A title-only

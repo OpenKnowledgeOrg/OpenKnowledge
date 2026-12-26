@@ -216,7 +216,7 @@ class TagSubmission:
         """Submit the selected shards that have inputs and lack tags, within the caps.
 
         The first job locks the image and every bundle file's generation in ``run.json``, once
-        each file is there with its pinned size; tasks then read exactly those objects.
+        each file is there with its pinned size and sha256; tasks then read exactly those objects.
         """
         documents = TagDocuments(self._store, command)
         config = command.config
@@ -293,6 +293,13 @@ class TagSubmission:
                 if stored is None or stored.size != item.size:
                     raise RunRefused(
                         f"{path} is missing or not {item.size} bytes; upload the bundles first"
+                    )
+                # Both weights files have the same size, so only the content tells them apart.
+                digest = await _stored_sha256(self._store, stored)
+                if digest != item.sha256:
+                    raise RunRefused(
+                        f"{path} has sha256 {digest[:12]}, not the run's {item.sha256[:12]}; "
+                        "upload the right file there before the first job"
                     )
                 generations[lock_key(spec, item.name)] = stored.ref.generation
         lock = TagRunLock(
@@ -542,6 +549,20 @@ class ShardTagging:
                     sink.write(chunk)
         if got != size:
             raise ShardInvalid(f"{path} has {got} bytes, expected {size}")
+
+
+async def _stored_sha256(store: RunStore, stored: StoredObject) -> str:
+    """sha256 of exactly that generation of the object, read as a stream."""
+    digest = hashlib.sha256()
+    source = await store.open_read(stored.ref)
+    got = 0
+    async with aclosing(source.chunks) as chunks:
+        async for chunk in chunks:
+            got += len(chunk)
+            digest.update(chunk)
+    if got != stored.size:
+        raise ShardInvalid(f"{stored.ref.path} has {got} bytes, expected {stored.size}")
+    return digest.hexdigest()
 
 
 def _sha256(file: Path) -> str:
