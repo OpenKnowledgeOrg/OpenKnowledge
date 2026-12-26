@@ -118,7 +118,10 @@ Its sha256 is in every document the run writes, and a changed config needs a new
   vectors. Every shard must be `done` or `empty`, the two receipts' counts must agree, and the
   vector object must be the one its receipt names. It writes `reports/validation-<name>.json`.
 - `cleanup-inputs` deletes the exported text once a validation named `all` has passed for
-  every shard. It keeps the receipts; reports and validation read only those.
+  every shard. It keeps the receipts; reports and validation read only those. It refuses
+  while a tag run in the code reads this run's text and its own `tag-validate --shards all
+  --name all` has not passed: `export` skips finished shards, so deleted text would not come
+  back.
 
 ## Output: `ok-emb-v1`
 
@@ -292,8 +295,9 @@ document the run writes.
   config. The shards, the pilot and `--shards` are the input run's.
   - Every input receipt must name only the frozen corpus's releases (`input_releases` in the
     config), or the shard is refused before any GPU time.
-  - Run the input run's `cleanup-inputs` only after `tag-validate --shards all --name all` has
-    passed here: a shard whose text is gone cannot be tagged.
+  - The input run's `cleanup-inputs` refuses until `tag-validate --shards all --name all` has
+    passed here: a shard whose text is gone cannot be tagged, and `export` would not bring it
+    back.
 - **Bundles:** one per classifier (`ok-archetype-model-v1`), under
   `embeddings/<run>/model/<classifier id>/`, uploaded once by hand. Each holds:
   - `meta.json`, the temperatures and thresholds;

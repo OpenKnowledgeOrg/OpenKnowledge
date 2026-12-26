@@ -15,7 +15,9 @@ from openknowledge_core.embedding_runs import (
     ARCHETYPE_V05_R1,
     GRANITE_R2_V1,
     TAG_RUNS,
+    CleanupInputs,
     GpuStats,
+    InputCleanup,
     JobLimits,
     JobSummary,
     ReportTags,
@@ -438,6 +440,38 @@ async def test_cleaned_up_inputs_block_new_tags_but_keep_done_shards() -> None:
     assert result.done == 1 and result.job is None
     with pytest.raises(RunRefused, match="cleanup-inputs only after"):
         await submission(store, jobs).tag(tag("2", digest=None))
+
+
+async def test_cleanup_of_the_input_run_waits_for_the_tag_runs_full_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Only the test's tag run reads granite-r2-v1 here.
+    monkeypatch.delitem(TAG_RUNS, ARCHETYPE_V05_R1.run)
+    store, jobs = RunStore(), Jobs()
+    await write_input_run(store, 3, (0, 1, 2))
+    upload_bundles(store, TAG_RUN, BUNDLES)
+    cleanup = CleanupInputs(bucket=BUCKET, run=GRANITE_R2_V1.run)
+    with pytest.raises(RunRefused, match=f"tag run {TAG_RUN} still reads"):
+        await InputCleanup(store).cleanup(cleanup)
+    await submission(store, jobs).tag(tag("0-1"))
+    await run_tasks(store, jobs.submitted[0])
+    some = await TagValidation(store, clock).validate(
+        ValidateTags(bucket=BUCKET, run=TAG_RUN, shards="0-1", name="all")
+    )
+    assert some.passed
+    with pytest.raises(RunRefused, match=f"tag run {TAG_RUN} still reads"):
+        await InputCleanup(store).cleanup(cleanup)
+    inputs = RunPaths(bucket=BUCKET, run=GRANITE_R2_V1.run)
+    assert all([await store.stat(inputs.input(shard)) is not None for shard in range(3)])
+    await submission(store, jobs).tag(tag("2", digest=None))
+    await run_tasks(store, jobs.submitted[1])
+    full = await TagValidation(store, clock).validate(
+        ValidateTags(bucket=BUCKET, run=TAG_RUN, shards="all", name="all")
+    )
+    assert full.passed
+    # The tag run no longer holds the text back; the input run's own validation still does.
+    with pytest.raises(RunRefused, match="okp embeddings validate --shards all"):
+        await InputCleanup(store).cleanup(cleanup)
 
 
 async def test_a_task_refuses_a_bundle_file_that_changed() -> None:

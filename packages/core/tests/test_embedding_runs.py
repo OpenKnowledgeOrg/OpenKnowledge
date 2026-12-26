@@ -16,6 +16,7 @@ import pytest
 from openknowledge_contracts.manifests import ObjectPath, ObjectRef
 from openknowledge_core.embedding_runs import (
     GRANITE_R2_V1,
+    TAG_RUNS,
     CleanupInputs,
     EmbedJob,
     EmbedShard,
@@ -462,6 +463,14 @@ async def test_a_task_on_another_image_refuses() -> None:
         await run_tasks(store, job)
 
 
+@pytest.fixture
+def no_tag_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No tag run reads this run's text, so cleanup waits for this run's validation alone."""
+    for run in list(TAG_RUNS):
+        monkeypatch.delitem(TAG_RUNS, run)
+
+
+@pytest.mark.usefixtures("no_tag_runs")
 async def test_report_validation_and_cleanup_of_a_whole_run() -> None:
     store, source, jobs = RunStore(), Source(shards=3), Jobs()
     await planned(store, source)
@@ -518,6 +527,7 @@ async def test_the_task_check_finds_provenance_that_disagrees(tmp_path: Path) ->
     assert any("openalex" in problem or "title_only" in problem for problem in problems)
 
 
+@pytest.mark.usefixtures("no_tag_runs")
 async def test_exporting_again_after_cleanup_keeps_finished_shards_done() -> None:
     store, source, jobs = RunStore(), Source(shards=3), Jobs()
     await planned(store, source)
