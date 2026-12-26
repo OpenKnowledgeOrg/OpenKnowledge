@@ -249,6 +249,7 @@ async def test_a_person_signs_in_and_out(
     assert await hosted.session() == dict(
         mode="workos",
         public_search=False,
+        feedback=False,
         authenticated=False,
         account="anonymous",
         introduction=False,

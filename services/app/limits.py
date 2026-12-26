@@ -62,8 +62,9 @@ SEARCH = Work(
     slots_per_client=2,
     # Outlasts most searches, so a short burst waits for its turn.
     wait_seconds=5,
-    # Four fewer than the others: three for exports and one for a resolve request that waits.
-    waiting=12,
+    # Eight fewer than the others: three for exports, four for feedback and one for a resolve
+    # request that waits.
+    waiting=8,
 )
 # Receiving a search. A slow sender holds one of these slots and never one for searching, and
 # broken bodies count too. One client gets few, but a few clients can take all of them.
@@ -123,8 +124,8 @@ RENEWAL = Rate(per_minute=10, burst=20)
 SIGN_OUT = Rate(per_minute=5, burst=5)
 
 # Places for account requests, by what they wait for. Each request uses one kind at a time. Running
-# and waiting they take at most 30 of the 100 requests of an instance, searches and paper pages 61,
-# library bodies 6 and exports 3.
+# and waiting they take at most 30 of the 100 requests of an instance, searches and paper pages 57,
+# library bodies 6, exports 3 and feedback 4.
 # Only the first part of a sign-out, which writes to Postgres, runs outside of them.
 # Checks of a valid token need only Postgres and take milliseconds. Per person, enough for ten tabs
 # at once, and one person never runs them all.
@@ -135,6 +136,8 @@ RENEWALS = Places(slots=4, slots_per_client=4, wait_seconds=3, waiting=6)
 # second, ten people behind it can come back within two seconds, right after a start as well. If all
 # ten come at the same instant, eight are admitted. More would take places that are left for search.
 SIGN_INS = Places(slots=4, slots_per_client=4, wait_seconds=3, waiting=4)
+# Feedback, from receiving it to storing it. Few, since a slow sender holds one for its whole body.
+FEEDBACK = Places(slots=2, slots_per_client=1, wait_seconds=3, waiting=2, waiting_per_client=1)
 
 
 @dataclass

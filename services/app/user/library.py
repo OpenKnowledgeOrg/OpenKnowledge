@@ -89,7 +89,7 @@ class Maxima:
 
 
 def unmigrated(error: Exception) -> bool:
-    """Whether the library tables are missing: an app that runs before migration 00004."""
+    """Whether a table is missing: an app that runs before its migration, such as 00004."""
     return isinstance(error, ProgrammingError) and getattr(error.orig, "sqlstate", None) == "42P01"
 
 
