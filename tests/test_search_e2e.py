@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import date
+from itertools import product
 from typing import Any, cast
 
 import httpx
@@ -17,6 +18,7 @@ from openknowledge_contracts.api import (
     MAX_LOOKUP,
     MAX_PAGE,
     Citation,
+    Flow,
     PaperBatch,
     SearchRequest,
 )
@@ -171,6 +173,7 @@ def test_a_base_pass_then_a_diff_pass_keep_the_index_current(ports: dict[str, st
     assert paper_ids(ports, title.replace("Medical", "Clinical")) == ["104"]
     assert all(document(ports, key) is not None for key in ("101", "102", "18446744073709551615"))
     asyncio.run(check_author_pages(f"http://127.0.0.1:{ports['OPENSEARCH_PORT']}"))
+    asyncio.run(check_long_sorted_retry(f"http://127.0.0.1:{ports['OPENSEARCH_PORT']}"))
 
 
 async def check_author_pages(origin: str) -> None:
@@ -206,6 +209,33 @@ async def check_author_pages(origin: str) -> None:
         assert past.json()["names"] == first["names"]
         missing = await client.get("/api/v1/authors/999")
         assert missing.status_code == 404 and missing.json()["code"] == "author_not_found"
+
+
+async def check_long_sorted_retry(origin: str) -> None:
+    """Seven misspelled words, each like over 50 terms per field, stay under the clause limit."""
+    words = "brovalkin cradoplex drimestok flonarbik grapotlek klomerdup pritozvak".split()
+    texts = [
+        " ".join(w[:3] + a + w[4:6] + b + w[7:] for w in words)
+        for a, b in product("bcdfghj", "klmnpqrt")
+    ]
+    async with httpx.AsyncClient(base_url=origin) as store:
+        for i, text in enumerate([" ".join(w[:4] + "y" + w[5:] for w in words), *texts]):
+            paper = {
+                "corpusid": str(2000 + i),
+                **dict.fromkeys(("title", "tldr", "abstract"), text),
+                "authors": [{"name": text}],
+                "citationcount": 100 - i,
+            }
+            (await store.put(f"/papers/_doc/{2000 + i}", json=paper)).raise_for_status()
+        (await store.post("/papers/_refresh")).raise_for_status()
+        flows: tuple[Flow, ...] = ("paper", "topic")
+        async with search_client(origin) as client:
+            for flow in flows:
+                request = SearchRequest(q=" ".join(words), sort="citations_desc", flow=flow)
+                first = await store.post("/papers/_search", json=build_query(request)[1])
+                assert first.raise_for_status().json()["hits"]["total"]["value"] == 0
+                found = await client.post("/api/v1/papers", json=request.model_dump(mode="json"))
+                assert found.raise_for_status().json()["data"][0]["id"] == "2000"
 
 
 def test_store_bounds_paper_text_before_transport(ports: dict[str, str]) -> None:
@@ -291,7 +321,12 @@ def test_cover_bonus_finds_the_paper_with_every_word(ports: dict[str, str]) -> N
     ).raise_for_status()
     papers = [
         # Both words, one in the authors, and no citations.
-        {"corpusid": "1", "title": "Graph theory", "authors": [{"name": "Ann Smith"}]},
+        {
+            "corpusid": "1",
+            "year": 2017,
+            "title": "Graph theory",
+            "authors": [{"name": "Ann Smith"}],
+        },
         # "graph" as well in its title, "smith" only in the abstract, and many citations.
         {
             "corpusid": "2",
@@ -309,6 +344,13 @@ def test_cover_bonus_finds_the_paper_with_every_word(ports: dict[str, str]) -> N
         {"corpusid": "11", "title": "802.11 wireless networks", "authors": [{"name": "Kim"}]},
         {"corpusid": "12", "title": "神 graph", "authors": [{"name": "Wu"}]},
         {"corpusid": "13", "title": "神经 graph", "authors": [{"name": "Wu"}]},
+        {"corpusid": "14", "title": "Sequencing 1,000 genomes"},
+        {
+            "corpusid": "15",
+            "title": "Attention Is All You Need",
+            "authors": [{"name": "A. Vaswani"}],
+            "year": 2017,
+        },
     ]
     rows = [line for paper in papers for line in ('{"index":{}}', json.dumps(paper))]
     bulk = httpx.post(
@@ -318,10 +360,20 @@ def test_cover_bonus_finds_the_paper_with_every_word(ports: dict[str, str]) -> N
     )
     assert not bulk.raise_for_status().json()["errors"]
 
-    def ranked(body: dict[str, Any]) -> list[str]:
+    def results(body: dict[str, Any]) -> list[str]:
         payload = httpx.post(f"{url}/_search", json=body).raise_for_status().content
-        ids = [hit.paper().id for hit in Reply.model_validate_json(payload).hits.hits]
-        return [i for i in ids if i in ("1", "2")]
+        return [hit.paper().id for hit in Reply.model_validate_json(payload).hits.hits]
+
+    for q, expected in (
+        ("smith,graph 2017", "1"),
+        ("1,000 genomes", "14"),
+        ("Vaswani (2017)", "15"),
+    ):
+        _, body = build_query(SearchRequest(q=q, sort="citations_desc"))
+        assert results(body) == [expected]
+
+    def ranked(body: dict[str, Any]) -> list[str]:
+        return [i for i in results(body) if i in ("1", "2")]
 
     _, body = build_query(SearchRequest(q="smith graph"))
     assert ranked(body) == ["1", "2"]

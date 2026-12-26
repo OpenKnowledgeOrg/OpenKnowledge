@@ -60,6 +60,7 @@ Kind = Literal[
     "abbreviation",
     "identifier",
     "german_title",
+    "topic_sorted",
     "topic_short",
     "topic_question",
     "topic_german",
@@ -82,9 +83,13 @@ class Expected(BaseModel):
     half: Literal["a", "b"] | None = None
 
 
+Sort = Literal["relevance", "year_desc", "citations_desc"]
+
+
 class Query(BaseModel):
     q: str
     kind: Kind
+    sort: Sort = "relevance"
     flow: Flow = "paper"
     expect: list[str] = []
     status: int = 200
@@ -98,6 +103,7 @@ class QuerySet(BaseModel):
 class Result(BaseModel):
     q: str
     kind: Kind
+    sort: Sort = "relevance"
     status: int
     ms: float
     store_ms: list[float]
@@ -154,11 +160,14 @@ async def _search(variant: str | None, items: list[Query]) -> list[Result]:
         for item in items:
             calls.clear()
             start = time.perf_counter()
-            reply = await client.post("/v1/papers", json={"q": item.q, "flow": item.flow})
+            reply = await client.post(
+                "/v1/papers", json={"q": item.q, "flow": item.flow, "sort": item.sort}
+            )
             ms = (time.perf_counter() - start) * 1000
             result = Result(
                 q=item.q,
                 kind=item.kind,
+                sort=item.sort,
                 status=reply.status_code,
                 ms=ms,
                 store_ms=[c[0] for c in calls],
@@ -195,7 +204,7 @@ def run(variant: str | None, kinds: list[str]) -> None:
     for result, item in zip(asyncio.run(_search(variant, items)), items, strict=True):
         wanted = {c for key in item.expect for c in queries.papers[key].corpusids}
         result.rank = _rank(result, wanted) if wanted else None
-        result.ranking, result.variant = RANKING, variant
+        result.ranking, result.variant = RANKING + " + sorted coverage", variant
         print(result.model_dump_json())
 
 
@@ -224,11 +233,11 @@ def _store(result: Result) -> float:
     return sum(result.took_ms) if known else result.ms
 
 
-type Key = tuple[str, str]
+type Key = tuple[str, str, str]
 
 
 def _key(item: Query | Result) -> Key:
-    return item.q, item.kind
+    return item.q, item.kind, item.sort
 
 
 def _labels(item: Query, papers: dict[str, Expected]) -> list[str]:
