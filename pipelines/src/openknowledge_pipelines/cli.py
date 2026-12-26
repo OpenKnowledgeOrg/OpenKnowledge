@@ -27,6 +27,7 @@ from openknowledge_core.duplicates import (
 )
 from openknowledge_core.embedding_runs import (
     RUNS,
+    TOPIC_RUNS,
     CleanupInputs,
     EmbedShard,
     EmbedShards,
@@ -819,6 +820,10 @@ def lookup(ids: tuple[int, ...], ids_file: Path | None, curated_bucket: str) -> 
 
 
 RUN_HELP = f"The embedding run, one of {', '.join(sorted(RUNS))}; its config is in the code."
+INPUT_RUN_HELP = (
+    f"The embedding run, one of {', '.join(sorted(RUNS))}, or the topic run, one of "
+    f"{', '.join(sorted(TOPIC_RUNS))}; its config is in the code."
+)
 SHARDS_HELP = "pilot, rest (all but the pilot), all, or shards and ranges such as 15,100-199."
 RUN_RULES = {
     **OPTION_RULES,
@@ -831,11 +836,16 @@ RUN_RULES = {
     "name": "--name must be lowercase letters, digits and hyphens, such as pilot",
     "validation": "--validation must be lowercase letters, digits and hyphens, such as all",
 }
+INPUT_RULES = {
+    **RUN_RULES,
+    "run": f"--run must be an embedding run, one of {', '.join(sorted(RUNS))}, or a topic run, "
+    f"one of {', '.join(sorted(TOPIC_RUNS))}",
+}
 
 
-def _run_options(function: Callable[..., None]) -> Callable[..., None]:
+def _run_options(function: Callable[..., None], run_help: str = RUN_HELP) -> Callable[..., None]:
     for option in (
-        click.option("--run", "run_id", required=True, help=RUN_HELP),
+        click.option("--run", "run_id", required=True, help=run_help),
         click.option(
             "--bucket",
             required=True,
@@ -847,21 +857,25 @@ def _run_options(function: Callable[..., None]) -> Callable[..., None]:
     return function
 
 
+def _input_run_options(function: Callable[..., None]) -> Callable[..., None]:
+    return _run_options(function, INPUT_RUN_HELP)
+
+
 @embeddings.command("plan", help="Fix the run's shards over the whole corpus, once.")
-@_run_options
+@_input_run_options
 def plan_run(run_id: str, bucket: str) -> None:
-    command = _command(PlanRun, RUN_RULES, run=run_id, bucket=bucket)
+    command = _command(PlanRun, INPUT_RULES, run=run_id, bucket=bucket)
     _run_clickhouse_read(lambda settings: bootstrap.open_run_planner(settings), command)
 
 
 @embeddings.command(
     "export", help="Export the text of each selected shard that has no valid input receipt."
 )
-@_run_options
+@_input_run_options
 @click.option("--shards", required=True, help=SHARDS_HELP)
 def export_inputs(run_id: str, bucket: str, shards: str) -> None:
-    command = _command(ExportInputs, RUN_RULES, run=run_id, bucket=bucket, shards=shards)
-    _run_clickhouse_read(lambda settings: bootstrap.open_input_export(settings), command)
+    command = _command(ExportInputs, INPUT_RULES, run=run_id, bucket=bucket, shards=shards)
+    _run_clickhouse_read(lambda settings: bootstrap.open_input_export(settings, run_id), command)
 
 
 def _run_clickhouse_read(
