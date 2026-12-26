@@ -2516,6 +2516,7 @@ gcs = [
     { name = "aiohttp" },
     { name = "gcloud-aio-auth" },
     { name = "gcloud-aio-storage" },
+    { name = "google-crc32c" },
 ]
 openalex = [
     { name = "httpx" },
@@ -2542,6 +2543,7 @@ requires-dist = [
     { name = "gcloud-aio-auth", marker = "extra == 'gcs'", specifier = ">=5.4.4,<6" },
     { name = "gcloud-aio-storage", marker = "extra == 'gcs'", specifier = ">=9.6,<10" },
     { name = "google-crc32c", marker = "extra == 'duckdb'", specifier = ">=1.6,<2" },
+    { name = "google-crc32c", marker = "extra == 'gcs'", specifier = ">=1.6,<2" },
     { name = "httpx", marker = "extra == 'clickhouse'", specifier = ">=0.28,<1" },
     { name = "httpx", marker = "extra == 'openalex'", specifier = ">=0.28,<1" },
     { name = "httpx", marker = "extra == 'semantic-scholar'", specifier = ">=0.28,<1" },

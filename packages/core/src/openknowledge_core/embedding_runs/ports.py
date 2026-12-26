@@ -77,8 +77,12 @@ class TextEncoder(Protocol):
 
 
 class ShardByteSource(Protocol):
-    async def read_shard(self, path: ObjectPath) -> bytes | None:
-        """The whole shard at ``path``, or None if there is none, as for an empty ID range."""
+    async def generation(self, path: ObjectPath) -> int | None:
+        """Which writing of the shard is there; None if there is none, as for an empty ID range."""
+        ...
+
+    async def read_shard(self, path: ObjectPath, generation: int) -> bytes:
+        """The whole shard, or ObjectChanged if it no longer has ``generation``."""
         ...
 
 

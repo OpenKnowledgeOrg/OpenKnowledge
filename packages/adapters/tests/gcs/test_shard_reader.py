@@ -3,7 +3,7 @@ import pytest
 from openknowledge_adapters.gcs import GcsConfig, GCSShardByteSource, connect
 from openknowledge_contracts.manifests import ObjectPath, ObjectRef
 from openknowledge_core.embedding_runs import ShardByteSource
-from openknowledge_core.ingestion.errors import IncompleteTransfer, ObjectChanged
+from openknowledge_core.ingestion.errors import IncompleteTransfer, ObjectChanged, StoreUnavailable
 from openknowledge_core.ingestion.models import ByteStream
 from tests.fakes.gcs_json_api import FakeGcs, running
 from tests.fakes.ports import FakeStore, body_of
@@ -12,15 +12,21 @@ PATH = ObjectPath(bucket="curated", name="embeddings/granite-r2-v1/vectors/shard
 DATA = bytes(range(256)) * 20
 
 
+async def read(source: ShardByteSource) -> bytes:
+    generation = await source.generation(PATH)
+    assert generation is not None
+    return await source.read_shard(PATH, generation)
+
+
 async def test_a_shard_is_read_whole() -> None:
     store = FakeStore()
     store.put(PATH, DATA)
     source: ShardByteSource = GCSShardByteSource(store)
-    assert await source.read_shard(PATH) == DATA
+    assert await read(source) == DATA
 
 
 async def test_an_absent_shard_is_none() -> None:
-    assert await GCSShardByteSource(FakeStore()).read_shard(PATH) is None
+    assert await GCSShardByteSource(FakeStore()).generation(PATH) is None
 
 
 async def test_a_short_read_is_an_error() -> None:
@@ -31,7 +37,7 @@ async def test_a_short_read_is_an_error() -> None:
     store = Short()
     store.put(PATH, DATA)
     with pytest.raises(IncompleteTransfer, match="gave 5119 of 5120 bytes"):
-        await GCSShardByteSource(store).read_shard(PATH)
+        await read(GCSShardByteSource(store))
 
 
 async def test_a_shard_replaced_before_the_read_is_an_error() -> None:
@@ -43,7 +49,7 @@ async def test_a_shard_replaced_before_the_read_is_an_error() -> None:
     store = Replaced()
     store.put(PATH, DATA)
     with pytest.raises(ObjectChanged):
-        await GCSShardByteSource(store).read_shard(PATH)
+        await read(GCSShardByteSource(store))
 
 
 async def test_it_reads_through_the_real_client() -> None:
@@ -54,5 +60,8 @@ async def test_it_reads_through_the_real_client() -> None:
         )
         async with connect(config) as store:
             source = GCSShardByteSource(store)
-            assert await source.read_shard(PATH) == DATA
-            assert await source.read_shard(ObjectPath(bucket=PATH.bucket, name="absent")) is None
+            assert await read(source) == DATA
+            assert await source.generation(ObjectPath(bucket=PATH.bucket, name="absent")) is None
+            gcs.damage_media = True
+            with pytest.raises(StoreUnavailable, match="arrived damaged"):
+                await read(source)

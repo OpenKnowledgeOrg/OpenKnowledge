@@ -11,7 +11,6 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass, field
 from typing import Annotated, Literal, Self
 from uuid import UUID, uuid4
 
@@ -392,8 +391,11 @@ class JobSummary(BaseModel):
     labels: dict[str, str]
 
 
-@dataclass(frozen=True, kw_only=True, eq=False)
-class EmbeddingBatch:
+class EmbeddingBatch(BaseModel):
+    """Vectors of a list of papers. It compares by identity, as arrays have no single equality."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
+
     model_id: str
     run: str | None
     dim: int
@@ -403,12 +405,18 @@ class EmbeddingBatch:
     """In the order first asked."""
     missing: tuple[int, ...]
     """IDs without a vector, in the order first asked."""
-    text_sources: dict[int, TextSource] = field(default_factory=dict[int, TextSource])
+    text_sources: dict[int, TextSource] = Field(default_factory=dict[int, TextSource])
     """Which text gave each vector, where the provider knows."""
     shards_touched: int = 0
     """Shards the IDs fall in, whether or not those exist."""
     cache_hits: int = 0
     """Shards read from the cache."""
+
+    def __eq__(self, other: object) -> bool:
+        return self is other
+
+    def __hash__(self) -> int:
+        return id(self)
 
 
 class PaperMetadataPayload(BaseModel):
