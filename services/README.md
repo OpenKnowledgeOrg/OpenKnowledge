@@ -3,9 +3,10 @@
 Build from the repository root with `docker build -f services/alpha.Dockerfile --target search .`
 or use `--target app` for the web API.
 Only grant read access to the papers alias. Use `POST /v1/papers` with a JSON search request,
-`GET /v1/papers/{id}` for details and `POST /v1/papers/batch` with `{"ids": [...]}` for up to 10
-papers with what a reference needs. A reference keeps the first `OK_CITED_AUTHORS` authors, 50 by
-default and at most 100. Requests require service authentication. Keep
+`GET /v1/papers/{id}` for details, `POST /v1/papers/batch` with `{"ids": [...]}` for up to 10
+papers with what a reference needs, and `POST /v1/papers/resolve` to match references. A reference
+keeps the first `OK_CITED_AUTHORS` authors, 50 by default and at most 100. Requests require service
+authentication. Keep
 credentials separate from user sessions and never enable URL or request-body logging.
 
 ## Private search
@@ -250,13 +251,13 @@ queue, which only limits at the public edge can prevent.
 
 Receiving a search body has its own slots, so slow senders never take search slots. Cloudflare
 documents only the `Full` mode of [Request Body Buffering](https://developers.cloudflare.com/rules/configuration-rules/settings/#request-body-buffering)
-as holding a request back until its body is complete, and that is not the default. Searches and
-paper pages together run or wait with at most 25 requests per client, 45 for two clients and 57
-in total. With at most 30 account requests, 6 library bodies, 3 exports and 4 for feedback that
-makes 100, the Cloud Run concurrency. Not counted are the first part of a sign-out, which writes to
-Postgres, a request in the moment between two of its places, such as a library change whose body
-has arrived and that now asks for the place of its check, and a download cut off while its client
-stops reading. Requests beyond the places are answered at once.
+as holding a request back until its body is complete, and that is not the default. Searches, paper
+pages and matching references together run or wait with at most 26 requests per client, 45 for two
+clients and 57 in total. With at most 30 account requests, 6 library bodies, 3 exports and 4 for
+feedback that makes 100, the Cloud Run concurrency. Not counted are the first part of a sign-out,
+which writes to Postgres, a request in the moment between two of its places, such as a library
+change whose body has arrived and that now asks for the place of its check, and a download cut off
+while its client stops reading. Requests beyond the places are answered at once.
 
 Account requests have places of their own, separate for each thing they wait for, so a WorkOS that
 hangs or a flood of callbacks does not take the places of people whose access token is still valid.
@@ -304,6 +305,22 @@ stops first, after `READ_SECONDS`, and closing its connection cancels the work i
 the browser leaves earlier, the request gives up its slot or its place in the queue, and the app,
 the search service and OpenSearch stop in turn. The limits count within one process, so they need
 the single instance and worker described above.
+
+`POST /api/v1/papers/resolve` matches up to 25 references (DOI, arXiv ID, title, first author, year)
+with one small search each, two at a time, each looking at ten hits with no rescoring and stopping
+after 3 seconds. It follows the rules of search: who may call it, which text is shown, its body
+slots and its search places. Only one resolve request of all clients at a time takes or waits for a
+search place. One request of another client may wait up to 15 seconds and goes before the next part
+of the list that held the place; any more get `429` with `Retry-After` at once. So lists leave the
+other places to searches and OpenSearch runs at most one search more than the search service has
+slots. A reference whose search fails or runs out of time is answered as `not_checked`, never as not
+found, and the request fails only if none could be checked. Its own rate, `RESOLVE`, takes a list of
+300 references, sent as 12 requests one after another, within its burst; a longer list waits for
+`Retry-After`. A title alone never matches: the year and first author must agree, no other paper may
+have that title and year, and no DOI or arXiv ID of the reference may differ from the paper's. The
+same holds for a DOI or arXiv ID: it matches only one paper whose other identifier does not differ,
+and arXiv's own DOIs (`10.48550/arXiv.…`) count as the arXiv ID. Anything less is uncertain, with up
+to three papers it may be. The search, unlike this comparison, does not ignore accents.
 
 A search has `READ_SECONDS` in total. If it finds nothing or notices a likely misspelling, it looks
 once more in the time left, on the same slot. If that second search fails or has too little time, the

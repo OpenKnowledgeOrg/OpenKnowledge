@@ -139,6 +139,7 @@ class CitationIntentScoringService:
                 manifest_sha256=package.manifest_sha256,
                 weights_sha256=package.weights_sha256,
                 calibrator_sha256=manifest.calibrator.sha256,
+                approved=package.approved,
                 deterministic=manifest.deterministic,
             )
             for idx, m in enumerate(mentions)
@@ -171,6 +172,7 @@ class CitationIntentScoringService:
                     manifest_sha256=package.manifest_sha256,
                     weights_sha256=package.weights_sha256,
                     calibrator_sha256=manifest.calibrator.sha256,
+                    approved=package.approved,
                     deterministic=manifest.deterministic,
                 )
 

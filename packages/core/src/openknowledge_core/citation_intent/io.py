@@ -199,6 +199,7 @@ def write_scores_file(
             "manifest_sha256": pa.array([r.manifest_sha256 for r in scores], type=pa.string()),
             "weights_sha256": pa.array([r.weights_sha256 for r in scores], type=pa.string()),
             "calibrator_sha256": pa.array([r.calibrator_sha256 for r in scores], type=pa.string()),
+            "approved": pa.array([r.approved for r in scores], type=pa.bool_()),
             "deterministic": pa.array([r.deterministic for r in scores], type=pa.bool_()),
         }
         table = pa.table(columns)  # pyright: ignore[reportUnknownMemberType]

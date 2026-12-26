@@ -62,8 +62,9 @@ SEARCH = Work(
     slots_per_client=2,
     # Outlasts most searches, so a short burst waits for its turn.
     wait_seconds=5,
-    # Seven fewer than the others, which exports and feedback take.
-    waiting=9,
+    # Eight fewer than the others: three for exports, four for feedback and one for a resolve
+    # request that waits.
+    waiting=8,
 )
 # Receiving a search. A slow sender holds one of these slots and never one for searching, and
 # broken bodies count too. One client gets few, but a few clients can take all of them.
@@ -73,6 +74,15 @@ SEARCH_BODY = Work(
     slots=12,
     slots_per_client=4,
     wait_seconds=BODY_SECONDS,
+)
+# Matching a reference list, up to 25 references a request, which the browser sends one after
+# another. A list of 300 takes 12 requests within the burst, and a longer one waits for the budget.
+RESOLVE = Rate(per_minute=20, burst=12)
+# One resolve request at a time, of all clients, takes or waits for a search place, so that lists
+# leave the other places to searches. One request of another client may wait as long as a search
+# can run, and takes the place before the next request of the list that held it.
+RESOLVING = Places(
+    slots=1, slots_per_client=1, wait_seconds=READ_SECONDS, waiting=1, waiting_per_client=1
 )
 # Budgets of one session, so that a stolen cookie spends nothing of its owner's other sessions.
 # Without public search, every search and lookup needs a check.

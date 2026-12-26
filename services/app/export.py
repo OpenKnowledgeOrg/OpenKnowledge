@@ -4,6 +4,7 @@ import json
 import re
 import unicodedata
 from collections.abc import Callable, Iterable
+from itertools import chain, count
 from typing import NamedTuple
 
 from openknowledge_contracts.library import ExportFormat, Reference
@@ -93,13 +94,16 @@ class _Keys:
         base = "".join(
             (
                 _ascii(authors[0][0]) if authors else "",
-                str(reference.year or ""),
+                # Without the minus of a year BC, so that no key has a hyphen but the last below.
+                _ascii(str(reference.year or "")),
                 next((word for word in words if len(word) > 3), ""),
             )
         )
         base = base if base[:1].isalpha() else f"paper{base}"
         candidates = (f"{base}{suffix}" for suffix in ("", *"abcdefghijklmnopqrstuvwxyz"))
-        key = next((k for k in candidates if k not in self._taken), f"{base}-{reference.id}")
+        numbers = chain([""], (f"-{n}" for n in count(2)))
+        fallback = (f"{base}-{reference.id}{suffix}" for suffix in numbers)
+        key = next(k for k in chain(candidates, fallback) if k not in self._taken)
         self._taken.add(key)
         return key
 

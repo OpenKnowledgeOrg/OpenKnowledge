@@ -193,6 +193,7 @@ class CitationIntentScore(BaseModel):
     manifest_sha256: Sha256Hex
     weights_sha256: Sha256Hex
     calibrator_sha256: Sha256Hex
+    approved: bool
     deterministic: bool
 
 

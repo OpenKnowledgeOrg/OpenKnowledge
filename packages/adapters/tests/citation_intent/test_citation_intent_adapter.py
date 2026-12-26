@@ -270,20 +270,23 @@ async def test_only_the_approved_manifest_loads_without_opting_out(
     pkg = _build_synthetic_package(tmp_path / "pkg")
     manifest_sha256 = _sha256(pkg / "manifest.json")
     strict = CitationIntentAdapterConfig(package_dir=pkg, device="cpu")
-    mention = CitationMentionInput(text="we use cite1", char_start=7, char_end=12)
+    mentions = [
+        CitationMentionInput(text="we use cite1", char_start=7, char_end=12),
+        CitationMentionInput(text=None),
+    ]
 
     with pytest.raises(PackageInvalid, match="not the approved"):
         PackagedCitationIntentScorer(strict)
     async with connect(_config(package_dir=pkg, device="cpu")) as scorer:
-        rows, summary = await CitationIntentScoringService(scorer).score_mentions([mention])
-    assert not summary.approved
+        rows, summary = await CitationIntentScoringService(scorer).score_mentions(mentions)
+    assert [summary.approved, *(row.approved for row in rows)] == [False] * 3
     assert rows[0].manifest_sha256 == summary.manifest_sha256 == manifest_sha256
     assert rows[0].weights_sha256 == summary.weights_sha256 == _sha256(pkg / "model.safetensors")
 
     monkeypatch.setitem(APPROVED_PACKAGES, "v-synth-1", manifest_sha256)
     async with connect(strict) as scorer:
-        _, summary = await CitationIntentScoringService(scorer).score_mentions([mention])
-    assert summary.approved
+        rows, summary = await CitationIntentScoringService(scorer).score_mentions(mentions)
+    assert [summary.approved, *(row.approved for row in rows)] == [True] * 3
 
     # Same version and calibrator, other content: no longer the approved package.
     m = json.loads((pkg / "manifest.json").read_text(encoding="utf-8"))
