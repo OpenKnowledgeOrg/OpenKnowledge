@@ -136,6 +136,14 @@ def test_cover_bonus_counts_only_the_words_a_title_keeps() -> None:
     assert bonus(SearchRequest(q="smith graph", flow="topic")) is None
 
 
+def test_sorted_search_requires_each_word_with_either_spelling() -> None:
+    request = SearchRequest(q="smiht and graph", sort="year_desc")
+    body: dict[str, Any] = build_query(request, fixes={"smiht": "smith"})[1]
+    name, topic = body["query"]["bool"]["should"][0]["bool"]["must"]
+    assert [m["multi_match"]["query"] for m in name["bool"]["should"]] == ["smiht", "smith"]
+    assert topic["multi_match"]["query"] == "graph"
+
+
 async def check_indexed_search(origin: str, index: str) -> None:
     """Exercise both services on the real base index created by test_search_e2e."""
     async with search_client(origin) as client:
@@ -243,7 +251,9 @@ async def test_search(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCapture
         body = received.pop()
         assert body["sort"][0]["citationcount"]["order"] == "desc"
         topic = body["query"]["bool"]
-        assert topic["should"][0]["multi_match"]["type"] == "most_fields"
+        required = topic["should"][0]["bool"]["must"]
+        assert [c["multi_match"]["query"] for c in required] == ["test", "topic"]
+        assert all("authors.name" not in c["multi_match"]["fields"] for c in required)
         assert topic["filter"] == [
             {"range": {"year": {"gte": 2012}}},
             {"range": {"citationcount": {"gte": 5}}},

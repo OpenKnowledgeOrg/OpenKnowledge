@@ -4242,6 +4242,36 @@
    "expect": [
     "o225763030"
    ]
+  },
+  {
+   "q": "graph neural networks",
+   "kind": "topic_sorted",
+   "sort": "citations_desc"
+  },
+  {
+   "q": "graph neural networks",
+   "kind": "topic_sorted",
+   "sort": "year_desc"
+  },
+  {
+   "q": "quantum error correction",
+   "kind": "topic_sorted",
+   "sort": "citations_desc"
+  },
+  {
+   "q": "quantum error correction",
+   "kind": "topic_sorted",
+   "sort": "year_desc"
+  },
+  {
+   "q": "soil carbon sequestration",
+   "kind": "topic_sorted",
+   "sort": "citations_desc"
+  },
+  {
+   "q": "soil carbon sequestration",
+   "kind": "topic_sorted",
+   "sort": "year_desc"
   }
  ]
 }

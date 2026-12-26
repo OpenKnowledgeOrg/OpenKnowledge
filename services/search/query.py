@@ -206,18 +206,18 @@ def _best_field(
     }
 
 
-def _in_title_or_authors(text: str) -> JsonValue:
-    # Every term the analyzer makes of the text, all in the title or all in the authors.
-    return {"multi_match": {"query": text, "fields": ["title", "authors.name"], "operator": "and"}}
+def _all_words(
+    q: str,
+    fixes: Mapping[str, str],
+    fields: list[JsonValue],
+    options: dict[str, JsonValue],
+    *,
+    minimum: int = 1,
+) -> JsonValue | None:
+    """Each meaningful word must occur in a field, as written or corrected."""
 
-
-def _cover(q: str, fixes: Mapping[str, str]) -> JsonValue | None:
-    """A bonus for papers whose title or authors hold every word of a short search.
-
-    A surname and a title word, or a few title words, then find the paper even when papers with
-    more citations match one of the words better. A corrected word counts as written or as
-    corrected, as the search looks for both.
-    """
+    def match(text: str) -> JsonValue:
+        return {"multi_match": {"query": text, "fields": fields, "operator": "and", **options}}
 
     def stop(word: str) -> bool:
         return re.sub(r"['’]s$", "", word.lower()) in _STOP
@@ -227,7 +227,7 @@ def _cover(q: str, fixes: Mapping[str, str]) -> JsonValue | None:
         return not stop(word) and not stop(fixes.get(word.lower(), word))
 
     # Some scripts split into many more words than they hold; the bonus stays at a short search.
-    if not 2 <= sum(map(kept, _WORD.findall(q))) <= _COVER_WORDS or is_title(q):
+    if is_title(q) or not minimum <= sum(map(kept, _WORD.findall(q))) <= _COVER_WORDS:
         return None
     every: list[JsonValue] = []
     # One clause per piece between spaces, so the index's analyzer splits it as it split the
@@ -237,13 +237,16 @@ def _cover(q: str, fixes: Mapping[str, str]) -> JsonValue | None:
         if not _WORD.search(written):
             continue
         fixed = _WORD.sub(lambda m: fixes.get(m[0].lower(), m[0]) if kept(m[0]) else " ", piece)
-        clause = _in_title_or_authors(written)
-        every.append(
-            clause
-            if fixed == written
-            else {"bool": {"should": [clause, _in_title_or_authors(fixed)]}}
-        )
-    return {"constant_score": {"filter": {"bool": {"must": every}}, "boost": _COVER_BOOST}}
+        clause = match(written)
+        every.append(clause if fixed == written else {"bool": {"should": [clause, match(fixed)]}})
+    return {"bool": {"must": every}}
+
+
+def _cover(q: str, fixes: Mapping[str, str]) -> JsonValue | None:
+    cover = _all_words(q, fixes, ["title", "authors.name"], {}, minimum=2)
+    if cover is None:
+        return None
+    return {"constant_score": {"filter": cover, "boost": _COVER_BOOST}}
 
 
 def _rescore(mode: str, query: JsonValue, *, keep: int = 1) -> JsonValue:
@@ -296,7 +299,9 @@ def build_query(
                         "query": q,
                         "type": "most_fields",
                         "fields": ["title", "tldr", "abstract"],
-                        "minimum_should_match": "1",
+                        "minimum_should_match": "-1"
+                        if request.sort != "relevance" and is_title(q)
+                        else "1",
                     }
                 }
             )
@@ -310,6 +315,14 @@ def build_query(
             # only it can find a title of nothing but stop words.
             only_stop = not _WORD.search(_without(_STOP, q))
             clauses.append(_best_field(q, added, exact=only_stop, options=options))
+        if request.sort != "relevance" and not is_title(q):
+            # Sorting discards the score, so a weak match cannot be demoted later.
+            fields: list[JsonValue] = ["title", "tldr", "abstract"]
+            if request.flow == "paper":
+                fields.append("authors.name")
+            required = _all_words(q, fixes or {}, fields, options)
+            if required is not None:
+                clauses[0] = required
         if not any(c.isspace() for c in q):
             for kind in dict.fromkeys(_PREFIXES.values()):
                 if kind not in ("DOI", "corpusid"):
