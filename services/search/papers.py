@@ -39,7 +39,7 @@ from openknowledge_contracts.resolve import (
 from openknowledge_contracts.search.papers import PAPERS
 from services.http import Origin, Problem, RateLimited, connected, fetch, read_json
 from services.search import resolve
-from services.search.query import build_lookup, build_query, is_title
+from services.search.query import author_query, build_lookup, build_query, is_title
 from services.search.result import Reply, excerpt
 from services.service_auth import CallerSettings, require_caller
 
@@ -202,7 +202,13 @@ def routes(config: Settings) -> APIRouter:
     async def author(
         request: Request, author_id: AuthorId, query: Annotated[AuthorRequest, Query()]
     ) -> AuthorLookup:
-        raise Problem(503, "upstream_unavailable")
+        auth = store_auth()
+        async with connected(request), slot():
+            reply = await send(author_query(author_id, query), auth, request.state.deadline)
+        try:
+            return reply.author(author_id, query)
+        except ValidationError:
+            raise Problem(503, "upstream_unavailable") from None
 
     @router.post("/papers")
     async def papers(request: Request) -> SearchResponse:

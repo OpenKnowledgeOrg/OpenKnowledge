@@ -11,6 +11,7 @@ from openknowledge_contracts.api import (
     MAX_CITED_AUTHORS,
     MAX_TLDR,
     WINDOW,
+    AuthorRequest,
     Flow,
     Identifier,
     SearchRequest,
@@ -125,16 +126,20 @@ if (d.containsKey('abstract_source') && !(origin instanceof String && origin.len
     origin = 'unknown';
 }
 def authors = null;
+def authorIds = null;
 if (d.authors != null) {
     authors = [];
+    authorIds = [];
     for (int i = 0; i < 5 && i < d.authors.size(); ++i) {
         authors.add(label(d.authors[i]?.name, 256));
+        authorIds.add(identifier(given(d.authors[i]?.authorId), 12));
     }
 }
 def paper = [
     'corpusid': d.corpusid, 'contract_version': d.contract_version,
     'title': label(d.title, 2048), 'venue': label(d.venue, 512),
-    'authors': authors, 'author_count': d.authors == null ? null : d.authors.size(),
+    'authors': authors, 'author_ids': authorIds,
+    'author_count': d.authors == null ? null : d.authors.size(),
     'abstract': prefix(d.abstract, params.abstract_limit),
     'abstract_source': origin,
     'tldr': prefix(d.tldr, params.tldr_limit),
@@ -143,6 +148,14 @@ def paper = [
     'externalids': ['DOI': identifier(ids?.DOI, 1024), 'ArXiv': identifier(ids?.ArXiv, 128),
                     'PubMed': identifier(ids?.PubMed, 32)]
 ];
+if (params.author_id != null && d.authors != null) {
+    for (def a : d.authors) {
+        if (a?.authorId == params.author_id && given(a.name) != null) {
+            paper.author_name = label(given(a.name), 256);
+            break;
+        }
+    }
+}
 if (params.citation) {
     def cited = [];
     for (int i = 0; d.authors != null && i < params.authors_limit && i < d.authors.size(); ++i) {
@@ -371,13 +384,45 @@ def build_lookup(ids: list[str], authors: int = MAX_CITED_AUTHORS) -> dict[str, 
     }
 
 
-def _projection(*, detail: bool, citation: bool, authors: int) -> dict[str, JsonValue]:
+def author_query(author_id: str, query: AuthorRequest) -> dict[str, JsonValue]:
+    field = "year" if query.sort == "year" else "citationcount"
+    body: dict[str, JsonValue] = {
+        "query": {"bool": {"filter": {"term": {"authors.authorId": author_id}}}},
+        "sort": [{field: {"order": "desc", "missing": "_last"}}, {"corpusid": "asc"}],
+        "track_total_hits": True,
+        "from": query.offset,
+        "size": query.limit,
+        **_projection(detail=False, citation=False, authors=MAX_CITED_AUTHORS, author_id=author_id),
+    }
+    if query.offset == 0:
+        body["aggs"] = {
+            "citations": {"sum": {"field": "citationcount"}},
+            "years": {"histogram": {"field": "year", "interval": 1, "min_doc_count": 1}},
+            "fields": _top("s2fieldsofstudy.category"),
+            "venues": _top("venue"),
+        }
+    return body
+
+
+def _top(field: str) -> JsonValue:
+    # Avoid building global ordinals for every venue. Read one original spelling per bucket.
+    return {
+        "terms": {"field": field, "size": 5, "exclude": [""], "execution_hint": "map"},
+        "aggs": {"sample": {"top_hits": {"size": 1, "_source": [field]}}},
+    }
+
+
+def _projection(
+    *, detail: bool, citation: bool, authors: int, author_id: str | None = None
+) -> dict[str, JsonValue]:
     params: dict[str, JsonValue] = {
         "abstract_limit": (MAX_ABSTRACT if detail else 600) + 1,
         "tldr_limit": (MAX_TLDR if detail else 400) + 1,
         "citation": citation,
         "authors_limit": authors,
     }
+    if author_id is not None:
+        params["author_id"] = author_id
     return {
         "_source": False,
         "script_fields": {"paper": {"script": {"source": _PROJECT, "params": params}}},

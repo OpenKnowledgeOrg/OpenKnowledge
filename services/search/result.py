@@ -1,13 +1,19 @@
 """Allowlist the paper fields returned by the papers v2 and v3 indices."""
 
+from collections import Counter
 from datetime import date
 from typing import Literal
 
-from pydantic import BaseModel, Field, NonNegativeInt, PositiveInt
+from pydantic import AliasPath, BaseModel, Field, NonNegativeInt, PositiveInt
 
 from openknowledge_contracts.api import (
     MAX_CITED_AUTHORS,
     WINDOW,
+    AuthorLookup,
+    AuthorMeta,
+    AuthorPage,
+    AuthorRequest,
+    AuthorYear,
     Citation,
     CitedPaper,
     Flow,
@@ -43,6 +49,8 @@ class Source(BaseModel):
     externalids: ExternalIds | None = None
     source_release: ReleaseId | None = None
     authors: list[str | None] | None = Field(default=None, max_length=5)
+    author_ids: list[str | None] | None = Field(default=None, max_length=5)
+    author_name: str | None = None
     author_count: NonNegativeInt | None = None
     # Only in lookups for references.
     cited_authors: list[str | None] | None = Field(default=None, max_length=MAX_CITED_AUTHORS)
@@ -90,6 +98,9 @@ class Hit(BaseModel):
             year=s.year,
             citation_count=s.citationcount,
             authors=s.authors,
+            author_ids=[a if a and a.isascii() and a.isdigit() else None for a in s.author_ids]
+            if s.author_ids is not None
+            else None,
             author_count=s.author_count,
             open_access=s.isopenaccess,
             retracted=None,
@@ -149,12 +160,45 @@ class Suggest(BaseModel):
     spelling: list[Word]
 
 
+class SampleSource(BaseModel):
+    venue: str | None = None
+    s2fieldsofstudy: list[dict[str, str | None]] = Field(default_factory=list)
+
+
+class LabelBucket(BaseModel):
+    key: str
+    source: SampleSource = Field(validation_alias=AliasPath("sample", "hits", "hits", 0, "_source"))
+
+    def label(self) -> str:
+        if self.source.venue:
+            return self.source.venue
+        values = (f.get("category") for f in self.source.s2fieldsofstudy)
+        return next((v for v in values if v and v.lower() == self.key), self.key)
+
+
+class YearBucket(BaseModel):
+    key: float
+    doc_count: int
+
+
+class Buckets[T](BaseModel):
+    buckets: list[T]
+
+
+class Summary(BaseModel):
+    years: Buckets[YearBucket]
+    citations: float = Field(validation_alias=AliasPath("citations", "value"))
+    fields: Buckets[LabelBucket]
+    venues: Buckets[LabelBucket]
+
+
 class Reply(BaseModel):
     timed_out: bool
     terminated_early: bool = False
     shards: Shards = Field(alias="_shards")
     hits: Hits
     suggest: Suggest | None = None
+    aggregations: Summary | None = None
 
     def fixes(self) -> dict[str, str]:
         """The likely spelling of each word that few titles have."""
@@ -186,7 +230,7 @@ class Reply(BaseModel):
             raise Problem(503, "upstream_unavailable")
         return [papers[i] for i in ids if i in papers]
 
-    def page(self, request: SearchRequest, interpretation: Flow | Identifier) -> SearchResponse:
+    def _meta(self, request: SearchRequest | AuthorRequest) -> AuthorMeta:
         self._complete()
         hits, total = self.hits.hits, self.hits.total
         indices = {hit.index for hit in hits}
@@ -196,6 +240,49 @@ class Reply(BaseModel):
             raise Problem(503, "upstream_unavailable")
         end = request.offset + len(hits)
         more = len(hits) == request.limit and (total.relation == "gte" or end < total.value)
+        return AuthorMeta(
+            limit=request.limit,
+            offset=request.offset,
+            next_offset=end if more and end + request.limit <= WINDOW else None,
+            snapshot=next(iter(indices), None),
+        )
+
+    def author(self, author_id: str, request: AuthorRequest) -> AuthorLookup:
+        meta = self._meta(request)
+        total = self.hits.total
+        summary = self.aggregations
+        if total.relation != "eq" or (request.offset == 0 and summary is None):
+            raise Problem(503, "upstream_unavailable")
+        if not total.value:
+            return AuthorLookup(data=None)
+        hits = self.hits.hits
+        counts = Counter(h.source.author_name for h in hits if h.source.author_name)
+        names = [name for name, _ in counts.most_common()]
+        years = (
+            [AuthorYear(year=int(b.key), count=b.doc_count) for b in summary.years.buckets]
+            if summary
+            else []
+        )
+        return AuthorLookup(
+            data=AuthorPage(
+                id=author_id,
+                name=names[0] if names else None,
+                names=names,
+                paper_count=total.value,
+                citation_count=int(summary.citations) if summary else None,
+                first_year=years[0].year if years else None,
+                last_year=years[-1].year if years else None,
+                years=years,
+                fields=[b.label() for b in summary.fields.buckets] if summary else [],
+                venues=[b.label() for b in summary.venues.buckets] if summary else [],
+                papers=[hit.paper() for hit in hits],
+                meta=meta,
+            )
+        )
+
+    def page(self, request: SearchRequest, interpretation: Flow | Identifier) -> SearchResponse:
+        meta = self._meta(request)
+        hits, total = self.hits.hits, self.hits.total
         return SearchResponse(
             data=[hit.paper() for hit in hits],
             meta=SearchMeta(
@@ -203,9 +290,6 @@ class Reply(BaseModel):
                 interpretation=interpretation,
                 total=total.value,
                 total_relation=total.relation,
-                limit=request.limit,
-                offset=request.offset,
-                next_offset=end if more and end + request.limit <= WINDOW else None,
-                snapshot=next(iter(indices), None),
+                **meta.model_dump(),
             ),
         )

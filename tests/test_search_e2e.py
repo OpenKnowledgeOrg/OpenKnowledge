@@ -27,7 +27,7 @@ from openknowledge_pipelines.index_deployment import search_index
 from services.search.query import build_lookup, build_query
 from services.search.result import Reply
 from tests import test_load_e2e as load_e2e
-from tests.test_alpha_search import check_indexed_search
+from tests.test_alpha_search import check_indexed_search, search_client
 from tests.test_load_e2e import BUCKET, FIXTURE, archive, archive_diff, ran
 from tests.test_resolve_papers import check_common_titles, check_resolve
 
@@ -170,6 +170,38 @@ def test_a_base_pass_then_a_diff_pass_keep_the_index_current(ports: dict[str, st
     # One changed word is fine, but unrelated titles sharing "paper" must not match.
     assert paper_ids(ports, title.replace("Medical", "Clinical")) == ["104"]
     assert all(document(ports, key) is not None for key in ("101", "102", "18446744073709551615"))
+    asyncio.run(check_author_pages(f"http://127.0.0.1:{ports['OPENSEARCH_PORT']}"))
+
+
+async def check_author_pages(origin: str) -> None:
+    async with httpx.AsyncClient(base_url=origin) as store:
+        for i, name in enumerate(["A. Doe", "Ann Doe", "Ann Doe", "A. Doe"]):
+            paper = {
+                "corpusid": str(900 + i),
+                "authors": [{"name": "B"}] * 5 + [{"name": name, "authorId": "123"}],
+                "citationcount": 10 - i,
+                "year": 2000 + i,
+                "venue": "Example Conference",
+                "s2fieldsofstudy": [{"category": "Computer Science"}],
+            }
+            (await store.put(f"/papers/_doc/{900 + i}", json=paper)).raise_for_status()
+        (await store.post("/papers/_refresh")).raise_for_status()
+    async with search_client(origin) as client:
+        path = "/api/v1/authors/123"
+        first = (await client.get(path + "?limit=3")).raise_for_status().json()
+        assert first["name"] == "Ann Doe" and first["names"] == ["Ann Doe", "A. Doe"]
+        assert first["paper_count"] == 4 and first["citation_count"] == 34
+        assert first["years"] == [{"year": year, "count": 1} for year in range(2000, 2004)]
+        assert first["venues"] == ["Example Conference"]
+        assert first["fields"] == ["Computer Science"]
+        assert first["papers"][0]["id"] == "900" and first["meta"]["next_offset"] == 3
+        last = (await client.get(path + "?offset=3&sort=year")).raise_for_status().json()
+        assert last["papers"][0]["id"] == "900" and last["meta"]["next_offset"] is None
+        assert last["years"] == [] and last["citation_count"] is None
+        past = await client.get(path + "?offset=4")
+        assert past.raise_for_status().json()["papers"] == []
+        missing = await client.get("/api/v1/authors/999")
+        assert missing.status_code == 404 and missing.json()["code"] == "author_not_found"
 
 
 def test_store_bounds_paper_text_before_transport(ports: dict[str, str]) -> None:

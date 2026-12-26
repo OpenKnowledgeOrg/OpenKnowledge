@@ -145,7 +145,6 @@ class Paper(BaseModel):
     release: ReleaseId | None
     licence: str | None
 
-
     @model_validator(mode="after")
     def align_authors(self) -> Self:
         # Older search services send only names.

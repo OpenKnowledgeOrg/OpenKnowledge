@@ -487,6 +487,7 @@ async def test_public_text_needs_its_own_switch(
         tldr_truncated=True,
         reference_count=1,
         authors=["A. Doe"],
+        author_ids=["123"],
         author_count=1,
         venue="Venue",
         year=2026,
@@ -547,13 +548,18 @@ async def test_public_text_needs_its_own_switch(
 
     # A search service older than the app sends no citation, and the paper page still opens.
     async def older(request: httpx.Request, **_: object) -> bytes:
-        return json.dumps({"data": detail.model_dump(mode="json", exclude={"citation"})}).encode()
+        old = detail.model_dump(mode="json", exclude={"citation", "author_ids"})
+        return json.dumps({"data": old}).encode()
 
     monkeypatch.setattr("services.app.papers.fetch", older)
     async with browser() as c:
         c.headers.update(sender("192.0.2.2"))
         opened = await c.get(PAPERS + "/42")
+        for path in ("1234567890123", "１", "123?offset=191", "123?q=name", "123?sort=name"):
+            refused = await c.get(f"/api/v1/authors/{path}")
+            assert refused.status_code == 400 and refused.json()["code"] == "invalid_parameter"
     assert opened.status_code == 200 and opened.json()["citation"] is None
+    assert opened.json()["author_ids"] == [None]
 
 
 async def test_resolve_route(monkeypatch: pytest.MonkeyPatch) -> None:

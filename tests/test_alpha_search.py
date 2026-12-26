@@ -151,6 +151,7 @@ async def check_indexed_search(origin: str, index: str) -> None:
             assert page["meta"]["interpretation"] == interpretation
             assert [item["id"] for item in page["data"]] == ["101"]
             assert page["data"][0]["authors"] == ["A. Doe", "B. Roe"]
+            assert page["data"][0]["author_ids"] == ["1001", None]
         for query in ({"q": "synthetci", "flow": "topic"}, {"q": "doi:10.1000/example.2"}):
             result = await client.post(PAPERS, json=query)
             assert result.raise_for_status().json()["data"] == []
