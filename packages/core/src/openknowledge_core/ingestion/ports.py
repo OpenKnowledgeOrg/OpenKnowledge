@@ -81,7 +81,11 @@ class ArtifactStore(Protocol):
         ...
 
     async def open_read(self, ref: ObjectRef) -> ByteStream:
-        """Read exactly ``ref.generation``, or raise ObjectChanged if it is gone."""
+        """Read exactly ``ref.generation``, or raise ObjectChanged if it is gone.
+
+        The body ends with an error unless its bytes have the object's CRC32C, so whoever reads it
+        to the end needs no check of its own.
+        """
         ...
 
 

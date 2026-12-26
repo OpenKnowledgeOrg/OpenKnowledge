@@ -193,7 +193,6 @@ forbidden_modules = [
     "httpx",
     "google",
     "duckdb",
-    "google_crc32c",
     "openknowledge_adapters.semantic_scholar",
     "openknowledge_adapters.clickhouse",
     "openknowledge_adapters.batch",

@@ -11,6 +11,7 @@ from gcloud.aio.auth import Token
 from gcloud.aio.storage import Storage
 
 from openknowledge_adapters.gcs.config import GcsConfig
+from openknowledge_adapters.gcs.shard_reader import GCSShardByteSource
 from openknowledge_adapters.gcs.store import GcsArtifactStore, no_credentials, token_failure
 from openknowledge_core.ingestion.errors import IngestionError
 
@@ -66,4 +67,4 @@ class _NoToken:
         return None
 
 
-__all__ = ["GcsArtifactStore", "GcsConfig", "connect"]
+__all__ = ["GCSShardByteSource", "GcsArtifactStore", "GcsConfig", "connect"]
