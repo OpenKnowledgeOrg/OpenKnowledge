@@ -21,6 +21,7 @@ from openknowledge_adapters.clickhouse.client import ClickHouseClient
 from openknowledge_adapters.clickhouse.s2orc_contexts import ClickHouseS2orcContexts
 from openknowledge_contracts.manifests import ObjectPath
 from openknowledge_core.ingestion.errors import TableRejected
+from openknowledge_core.ingestion.models import ContextReleases
 from openknowledge_pipelines import cli
 from tests import test_load_e2e as load_e2e
 from tests.test_embedding_locations_e2e import env, on_gcs
@@ -62,10 +63,10 @@ def mention(
 ROWS = [
     mention(256, 10, MISSING),
     mention(256, 10, MISSING, 1, marker_grade="separable_multiple"),
-    mention(256, 10, MISSING, 2, canonical_occurrence=False),
+    mention(256, 10, MISSING, 2**32, canonical_occurrence=False),
     mention(256, 11, EXISTING),
     mention(256, 12, CANDIDATE),
-    mention(257, 10, MISSING, license_tier="none_or_publisher_oa", license_raw="NONE"),
+    mention(257, 2**32, MISSING, license_tier="none_or_publisher_oa", license_raw="NONE"),
 ]
 
 
@@ -174,7 +175,7 @@ def test_only_canonical_mentions_of_the_missing_cohort_load_and_a_rerun_adds_non
         f"cc_by\t{releases}",
         "256\t10\t1\t256 cites <TARGET_CITE>[10]</TARGET_CITE>, 1.\tseparable_multiple\tfalse\t"
         f"cc_by\t{releases}",
-        "257\t10\t0\t257 cites <TARGET_CITE>[10]</TARGET_CITE>, 0.\tsingle\ttrue\t"
+        "257\t4294967296\t0\t257 cites <TARGET_CITE>[4294967296]</TARGET_CITE>, 0.\tsingle\ttrue\t"
         f"none_or_publisher_oa\t{releases}",
     ]
     join(ports, "", DECEMBER, ROWS)
@@ -245,7 +246,7 @@ def test_an_attempt_that_a_later_one_replaced_cannot_swap(
 
 
 def test_a_newer_release_replaces_every_row_and_an_older_one_is_refused(
-    ports: dict[str, str],
+    ports: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     graph_is(ports, JANUARY[1])
     join(ports, "runs/january", JANUARY, [mention(256, 10, EXISTING), mention(257, 99, MISSING)])
@@ -260,6 +261,18 @@ def test_a_newer_release_replaces_every_row_and_an_older_one_is_refused(
     assert query(ports, recorded) == f"{JANUARY[0]}\n"
 
     join(ports, "runs/older", (DECEMBER[0], JANUARY[1]), ROWS)
+    code, output = load(ports, "runs/older", 3)
+    assert code == 1
+    assert "which is newer than 2026-12-15" in output
+    assert query(ports, LIVE) == now
+
+    # The newer release went live only after the older load had checked for one.
+    held, checks = ClickHouseS2orcContexts.held, iter([True])
+
+    async def late(self: ClickHouseS2orcContexts) -> ContextReleases | None:
+        return None if next(checks, False) else await held(self)
+
+    monkeypatch.setattr(ClickHouseS2orcContexts, "held", late)
     code, output = load(ports, "runs/older", 3)
     assert code == 1
     assert "which is newer than 2026-12-15" in output

@@ -260,10 +260,11 @@ it is.
 
 The control VM streams each `occurrences.parquet` that `success.json` names into a staging copy, checks
 its SHA-256 and the pairs per file, then swaps the copy in with `EXCHANGE TABLES`. Each attempt has its
-own copy, `s2orc_citation_contexts__stage_<id>`, and first drops those of earlier attempts. It loads only
-if the join was judged against the S2 release `citations` holds and the disk has the files' total size
-free. The join does not count the mentions it brings, so `--expect-mentions` is required: without it, a
-join of only some buckets could replace the whole table. For the 2026-12-15 join it is 198186150.
+own copy, `s2orc_citation_contexts__stage_<id>`, and drops those of all others, so of two attempts at
+once at most one finishes. It loads only if the join was judged against the S2 release `citations`
+holds and the disk has the files' total size free. The join does not count the mentions it brings, so
+`--expect-mentions` is required: without it, a join of only some buckets could replace the whole table.
+For the 2026-12-15 join it is 198186150.
 
 A load replaces the whole table: one that fails before the swap leaves the live table as it was, a
 rerun starts over, and an S2ORC release older than the one the table holds is refused. If the swap or
