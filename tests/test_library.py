@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 import socket
+import threading
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import date
@@ -22,6 +23,8 @@ from openknowledge_contracts.library import (
     NewFolder,
     Reference,
 )
+from services.app.export import Entry, Writing
+from services.app.library import _encoded  # pyright: ignore[reportPrivateUsage]
 from services.app.main import create_app
 from services.app.user.database import pool
 from services.app.user.library import Library, LibraryFull, Maxima
@@ -592,7 +595,8 @@ async def test_a_download_that_stalls_is_cut_off_and_frees_its_place(
         # Some 23 MiB of BibTeX, more than the buffers of a connection hold.
         await hosted.database.run("""
             INSERT INTO app.saved_papers (account_id, paper_id, citation, note)
-            SELECT account_id, (1000 + g)::text, citation, repeat('\\', 20000)
+            SELECT account_id, (1000 + g)::text,
+                citation || jsonb_build_object('id', (1000 + g)::text), repeat('\\', 20000)
             FROM app.saved_papers, generate_series(1, 74) g
         """)
         async with raw(url, a) as stalled:
@@ -620,6 +624,53 @@ async def test_a_client_that_leaves_while_its_export_is_built_frees_its_place(
         await asyncio.sleep(0.2)
         gate.set()
         assert (await a.get(f"{LIBRARY}/export", params={"format": "ris"})).is_success
+
+
+async def test_a_paper_saved_again_during_its_export_is_written_once(
+    hosted: Hosted, search: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("services.app.library.EXPORT_PAGE", 2)
+    references = Library.references
+    again: list[httpx.Response] = []
+    async with person(hosted, "user_A") as a:
+
+        async def resaved(*args: object, **kwargs: object) -> object:
+            # Between the first page and the second.
+            if kwargs["after"] is not None and not again:
+                again.append(await a.delete(f"{LIBRARY}/papers/3"))
+                again.append(await a.put(f"{LIBRARY}/papers/3"))
+            return await references(*args, **kwargs)  # pyright: ignore[reportArgumentType]
+
+        for paper in ("3", "1", "2"):
+            await a.put(f"{LIBRARY}/papers/{paper}")
+        monkeypatch.setattr(Library, "references", resaved)
+        exported = await a.get(f"{LIBRARY}/export", params={"format": "csl-json"})
+        assert [r.is_success for r in again] == [True, True]
+        assert [i["DOI"] for i in exported.json()] == ["10.1000/3", "10.1000/1", "10.1000/2"]
+
+
+async def test_an_export_keeps_its_place_until_its_worker_thread_is_done(
+    hosted: Hosted, search: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("services.app.library.EXPORT_SECONDS", 0.3)
+    working = threading.Event()
+    encoded = _encoded
+
+    def slow(writing: Writing, entries: list[Entry], *, done: bool) -> bytes:
+        working.wait(10)
+        return encoded(writing, entries, done=done)
+
+    monkeypatch.setattr("services.app.library._encoded", slow)
+    async with person(hosted, "user_A") as a:
+        await a.put(f"{LIBRARY}/papers/7")
+        ris = {"format": "ris"}
+        late = asyncio.create_task(a.get(f"{LIBRARY}/export", params=ris))
+        await asyncio.sleep(0.6)
+        # Past its time, but the thread still writes: the place stays taken.
+        assert (await a.get(f"{LIBRARY}/export", params=ris)).status_code == 429
+        working.set()
+        assert ((await late).status_code, (await late).json()["code"]) == (503, "export_timeout")
+        assert (await a.get(f"{LIBRARY}/export", params=ris)).is_success
 
 
 async def test_outdated_rows_stay_visible_and_deletable(

@@ -94,6 +94,16 @@ def test_bibtex_reads_back() -> None:
     assert "title" not in fourth and not none
 
 
+def test_bibtex_keys_stay_unique_with_a_year_bc() -> None:
+    papers = [
+        reference("100", title=None, authors=["X"], year=-1),
+        *(reference(str(n), title=None, authors=["X"]) for n in range(2, 29)),
+        reference("1", title=None, authors=["X"]),
+    ]
+    keys = [key for key, *_ in read_bibtex(bibtex([Entry(p, "") for p in papers]))]
+    assert len(set(keys)) == len(papers) and keys[0] == "x1"
+
+
 def test_ris_reads_back() -> None:
     records = ris(ENTRIES).split("ER  - \r\n")
     assert records.pop().strip() == "" and len(records) == 4

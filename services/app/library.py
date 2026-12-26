@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from typing import Annotated
 from uuid import UUID
 
@@ -47,10 +47,11 @@ from services.problem import RateLimited
 EXPORT_PAGE = 20
 MAX_EXPORT_BYTES = 24 * 2**20
 # Cloud Run ends a request of the app after 60 seconds: 20 to build a file and 40 to send it, in
-# pieces small enough that a client that stops reading holds little of it.
+# pieces small enough that a client that stops reading holds little of it, also in the middleware
+# that still sends one when the time is up.
 EXPORT_SECONDS = 20
 SEND_SECONDS = 40
-SEND_PIECE = 2**20
+SEND_PIECE = 2**16
 
 
 def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
@@ -292,6 +293,8 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
         writing = Writing(format)
         chunks: list[bytes] = []
         size = 0
+        # A paper deleted and saved again while the file is built comes back on a later page.
+        written: set[str] = set()
 
         async def page(account: UUID, after: Mark | None) -> Mark | None:
             """Read and write one page. Return where the next begins, if there is one."""
@@ -302,8 +305,12 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
             if read is None:
                 raise Problem(404, "folder_not_found")
             references, mark = read
-            entries = [Entry(reference, note) for reference, note in references]
-            chunk = await run_in_threadpool(_encoded, writing, entries, done=mark is None)
+            entries: list[Entry] = []
+            for reference, note in references:
+                if reference.id not in written:
+                    written.add(reference.id)
+                    entries.append(Entry(reference, note))
+            chunk = await _finished(_encoded, writing, entries, done=mark is None)
             size += len(chunk)
             if size > MAX_EXPORT_BYTES:
                 request.state.outcome = "export_too_large"
@@ -376,6 +383,23 @@ class _Download(StreamingResponse):
         finally:
             self._chunks.clear()
             await self._done()
+
+
+async def _finished[**P, T](work: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+    """Run in a worker thread, and wait for it also when cancelled.
+
+    The thread cannot be stopped, so the places of the caller stay taken while it works.
+    """
+    running = asyncio.ensure_future(run_in_threadpool(work, *args, **kwargs))
+    try:
+        return await asyncio.shield(running)
+    except asyncio.CancelledError:
+        while not running.done():
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait([running])
+        if not running.cancelled():
+            running.exception()
+        raise
 
 
 def _encoded(writing: Writing, entries: list[Entry], *, done: bool) -> bytes:
