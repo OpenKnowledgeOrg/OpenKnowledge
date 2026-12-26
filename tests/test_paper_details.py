@@ -37,6 +37,7 @@ async def test_paper_details() -> None:
         "externalids": {"DOI": "10.1000/example"},
         "authors": ["A. Doe"],
         "cited_authors": ["A. Doe", "B. Roe"],
+        "cited_author_ids": ["123", None],
         "journal": "Journal",
         "volume": "3",
         "pages": "1-9",
@@ -79,6 +80,7 @@ async def test_paper_details() -> None:
         assert paper["authors"] == ["A. Doe"]
         assert paper["citation"] == {
             "authors": ["A. Doe", "B. Roe"],
+            "author_ids": ["123", None],
             "journal": "Journal",
             "volume": "3",
             "pages": "1-9",
