@@ -158,8 +158,10 @@ if (params.author_id != null && d.authors != null) {
 }
 if (params.citation) {
     def cited = [];
+    def citedIds = [];
     for (int i = 0; d.authors != null && i < params.authors_limit && i < d.authors.size(); ++i) {
         cited.add(label(d.authors[i]?.name, 256));
+        citedIds.add(identifier(given(d.authors[i]?.authorId), 12));
     }
     def types = [];
     if (d.publicationtypes instanceof List) {
@@ -172,6 +174,7 @@ if (params.citation) {
     def journal = d.journal instanceof Map ? d.journal : [:];
     def published = given(d.publicationdate);
     paper.cited_authors = cited;
+    paper.cited_author_ids = citedIds;
     paper.journal = label(given(journal.name), 512);
     paper.volume = identifier(given(journal.volume), 64);
     paper.pages = identifier(given(journal.pages), 64);

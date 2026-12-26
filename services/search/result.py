@@ -54,6 +54,7 @@ class Source(BaseModel):
     author_count: NonNegativeInt | None = None
     # Only in lookups for references.
     cited_authors: list[str | None] | None = Field(default=None, max_length=MAX_CITED_AUTHORS)
+    cited_author_ids: list[str | None] | None = Field(default=None, max_length=MAX_CITED_AUTHORS)
     journal: str | None = None
     volume: str | None = None
     pages: str | None = None
@@ -67,6 +68,12 @@ class Fields(BaseModel):
 
 def excerpt(text: str | None, limit: int) -> str | None:
     return text[: limit - 1] + "…" if text and len(text) > limit else text
+
+
+def _author_ids(ids: list[str | None] | None) -> list[str | None] | None:
+    if ids is None:
+        return None
+    return [a if a and a.isascii() and a.isdigit() else None for a in ids]
 
 
 class Hit(BaseModel):
@@ -98,9 +105,7 @@ class Hit(BaseModel):
             year=s.year,
             citation_count=s.citationcount,
             authors=s.authors,
-            author_ids=[a if a and a.isascii() and a.isdigit() else None for a in s.author_ids]
-            if s.author_ids is not None
-            else None,
+            author_ids=_author_ids(s.author_ids),
             author_count=s.author_count,
             open_access=s.isopenaccess,
             retracted=None,
@@ -119,6 +124,7 @@ class Hit(BaseModel):
             published = None
         return Citation(
             authors=s.cited_authors,
+            author_ids=_author_ids(s.cited_author_ids),
             journal=s.journal,
             volume=s.volume,
             pages=s.pages,

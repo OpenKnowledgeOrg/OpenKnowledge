@@ -61,6 +61,7 @@ def cited(paper_id: str) -> CitedPaper:
         licence=None,
         citation=Citation(
             authors=[f"Author {i}" for i in range(6)],
+            author_ids=["123", None, None, None, None, "456"],
             journal="Journal",
             volume="1",
             pages="1-2",
@@ -112,6 +113,7 @@ async def test_two_people_never_see_each_others_library(
     async with person(hosted, "user_A") as a, person(hosted, "user_B") as b:
         saved = (await a.put(f"{LIBRARY}/papers/7")).raise_for_status().json()
         assert saved["paper"]["authors"] == [f"Author {i}" for i in range(6)]
+        assert saved["paper"]["author_ids"] == ["123", None, None, None, None, "456"]
         assert "abstract" not in saved["paper"] and saved["note"] == ""
         # Saving again changes nothing and asks search no more.
         assert (await a.put(f"{LIBRARY}/papers/7")).json() == saved and search == [["7"]]

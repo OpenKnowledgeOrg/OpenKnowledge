@@ -170,11 +170,18 @@ class Citation(BaseModel):
     """What a reference needs beyond a search hit. Unknown values are null or empty."""
 
     authors: list[str | None] = Field(max_length=MAX_CITED_AUTHORS)
+    author_ids: list[AuthorId | None] | None = Field(default=None, max_length=MAX_CITED_AUTHORS)
     journal: str | None = Field(max_length=512)
     volume: str | None = Field(max_length=64)
     pages: str | None = Field(max_length=64)
     publication_date: date | None
     publication_types: list[Annotated[str, Field(max_length=64)]] = Field(max_length=16)
+
+    @model_validator(mode="after")
+    def align_authors(self) -> Self:
+        if self.author_ids is not None and len(self.author_ids) != len(self.authors):
+            self.author_ids = None
+        return self
 
 
 class CitedPaper(Paper):
