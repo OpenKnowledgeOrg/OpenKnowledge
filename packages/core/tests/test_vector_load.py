@@ -277,12 +277,29 @@ async def test_rows_that_do_not_arrive_fail_the_load() -> None:
         await load(store, table)
 
 
+async def test_a_shard_with_fewer_papers_than_loaded_is_refused_before_any_insert() -> None:
+    store, table = await a_run(), Table()
+    await load(store, table)
+    table.inserted.clear()
+    await put_shard(store, PATHS, 0, {0: raw_vectors(1)[0]})
+    await validate(store)
+    dry = await load(store, table, dry_run=True)
+    assert "shards 0 have fewer papers than the table holds" in dry.refusals[0]
+    with pytest.raises(RunRefused, match="shards 0 have fewer papers .* delete those rows"):
+        await load(store, table)
+    assert table.inserted == []
+    assert (await load(store, table, shards="1-3")).already_loaded == 3
+
+
 async def test_papers_left_from_an_earlier_version_of_a_shard_fail_the_load() -> None:
     store, table = await a_run(), Table()
     await load(store, table)
-    await put_shard(store, PATHS, 0, {0: raw_vectors(1)[0]})
+    # Same count as before, but corpus ID 2 is gone and 3 is new: only the post-insert check sees 2.
+    await put_shard(
+        store, PATHS, 0, {corpusid: raw_vectors(3, 7)[i] for i, corpusid in enumerate((0, 1, 3))}
+    )
     await validate(store)
-    with pytest.raises(ShardInvalid, match="1 of the 1 papers of shard 0 and 2 of an earlier"):
+    with pytest.raises(ShardInvalid, match="3 of the 3 papers of shard 0 and 1 of an earlier"):
         await load(store, table)
 
 

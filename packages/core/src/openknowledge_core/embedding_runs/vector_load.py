@@ -61,10 +61,10 @@ class VectorLoad:
 
         Refuses before the first insert unless a validation of the whole run has passed and the
         selected shards are still the ones it checked, if the table holds papers of a shard that
-        has none any more, or if the disk would pass ``max_disk_share``. The disk is checked again
-        before every shard, as other loads and merges use it too, and the load waits there for
-        merges to finish and their old parts to go. A dry run only reports, with what would be
-        refused in ``refusals``.
+        has none any more or holds more papers than a shard's current receipt, or if the disk
+        would pass ``max_disk_share``. The disk is checked again before every shard, as other
+        loads and merges use it too, and the load waits there for merges to finish and their old
+        parts to go. A dry run only reports, with what would be refused in ``refusals``.
         """
         dim = await self._table.dim()
         if command.config.dim != dim:
@@ -88,6 +88,11 @@ class VectorLoad:
         emptied = tuple(
             state.shard for state in states if state.status == "empty" and state.shard in held
         )
+        shrunk = tuple(
+            receipt.shard
+            for receipt in receipts
+            if sum(held.get(receipt.shard, {}).values()) > receipt.rows
+        )
         todo = [receipt for receipt in receipts if held.get(receipt.shard, {}) != _whole(receipt)]
         disk = await self._disk()
         rows = sum(receipt.rows for receipt in todo)
@@ -104,6 +109,7 @@ class VectorLoad:
             refusals=(
                 *await self._unvalidated(command, plan.shards, states),
                 *_emptied(emptied),
+                *_shrunk(shrunk),
                 *_too_full(command, disk, rows, needed),
             ),
         )
@@ -211,6 +217,15 @@ def _emptied(shards: tuple[int, ...]) -> tuple[str, ...]:
     return (
         f"shards {compact(shards)} have no text to embed any more, but the table still holds "
         "papers of them, which lookups would return; delete those rows",
+    )
+
+
+def _shrunk(shards: tuple[int, ...]) -> tuple[str, ...]:
+    if not shards:
+        return ()
+    return (
+        f"shards {compact(shards)} have fewer papers than the table holds, so lookups would keep "
+        "returning removed ones; delete those rows",
     )
 
 

@@ -220,16 +220,17 @@ reads papers from anywhere in the corpus without downloading their shards.
   and `00056` have to be applied before `00057`.
 
 ```sh
-okp embeddings load-vectors --run granite-r2-v1 --bucket openknowledge-508216-curated --shards all --dry-run
-okp embeddings load-vectors --run granite-r2-v1 --bucket openknowledge-508216-curated --shards all
+okp embeddings load-vectors --run granite-r2-v1 --bucket openknowledge-508216-curated --shards all --validation full --dry-run
+okp embeddings load-vectors --run granite-r2-v1 --bucket openknowledge-508216-curated --shards all --validation full
 ```
 
 - **Resuming:** rerun the same command. Every row carries the GCS generation of its shard, so
   shards that are whole are skipped, and shards that are partial or were embedded again are loaded.
-- **Validation first:** the load is refused unless `okp embeddings validate --shards all --name all`
-  has passed, also for a load of a few shards, so an incomplete run cannot be loaded.
-  `--validation` takes another report name. A selected shard that was embedded again since then,
-  or whose receipt now claims other rows, needs a new validation.
+- **Validation first:** the load is refused unless a full validation has passed, also for a load of
+  a few shards, so an incomplete run cannot be loaded. `--validation` defaults to `all`
+  (`validation-all.json`); `granite-r2-v1`'s full validation was saved as `validation-full.json`, so
+  pass `--validation full` for it. A selected shard that was embedded again since then, or whose
+  receipt now claims other rows, needs a new validation.
 - **Checks:** each download must match its CRC32C and the run's config. Each shard's papers are
   counted after its insert and once more at the end.
 - **Shards with fewer papers than before:** the load stops until the old rows are deleted, since
