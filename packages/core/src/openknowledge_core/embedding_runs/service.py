@@ -848,10 +848,15 @@ class RunValidation:
 
 
 def _receipt_problem(state: ShardState) -> str | None:
+    source = state.input
+    if source is None:
+        return f"shard {state.shard}: {state.status}, no current vectors"
+    if source.rows != source.empty_titles + sum(source.rows_by_text_source.values()):
+        return f"shard {state.shard}: input receipt rows disagree with its counts"
     if state.status == "empty":
-        return None if state.input is not None else f"shard {state.shard}: empty without input"
-    done, source = state.vectors, state.input
-    if state.status != "done" or done is None or source is None:
+        return None
+    done = state.vectors
+    if state.status != "done" or done is None:
         return f"shard {state.shard}: {state.status}, no current vectors"
     if done.rows_by_text_source != source.rows_by_text_source:
         return f"shard {state.shard}: rows by text source disagree"

@@ -183,6 +183,13 @@ async def test_a_damaged_validation_report_is_refused() -> None:
         {**whole, "checks": [*checks[:-1], {**checks[-1], "status": "failed"}]},
         {**whole, "checks": [checks[0], {"shard": 1, "status": "done"}, *checks[2:]]},
         {**whole, "checks": [{**checks[0], "status": "empty"}, *checks[1:]]},
+        {
+            **whole,
+            "checks": [
+                {k: v for k, v in checks[0].items() if k != "input_generation"},
+                *checks[1:],
+            ],
+        },
     ):
         data = damaged if isinstance(damaged, bytes) else json.dumps(damaged).encode()
         await store.replace(path, data, content_type="application/json")
@@ -190,7 +197,13 @@ async def test_a_damaged_validation_report_is_refused() -> None:
         assert "is missing, failed or damaged" in refusal
         with pytest.raises(RunRefused, match="is missing, failed or damaged"):
             await InputCleanup(store).cleanup(CleanupInputs(bucket="curated", run=CONFIG.run))
-    emptied = {**whole, "checks": [{"shard": 0, "status": "empty"}, *checks[1:]]}
+    emptied = {
+        **whole,
+        "checks": [
+            {"shard": 0, "status": "empty", "input_generation": checks[0]["input_generation"]},
+            *checks[1:],
+        ],
+    }
     await store.replace(path, json.dumps(emptied).encode(), content_type="application/json")
     with pytest.raises(RunRefused, match="shards 0 changed"):
         await load(store, table)
@@ -341,6 +354,26 @@ async def test_cleanup_requires_matching_input_generations_and_consistent_receip
     with pytest.raises(RunRefused, match="shards 0 changed since"):
         await InputCleanup(store).cleanup(CleanupInputs(bucket="curated", run=CONFIG.run))
     assert str(PATHS.input(0)) in store.objects
+
+    # Inconsistent input total rows fail both fresh validation and cleanup on empty and done shards.
+    await put_shard(store, PATHS, 0, {row: raw_vectors(3, 0)[row] for row in range(3)})
+    await validate(store)
+    for shard in (0, 4):
+        path = PATHS.input_receipt(shard)
+        saved = store.data(path)
+        broken = json.loads(saved)
+        broken["rows"] += 1
+        await store.replace(path, json.dumps(broken).encode(), content_type="application/json")
+        with pytest.raises(RunRefused, match=f"shards {shard} changed since"):
+            await InputCleanup(store).cleanup(CleanupInputs(bucket="curated", run=CONFIG.run))
+        checked = await RunValidation(store, clock).validate(
+            ValidateRun(bucket="curated", run=CONFIG.run, shards="all", name="check")
+        )
+        assert not checked.passed
+        assert any("input receipt rows disagree" in msg for msg in checked.failures)
+        await store.replace(path, saved, content_type="application/json")
+    assert str(PATHS.input(0)) in store.objects
+    assert str(PATHS.input(4)) in store.objects
 
 
 def test_the_int8_values_and_scales_are_written_unchanged(tmp_path: Path) -> None:

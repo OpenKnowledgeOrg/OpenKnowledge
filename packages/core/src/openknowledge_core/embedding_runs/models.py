@@ -399,6 +399,8 @@ class ValidationReport(BaseModel):
     def _passed_without_failures(self) -> Self:
         if self.passed == bool(self.failures):
             raise ValueError("a validation passed if and only if it has no failures")
+        if len({check.input_generation is not None for check in self.checks}) > 1:
+            raise ValueError("either every check records input_generation or none does")
         return self
 
     def covers(self, config: RunConfig, shards: int) -> bool:
