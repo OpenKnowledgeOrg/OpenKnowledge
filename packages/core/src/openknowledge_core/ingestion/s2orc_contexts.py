@@ -105,13 +105,7 @@ class S2orcContextsLoad:
                 f"success.json under {command.prefix} does not list each bucket of that join once"
             )
         releases = ContextReleases(source=inputs.text_release, graph=inputs.end)
-        table = await self._tables.table(GRAPH)
-        graph = held_release(table, await self._applied.latest(table.name, table.uuid))
-        if graph != releases.graph:
-            raise BaseRefused(
-                f"the join was judged against S2 {releases.graph}, but {GRAPH} holds "
-                f"{graph or 'no known release'}"
-            )
+        await self._require_graph(releases)
         await self._refuse_older(releases)
         files = [(result, *_occurrences(command, result)) for result in success.results]
         # The files also hold the cohorts that stay out, so the copy takes less than their size.
@@ -119,6 +113,7 @@ class S2orcContextsLoad:
         uuid = await self._contexts.stage()
         # Another attempt may have swapped since the first check. One that stages from here on drops
         # this copy, so this load cannot replace what that one brings.
+        await self._require_graph(releases)
         await self._refuse_older(releases)
         await self._contexts.require_free(needed)
         expected: dict[str, ContextCounts] = {}
@@ -163,6 +158,15 @@ class S2orcContextsLoad:
             pairs=sum(counts.pairs for counts in staged.values()),
             mentions=total,
         )
+
+    async def _require_graph(self, releases: ContextReleases) -> None:
+        table = await self._tables.table(GRAPH)
+        graph = held_release(table, await self._applied.latest(table.name, table.uuid))
+        if graph != releases.graph:
+            raise BaseRefused(
+                f"the join was judged against S2 {releases.graph}, but {GRAPH} holds "
+                f"{graph or 'no known release'}"
+            )
 
     async def _refuse_older(self, releases: ContextReleases) -> None:
         held = await self._contexts.held()

@@ -9,6 +9,7 @@ import json
 from collections import Counter
 from datetime import date
 from typing import Any
+from uuid import UUID
 
 import httpx
 import pyarrow as pa
@@ -19,9 +20,10 @@ from click.testing import CliRunner
 from openknowledge_adapters import gcs
 from openknowledge_adapters.clickhouse.client import ClickHouseClient
 from openknowledge_adapters.clickhouse.s2orc_contexts import ClickHouseS2orcContexts
+from openknowledge_adapters.clickhouse.tables import ClickHouseAppliedReleases
 from openknowledge_contracts.manifests import ObjectPath
 from openknowledge_core.ingestion.errors import TableRejected
-from openknowledge_core.ingestion.models import ContextReleases
+from openknowledge_core.ingestion.models import AppliedRelease, ContextReleases
 from openknowledge_pipelines import cli
 from tests import test_load_e2e as load_e2e
 from tests.test_embedding_locations_e2e import env, on_gcs
@@ -188,6 +190,15 @@ def test_only_canonical_mentions_of_the_missing_cohort_load_and_a_rerun_adds_non
     assert "brought 3 mentions, not the expected 4" in output
     assert query(ports, LIVE) == december
 
+    missing = CliRunner().invoke(
+        cli.main,
+        ["s2", "load-s2orc-contexts", "--bucket", CURATED, "--prefix", "runs/december"],
+        env=env(ports),
+    )
+    assert missing.exit_code == 2
+    assert "--expect-mentions" in missing.output
+    assert query(ports, LIVE) == december
+
 
 NEW = mention(257, 1, MISSING)
 SECOND = mention(257, 1, MISSING, 1)
@@ -198,6 +209,7 @@ SECOND = mention(257, 1, MISSING, 1)
     [
         ("tier", [NEW | {"license_tier": "new"}], {}, "failed with code"),
         ("number", [NEW | {"license_tier": "1"}], {}, "a grade or tier is not a name"),
+        ("grade_number", [NEW | {"marker_grade": "1"}], {}, "a grade or tier is not a name"),
         ("negative", [NEW | {"cited_corpusid": -1}], {}, "an ID or index is out of range"),
         ("wrapped", [NEW | {"occurrence_index": 2**32 + 1}], {}, "an ID or index is out of range"),
         ("sentence", [NEW | {"marked_sentence": ""}], {}, "a sentence is empty"),
@@ -294,4 +306,21 @@ def test_a_newer_release_replaces_every_row_and_an_older_one_is_refused(
     code, output = load(ports, "runs/older", 3)
     assert code == 1
     assert "which is newer than 2026-12-15" in output
+    assert query(ports, LIVE) == now
+
+    # Citations moved to a newer release after the initial check and before staging finished.
+    latest, graph_checks = ClickHouseAppliedReleases.latest, iter([True])
+
+    async def graph_moved(
+        self: ClickHouseAppliedReleases, target: str, target_uuid: UUID
+    ) -> AppliedRelease | None:
+        found = await latest(self, target, target_uuid)
+        if target == "citations" and not next(graph_checks, False):
+            return None
+        return found
+
+    monkeypatch.setattr(ClickHouseAppliedReleases, "latest", graph_moved)
+    code, output = load(ports, "runs/january", 1)
+    assert code == 1
+    assert "but citations holds no known release" in output
     assert query(ports, LIVE) == now

@@ -84,7 +84,7 @@ class ClickHouseS2orcContexts:
             INSERT.format(
                 staging=identifier(self._staging),
                 cohort=cohort,
-                kept=f"{cohort} = {{wanted:String}} AND canonical_occurrence",
+                kept=f"({cohort} = {{wanted:String}} AND canonical_occurrence)",
             ),
             data=parquet,
             source=releases.source,
