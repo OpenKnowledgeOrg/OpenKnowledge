@@ -801,21 +801,28 @@ class RunValidation:
         failures: list[str] = []
         checks: list[ValidationCheck] = []
         for state in states:
+            problem = _receipt_problem(state)
+            if problem is not None:
+                failures.append(problem)
+                continue
+            source = state.input
+            assert source is not None
             if state.status == "empty":
-                checks.append(ValidationCheck(shard=state.shard, status="empty"))
+                checks.append(
+                    ValidationCheck(
+                        shard=state.shard,
+                        status="empty",
+                        input_generation=source.input.generation,
+                    )
+                )
                 continue
-            done, source = state.vectors, state.input
-            if state.status != "done" or done is None or source is None:
-                failures.append(f"shard {state.shard}: {state.status}, no current vectors")
-                continue
-            if done.rows_by_text_source != source.rows_by_text_source:
-                failures.append(f"shard {state.shard}: rows by text source disagree")
-            if done.rows != sum(source.rows_by_text_source.values()):
-                failures.append(f"shard {state.shard}: {done.rows} rows, inputs say otherwise")
+            done = state.vectors
+            assert done is not None
             checks.append(
                 ValidationCheck(
                     shard=state.shard,
                     status="done",
+                    input_generation=source.input.generation,
                     vectors_generation=done.vectors.generation,
                     rows=done.rows,
                     int8_cosine_min=done.check.int8_cosine_min,
@@ -840,8 +847,27 @@ class RunValidation:
         )
 
 
+def _receipt_problem(state: ShardState) -> str | None:
+    if state.status == "empty":
+        return None if state.input is not None else f"shard {state.shard}: empty without input"
+    done, source = state.vectors, state.input
+    if state.status != "done" or done is None or source is None:
+        return f"shard {state.shard}: {state.status}, no current vectors"
+    if done.rows_by_text_source != source.rows_by_text_source:
+        return f"shard {state.shard}: rows by text source disagree"
+    if done.rows != sum(source.rows_by_text_source.values()):
+        return f"shard {state.shard}: {done.rows} rows, inputs say otherwise"
+    return None
+
+
 async def require_validated(
-    store: RunStore, command: RunCommand, name: str, shards: int, states: Sequence[ShardState]
+    store: RunStore,
+    command: RunCommand,
+    name: str,
+    shards: int,
+    states: Sequence[ShardState],
+    *,
+    require_inputs: bool = False,
 ) -> None:
     """Refuse unless validation ``name`` passed for all ``shards`` and ``states`` are as it saw."""
     path = command.paths.report(f"validation-{name}.json")
@@ -854,13 +880,29 @@ async def require_validated(
             f"{path} is missing, failed or damaged, or does not cover every shard; run "
             f"okp embeddings validate --shards all --name {name} first"
         )
-    checked = {
-        check.shard: (check.status, check.vectors_generation, check.rows)
-        for check in found[0].checks
-    }
-    changed = tuple(state.shard for state in states if checked[state.shard] != _seen(state))
+    by_shard = {check.shard: check for check in found[0].checks}
+    if require_inputs and any(by_shard[state.shard].input_generation is None for state in states):
+        raise RunRefused(
+            f"{path} does not record input generations; run "
+            f"okp embeddings validate --shards all --name {name} again before cleanup"
+        )
+    changed = tuple(
+        state.shard for state in states if not _matches_check(state, by_shard[state.shard])
+    )
     if changed:
         raise RunRefused(f"shards {compact(changed)} changed since {path}; validate again")
+
+
+def _matches_check(state: ShardState, check: ValidationCheck) -> bool:
+    if _receipt_problem(state) is not None:
+        return False
+    expected = (check.status, check.vectors_generation, check.rows)
+    if _seen(state) != expected:
+        return False
+    if check.input_generation is not None:
+        if state.input is None or state.input.input.generation != check.input_generation:
+            return False
+    return True
 
 
 def _seen(state: ShardState) -> tuple[Status, int | None, int | None]:
@@ -881,7 +923,9 @@ class InputCleanup:
         lock = await documents.lock()
         image = None if lock is None else lock.image_digest
         states = await documents.states(range(plan.shards), image)
-        await require_validated(self._store, command, command.validation, plan.shards, states)
+        await require_validated(
+            self._store, command, command.validation, plan.shards, states, require_inputs=True
+        )
 
         async def delete(state: ShardState) -> bool:
             source = state.input

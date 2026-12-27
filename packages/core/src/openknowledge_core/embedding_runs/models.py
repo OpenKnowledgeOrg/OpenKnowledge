@@ -367,6 +367,7 @@ class ValidationCheck(BaseModel):
 
     shard: NonNegativeInt
     status: Literal["done", "empty"]
+    input_generation: PositiveInt | None = None
     vectors_generation: PositiveInt | None = None
     rows: NonNegativeInt | None = None
     int8_cosine_min: float | None = None

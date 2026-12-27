@@ -177,8 +177,11 @@ class VectorLoad:
         shard = receipt.shard
         one = range(shard, shard + 1)
         width = command.config.shard_width
-        if (await self._table.papers(width, one)).get(shard, {}) == _whole(receipt):
+        current = (await self._table.papers(width, one)).get(shard, {})
+        if current == _whole(receipt):
             return
+        if sum(current.values()) > receipt.rows:
+            _require_whole(receipt, current)
         source, rows = scratch / "shard.parquet", scratch / "rows.parquet"
         await download(self._store, command.paths.vectors(shard), receipt.vectors, source)
         written = await asyncio.to_thread(write_lookup_rows, source, rows, command.config, shard)

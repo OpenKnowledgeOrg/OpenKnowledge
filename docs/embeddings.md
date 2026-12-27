@@ -116,8 +116,9 @@ Its sha256 is in every document the run writes, and a changed config needs a new
 - `validate` checks the selected shards from their receipts alone, without downloading
   vectors. Every shard must be `done` or `empty`, the two receipts' counts must agree, and the
   vector object must be the one its receipt names. It writes `reports/validation-<name>.json`.
-- `cleanup-inputs` deletes the exported text once a validation named `all` has passed for
-  every shard. It keeps the receipts; reports and validation read only those.
+- `cleanup-inputs` deletes the exported text once a full validation (default `--validation all`, or
+  `--validation <name>`) has passed for every shard and recorded each shard's input generation. It
+  keeps the receipts; reports and validation read only those.
 
 ## Output: `ok-emb-v1`
 
@@ -344,7 +345,7 @@ okp embeddings export --run granite-r2-v1 --shards all
 okp embeddings embed --run granite-r2-v1 --shards all --parallelism <N> --max-tasks <shards left> --max-vm-hours <from the pilot>
 okp embeddings report --run granite-r2-v1 --shards all --name full
 okp embeddings validate --run granite-r2-v1 --shards all --name all
-okp embeddings cleanup-inputs --run granite-r2-v1
+okp embeddings cleanup-inputs --run granite-r2-v1  # pass --validation <name> if validated under another name; reports predating input-generation checks need a fresh validate first
 ```
 
 - **Single-shard job:** it checks the GPU path first. A task without a GPU stops at once with

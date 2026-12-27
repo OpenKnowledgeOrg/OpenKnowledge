@@ -294,13 +294,53 @@ async def test_a_shard_with_fewer_papers_than_loaded_is_refused_before_any_inser
 async def test_papers_left_from_an_earlier_version_of_a_shard_fail_the_load() -> None:
     store, table = await a_run(), Table()
     await load(store, table)
+    table.inserted.clear()
     # Same count as before, but corpus ID 2 is gone and 3 is new: only the post-insert check sees 2.
+    # A lost reply on that insert must not insert the shard a second time before failing.
     await put_shard(
         store, PATHS, 0, {corpusid: raw_vectors(3, 7)[i] for i, corpusid in enumerate((0, 1, 3))}
     )
     await validate(store)
+    table.lost_answers = 1
     with pytest.raises(ShardInvalid, match="3 of the 3 papers of shard 0 and 1 of an earlier"):
         await load(store, table)
+    assert table.inserted == [0]
+
+
+async def test_cleanup_requires_matching_input_generations_and_consistent_receipts() -> None:
+    store, table = await a_run(), Table()
+    report_path = PATHS.report("validation-all.json")
+    whole = json.loads(store.data(report_path))
+
+    # Older reports without input_generation still work for load-vectors, but cleanup refuses them.
+    legacy = {
+        **whole,
+        "checks": [
+            {k: v for k, v in check.items() if k != "input_generation"} for check in whole["checks"]
+        ],
+    }
+    await store.replace(report_path, json.dumps(legacy).encode(), content_type="application/json")
+    assert (await load(store, table, dry_run=True)).refusals == ()
+    with pytest.raises(RunRefused, match="does not record input generations"):
+        await InputCleanup(store).cleanup(CleanupInputs(bucket="curated", run=CONFIG.run))
+    assert str(PATHS.input(0)) in store.objects
+
+    # Fresh validation records input generations; replacing an empty shard's input invalidates it.
+    await validate(store)
+    await put_shard(store, PATHS, 4, {})
+    with pytest.raises(RunRefused, match="shards 4 changed since"):
+        await InputCleanup(store).cleanup(CleanupInputs(bucket="curated", run=CONFIG.run))
+    assert str(PATHS.input(4)) in store.objects
+
+    # Editing a done shard's input receipt counts also invalidates validation before any delete.
+    await validate(store)
+    receipt_path = PATHS.input_receipt(0)
+    receipt = json.loads(store.data(receipt_path))
+    receipt["rows_by_text_source"]["title_only"] += 1
+    await store.replace(receipt_path, json.dumps(receipt).encode(), content_type="application/json")
+    with pytest.raises(RunRefused, match="shards 0 changed since"):
+        await InputCleanup(store).cleanup(CleanupInputs(bucket="curated", run=CONFIG.run))
+    assert str(PATHS.input(0)) in store.objects
 
 
 def test_the_int8_values_and_scales_are_written_unchanged(tmp_path: Path) -> None:
