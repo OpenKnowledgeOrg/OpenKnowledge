@@ -4,7 +4,7 @@
 services:
   clickhouse:
     pull_policy: never
-    image: clickhouse/clickhouse-server:26.8.22.13@sha256:110d3d1f8e1ed7e451a6b5d85a16761e948ad43bc2d9ddf10b155964a8b2b40c
+    image: clickhouse/clickhouse-server:26.8.76.5@sha256:3aaf0caa693307e5ca94343823afd24d0f3f518eddf1b3ecf887c6283e396ea2
     environment:
       OPENKNOWLEDGE_PASSWORD: openknowledge
       GCS_HMAC_KEY_ID: fake
