@@ -272,7 +272,8 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
     async def disconnect(request: Request, response: Response) -> Disconnected:
         async with remote() as client:
             store, grant = await checked(request)
-            body = await read_body(request, limit=1024)
+            async with limiter.hold(grant.subject, LIBRARY):
+                body = await read_body(request, limit=1024)
             try:
                 connection = Ending.model_validate_json(body).connection if body else None
             except ValidationError:

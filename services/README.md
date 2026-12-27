@@ -107,7 +107,8 @@ session at WorkOS too. Only if WorkOS does not know the session, for example bec
 deleted, does the browser go to `/` instead, as the hosted logout would stay blank. The log shows
 the outcome `signed_out` only if the record was stored. Without it, a copied cookie works until
 WorkOS refuses its next renewal. A record is kept for 15 days, so the maximum session length at
-WorkOS must not be longer than the 14 days above. Later logouts delete old records.
+WorkOS must not be longer than the 14 days above. Later logouts delete old records. Last, logout ends
+a temporary Zotero key at Zotero, within 5 seconds. If that fails, the log shows `zotero_revoke_failed`.
 
 If neither the call nor the hosted logout reached WorkOS, it continues the same session at the next
 sign-in. The callback then changes no account and sets no session cookie. It logs `signed_out` and
@@ -120,7 +121,7 @@ instance with one worker** until they are shared.
 
 | Setting | Value |
 | --- | --- |
-| `OK_ZOTERO_CLIENT_KEY` | Optional OAuth client identifier. Set all three Zotero settings in WorkOS mode to enable sending |
+| `OK_ZOTERO_CLIENT_KEY` | Optional OAuth client identifier. Set all three Zotero settings in WorkOS mode to enable sending, after migration `00006` |
 | `OK_ZOTERO_CLIENT_SECRET` | Zotero OAuth client secret |
 | `OK_ZOTERO_KEY_SECRET` | Separate key from `Fernet.generate_key()`. During rotation use comma-separated keys, newest first |
 | `OK_COOKIE_KEY` | From `Fernet.generate_key()`. A new key signs everybody out |
