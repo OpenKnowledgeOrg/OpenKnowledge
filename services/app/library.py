@@ -35,12 +35,13 @@ from openknowledge_contracts.library import (
 )
 from services.app.export import FORMATS, Entry, Writing
 from services.app.limits import DETAIL, DOWNLOADS, EXPORTS, LIBRARY, LIBRARY_READS, Limiter, Work
-from services.app.papers import search
+from services.app.papers import hide_author_ids, search
 from services.app.settings import Settings
 from services.app.user.identity import Account, Grant
 from services.app.user.library import Library, LibraryFull, Mark, Maxima, unmigrated
 from services.app.user.sessions import Sessions
 from services.http import Problem, connected, read_json
+from services.observability import failure, record_error
 from services.problem import RateLimited
 
 # Saved papers read at once, and the bytes of an export. Cloud Run sends at most 32 MiB in an answer
@@ -76,10 +77,15 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
     router = APIRouter(prefix="/library", dependencies=[Depends(granted)])
 
     async def body[T: BaseModel](
-        request: Request, grant: Grant, model: type[T], pool: Work = LIBRARY
+        request: Request,
+        grant: Grant,
+        model: type[T],
+        pool: Work = LIBRARY,
+        *,
+        limit: int = MAX_LIBRARY_BODY,
     ) -> T:
         async with limiter.admit(grant.subject, pool):
-            return await read_json(request, model, limit=MAX_LIBRARY_BODY)
+            return await read_json(request, model, limit=limit)
 
     @asynccontextmanager
     async def checked(request: Request, grant: Grant) -> AsyncGenerator[Account]:
@@ -100,6 +106,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
                 except Exception as error:
                     # An app that runs before migration 00004. The check names it in the log.
                     if unmigrated(error):
+                        record_error(request, error)
                         raise Problem(503, "library_not_migrated") from None
                     raise
         except Problem as problem:
@@ -133,6 +140,8 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
             page = await store.papers(account.id, query)
         if page is None:
             raise Problem(404, "folder_not_found")
+        for item in page.data:
+            hide_author_ids(item.paper, config)
         return page
 
     @router.post("/saved")
@@ -153,6 +162,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
         async with checked(request, grant) as account:
             saved = await store.find(account.id, paper_id)
         if saved:
+            hide_author_ids(saved.paper, config)
             return saved
         if grant.subject in saving:
             raise RateLimited()
@@ -166,29 +176,40 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
                 raise Problem(404, "paper_not_found")
             # The first check may have renewed the session.
             async with checked(request, sessions.latest(request, grant)) as account:
-                return await store.save(account.id, Reference.of(found.data[0]))
+                reference = Reference.of(found.data[0])
+                hide_author_ids(reference, config)
+                saved = await store.save(account.id, reference)
+                # A concurrent save may have won with an older reference.
+                hide_author_ids(saved.paper, config)
+                return saved
         finally:
             saving.discard(grant.subject)
 
     @router.delete("/papers/{paper_id}", status_code=204)
     async def remove(
-        request: Request, grant: Annotated[Grant, Depends(granted)], paper_id: CorpusId
+        request: Request,
+        grant: Annotated[Grant, Depends(granted)],
+        paper_id: CorpusId,
+        discard_note: bool = False,
     ) -> None:
         store = opened()
         limiter.spend(grant.subject, LIBRARY)
         async with checked(request, grant) as account:
-            await store.remove(account.id, paper_id)
+            await store.remove(account.id, paper_id, discard_note=discard_note)
 
-    @router.put("/papers/{paper_id}/note")
+    @router.put("/papers/{paper_id}/note", response_model=SavedPaper)
     async def note(
         request: Request, grant: Annotated[Grant, Depends(granted)], paper_id: CorpusId
-    ) -> SavedPaper:
+    ) -> SavedPaper | Response:
         store = opened()
-        change = await body(request, grant, NoteChange)
+        change = await body(request, grant, NoteChange, limit=2 * MAX_LIBRARY_BODY)
         async with checked(request, grant) as account:
-            saved = await store.note(account.id, paper_id, change.note)
+            saved = await store.note(account.id, paper_id, change)
         if saved is None:
             raise Problem(404, "paper_not_saved")
+        if saved.note != change.note:
+            return failure(request, 409, "note_changed", note=saved.note)
+        hide_author_ids(saved.paper, config)
         return saved
 
     @router.get("/folders")

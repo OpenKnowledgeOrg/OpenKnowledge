@@ -136,6 +136,14 @@ def test_cover_bonus_counts_only_the_words_a_title_keeps() -> None:
     assert bonus(SearchRequest(q="smith graph", flow="topic")) is None
 
 
+def test_sorted_search_requires_each_word_with_either_spelling() -> None:
+    request = SearchRequest(q="smiht and graph", sort="year_desc")
+    body: dict[str, Any] = build_query(request, fixes={"smiht": "smith"})[1]
+    name, topic = body["query"]["bool"]["should"][0]["bool"]["must"]
+    assert [m["multi_match"]["query"] for m in name["bool"]["should"]] == ["smiht", "smith"]
+    assert topic["multi_match"]["query"] == "graph"
+
+
 async def check_indexed_search(origin: str, index: str) -> None:
     """Exercise both services on the real base index created by test_search_e2e."""
     async with search_client(origin) as client:
@@ -151,6 +159,7 @@ async def check_indexed_search(origin: str, index: str) -> None:
             assert page["meta"]["interpretation"] == interpretation
             assert [item["id"] for item in page["data"]] == ["101"]
             assert page["data"][0]["authors"] == ["A. Doe", "B. Roe"]
+            assert page["data"][0]["author_ids"] == ["1001", None]
         for query in ({"q": "synthetci", "flow": "topic"}, {"q": "doi:10.1000/example.2"}):
             result = await client.post(PAPERS, json=query)
             assert result.raise_for_status().json()["data"] == []
@@ -172,6 +181,7 @@ async def test_search(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCapture
         "abstract": "withheld without a known source",
         "externalids": {"ArXiv": "2401.12345"},
         "authors": ["Test Author"],
+        "author_ids": ["12", "34"],
         "author_count": 1,
     }
     hit = {"_index": "papers-v3-test", "fields": {"paper": [source]}}
@@ -222,6 +232,7 @@ async def test_search(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCapture
         paper = result.json()["data"][0]
         assert paper["release"] == "2026-11-01" and paper["source"] == "s2"
         assert paper["citation_count"] == 0 and paper["authors"] == ["Test Author"]
+        assert not any(paper["author_ids"] or [])
         assert paper["open_access"] is None and paper["retracted"] is None
         clauses = received.pop()["query"]["bool"]["should"]
         assert (
@@ -243,7 +254,9 @@ async def test_search(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCapture
         body = received.pop()
         assert body["sort"][0]["citationcount"]["order"] == "desc"
         topic = body["query"]["bool"]
-        assert topic["should"][0]["multi_match"]["type"] == "most_fields"
+        required = topic["should"][0]["bool"]["must"]
+        assert [c["multi_match"]["query"] for c in required] == ["test", "topic"]
+        assert all("authors.name" not in c["multi_match"]["fields"] for c in required)
         assert topic["filter"] == [
             {"range": {"year": {"gte": 2012}}},
             {"range": {"citationcount": {"gte": 5}}},

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncIterable, Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Literal, Protocol
@@ -16,6 +16,8 @@ from openknowledge_core.ingestion.models import (
     AppliedRelease,
     ByteStream,
     CheckedStream,
+    ContextCounts,
+    ContextReleases,
     DatasetListing,
     DiffChain,
     Duplicates,
@@ -207,6 +209,36 @@ class ReadTables(Protocol):
         self, producer: Producer, clock: Callable[[], datetime], *, full: bool = False
     ) -> BuildReadTablesResult:
         """Bring the read tables current, in place from diffs when possible, else rebuilt."""
+        ...
+
+
+class S2orcContexts(Protocol):
+    """The table of sentences recovered from S2ORC, which each load replaces whole."""
+
+    async def held(self) -> ContextReleases | None:
+        """The releases the live table holds, or None while it is empty."""
+        ...
+
+    async def require_free(self, needed: int) -> None:
+        """Refuse when the disk has fewer than ``needed`` bytes free."""
+        ...
+
+    async def stage(self) -> UUID:
+        """Replace the staging copy with an empty one and return its UUID."""
+        ...
+
+    async def load(
+        self, releases: ContextReleases, source: ObjectPath, parquet: AsyncIterable[bytes]
+    ) -> int:
+        """Insert one file's sentences that S2 lacks into the copy and return the rows written."""
+        ...
+
+    async def staged(self) -> dict[str, ContextCounts]:
+        """What the staging copy holds of each file."""
+        ...
+
+    async def swap(self) -> None:
+        """Exchange the copy with the live table, then drop the old one."""
         ...
 
 

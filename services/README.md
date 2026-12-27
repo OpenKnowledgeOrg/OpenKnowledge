@@ -94,7 +94,9 @@ token runs out.
 
 `GET /api/v1/session` always answers and calls it `unavailable` in the last case. The log names the
 kind of error, and for a sign-in or a full library the account ID, but never an address, token or
-WorkOS ID.
+WorkOS ID. Find the route template by the response’s `X-Request-ID` (`request_id`). For database
+failures the log includes `sqlstate` and the constraint name (`constraint`) when available, never
+the database message, statement, parameters or key values. Server errors leave `account` empty.
 If WorkOS renews a session but its new access token is unusable, the cookie keeps the new refresh
 token and the next request renews again.
 
@@ -185,19 +187,59 @@ invitation. The team manages people in the WorkOS dashboard, in the environment 
 
 The row holds the WorkOS ID and a few dates, but no name or address. It also holds the person's
 library: saved papers, notes, folders and saved searches, also for somebody in the user study whose
-row stays until the study ends. Deleting the row deletes the library with it. Somebody who was
+row stays until the study ends. Deleting the row deletes the library with it, and the feedback the
+person allowed us to answer through the account. Somebody who was
 removed and is invited again gets a new, empty account.
+
+### Feedback
+
+`OK_FEEDBACK=true` mounts the `feedback-kit` package at `POST /api/v1/feedback` for everybody,
+signed in or not. It shares the database of `OK_APP_MODE=workos` and needs migration `00005`, so it
+is off by default and an image without the table starts. `feedback` in `GET /api/v1/session` tells
+the web client whether it is on. The edge, origin and client address checks of search apply. An
+entry holds the topic, the message, the page path, what the form showed with it, such as the page
+title or a paper ID, and an email address only if one was given. Signed in, the form offers a tick
+instead of the address, "You may contact me about this". Only then does the browser send its
+cookie and `X-CSRF-Token`. A missing token or one from a different session gives 403 and stores
+nothing. The usual account check runs with its place and 6 seconds, and the entry holds the
+account's ID. A session that is over stores nothing and answers 401 `signed_out`.
+Deleting an account deletes the feedback linked to it. Entries are deleted after 365 days: at
+every start of the app, then once a day while it runs, and a few with each new entry. This also
+happens while `OK_FEEDBACK` is off. If it fails, the log shows `feedback purge failed`, and the next
+start or day tries again. The app can add and delete entries but not read them, and the request log
+never includes the entry.
+
+Before migration `00005`, run this once as `postgres` in the database:
+
+```sql
+CREATE ROLE feedback_writer NOLOGIN;
+CREATE ROLE feedback_reader NOLOGIN;
+CREATE SCHEMA feedback AUTHORIZATION app_owner;
+GRANT feedback_writer TO app_runtime;
+```
+
+Whoever reads feedback needs `feedback_reader`, which lists entries, marks them and deletes them,
+and reads `id` and `subject` of an account, the WorkOS user with the address. A login of its own
+also needs `CONNECT` on the database. One address can send 5 at once and then one every 6 minutes,
+and everybody together 1,000 a day. Both counts are in the app's memory, so a restart sets them back
+to zero.
 
 ## Public search
 
 Search is `POST /api/v1/papers` with a JSON search request, so the search text never appears in
-a URL. A query string there is refused. Paper pages are `GET /api/v1/papers/{id}`.
-`OK_PUBLIC_SEARCH=true` opens both without login, and `public_search` in `GET /api/v1/session`
-tells the web client so. These two routes then never read a session or call WorkOS or Postgres,
+a URL. A query string there is refused. Paper pages are `GET /api/v1/papers/{id}` and author pages are
+`GET /api/v1/authors/{id}`. Author pages allow up to 6 seconds for papers, then up to 2.5 seconds
+for statistics on the first page. If the statistics time out, the page still returns the papers.
+`OK_PUBLIC_SEARCH=true` opens these routes without login, and `public_search` in `GET /api/v1/session`
+tells the web client so. These routes then never read a session or call WorkOS or Postgres,
 and results end at `PUBLIC_WINDOW` in `services/app/papers.py`. The switch is off by default, needs
 an HTTPS `OK_APP_ORIGIN`, works with login `disabled` or `workos`, and is refused in `dev`.
 Abstracts and TLDRs stay null there, with `text_hidden` true, until `OK_PUBLIC_ABSTRACTS=true`.
 The TLS, `FORWARDED_ALLOW_IPS` and Host rules for WorkOS apply here too.
+
+To suppress author links, set `OK_HIDDEN_AUTHOR_IDS` on the app to a JSON array of 1–12 digit
+strings, e.g. `["123","456"]`. The default is `[]`. Hidden pages return 404. The app keeps names
+but replaces those IDs with null, including in library responses and new saves.
 
 ### Public edge
 
@@ -224,12 +266,12 @@ queue, which only limits at the public edge can prevent.
 Receiving a search body has its own slots, so slow senders never take search slots. Cloudflare
 documents only the `Full` mode of [Request Body Buffering](https://developers.cloudflare.com/rules/configuration-rules/settings/#request-body-buffering)
 as holding a request back until its body is complete, and that is not the default. Searches, paper
-pages and matching references together run or wait with at most 26 requests per client, 49 for two
-clients and 61 in total. With at most 30 account requests, 6 library bodies and 3 exports that makes
-100, the Cloud Run concurrency. Not counted are the first part of a sign-out, which writes to
-Postgres, a request in the moment between two of its places, such as a library change whose body has
-arrived and that now asks for the place of its check, and a download cut off while its client stops
-reading. Requests beyond the places are answered at once.
+pages and matching references together run or wait with at most 26 requests per client, 45 for two
+clients and 57 in total. With at most 30 account requests, 6 library bodies, 3 exports and 4 for
+feedback that makes 100, the Cloud Run concurrency. Not counted are the first part of a sign-out,
+which writes to Postgres, a request in the moment between two of its places, such as a library
+change whose body has arrived and that now asks for the place of its check, and a download cut off
+while its client stops reading. Requests beyond the places are answered at once.
 
 Account requests have places of their own, separate for each thing they wait for, so a WorkOS that
 hangs or a flood of callbacks does not take the places of people whose access token is still valid.
@@ -262,6 +304,12 @@ folders and `OK_LIBRARY_SEARCHES` saved searches (100 each, up to 200). Beyond t
 `409 limit_reached`, and the log shows a warning with the kind that is full and the account ID. A
 filter of saved papers can hold words of a note, so it is sent in a request body: page addresses can
 still reach Cloudflare's security records and Google's small trace sample.
+
+Send `PUT /api/v1/library/papers/{id}/note` with `{"note":"new","previous":"old"}`. Both texts
+allow 20,000 characters each. Omitted `previous` means an empty note. If the stored text matches
+neither value, `409 note_changed` includes the current `note`. Otherwise the saved paper is returned.
+`DELETE /api/v1/library/papers/{id}` returns `409 has_note` for a nonempty note unless confirmed
+with `?discard_note=true`. Success and an already absent paper both give 204.
 
 An export is built in memory, 20 saved papers at a time with a short query each, and sent whole with
 its length, so that a download cut off shows as failed. Three exports may be in memory at once, one

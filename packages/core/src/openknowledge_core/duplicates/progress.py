@@ -21,7 +21,6 @@ from uuid import uuid4
 
 from openknowledge_core.duplicates.commands import DetectBatch
 from openknowledge_core.duplicates.ports import ExportStore
-from openknowledge_core.ingestion.errors import TransientError
 from openknowledge_core.ingestion.exports import PARQUET, retried
 
 log = logging.getLogger(__name__)
@@ -72,10 +71,10 @@ class DetectionJournal:
         self._closed = False
         self._peak = 0
         self._lock = asyncio.Lock()
-        self._tasks: list[asyncio.Task[None]] = []
+        self._termination: asyncio.Task[None] | None = None
 
     async def __aenter__(self) -> Self:
-        self._tasks.append(asyncio.create_task(self.heartbeat()))
+        self._heartbeat = asyncio.create_task(self.heartbeat())
         with suppress(NotImplementedError, RuntimeError, ValueError):  # not on the main thread
             self._loop.add_signal_handler(signal.SIGTERM, self._on_sigterm)
         return self
@@ -89,9 +88,11 @@ class DetectionJournal:
         self._closed = True
         with suppress(NotImplementedError, RuntimeError, ValueError):
             self._loop.remove_signal_handler(signal.SIGTERM)
-        for task in self._tasks:
-            task.cancel()
-        await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._heartbeat.cancel()
+        await asyncio.gather(self._heartbeat, return_exceptions=True)
+        if self._termination is not None:
+            await self._termination
+            return
         self._data["status"] = "failed" if error else "completed"
         if error:
             text = "".join(traceback.format_exception(error))
@@ -108,17 +109,19 @@ class DetectionJournal:
             log.exception("Could not save the final duplicate progress")
 
     def _on_sigterm(self) -> None:
-        log.warning("SIGTERM received, saving duplicate progress")
-        self._tasks.append(asyncio.create_task(self._terminated()))
+        if self._termination is None:
+            log.warning("SIGTERM received, saving duplicate progress")
+            self._termination = asyncio.create_task(self._terminated())
 
     async def _terminated(self) -> None:
         """Batch sends SIGTERM before it kills a preempted or overdue task."""
         self._data["status"] = "terminated"
         try:
-            await self.save("terminated")
+            async with asyncio.timeout(5):
+                await self.save("terminated")
         finally:
-            self._loop.remove_signal_handler(signal.SIGTERM)
-            os.kill(os.getpid(), signal.SIGTERM)
+            # PID 1 can ignore a re-raised SIGTERM in the Batch container.
+            os._exit(128 + signal.SIGTERM)
 
     def record(self, phase: str, rows: int | None, file: Path | None) -> None:
         """Called synchronously on the detector thread, never the storage event loop."""
@@ -143,25 +146,29 @@ class DetectionJournal:
             dest = self._paths.output("partial", self.attempt, file.name)
             with file.open("rb") as stream:
                 digest = await asyncio.to_thread(hashlib.file_digest, stream, "sha256")
-            obj = await retried(
-                partial(self._store.replace_file, dest, file, content_type=PARQUET), self._delays
-            )
-            event.update(
-                file=file.name,
-                sha256=digest.hexdigest(),
-                generation=obj.ref.generation,
-                size=obj.size,
-            )
+            try:
+                obj = await retried(
+                    partial(self._store.replace_file, dest, file, content_type=PARQUET),
+                    self._delays,
+                )
+            except Exception:
+                log.warning("Duplicate diagnostic upload failed for %s", file.name, exc_info=True)
+                event["missing_file"] = file.name
+            else:
+                event.update(
+                    file=file.name,
+                    sha256=digest.hexdigest(),
+                    generation=obj.ref.generation,
+                    size=obj.size,
+                )
         async with self._lock:
             self._sample()
             event["elapsed_s"] = self._data["elapsed_s"]
             self._events.append(event)
             try:
                 await self._write()
-            except TransientError:
-                if file:
-                    raise
-                log.warning("Duplicate progress write delayed during %s", phase)
+            except Exception:
+                log.warning("Duplicate progress write delayed during %s", phase, exc_info=True)
 
     async def _write(self) -> None:
         dest = self._paths.output("partial", self.attempt, self._file.name)

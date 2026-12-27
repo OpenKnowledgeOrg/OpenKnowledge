@@ -11,7 +11,7 @@ permissions:
 env:
   UV_VERSION: "0.14.0"
   # The image infra deploys. The migration tests run its clickhouse binary.
-  CLICKHOUSE_IMAGE: "clickhouse/clickhouse-server:26.8.22.13@sha256:110d3d1f8e1ed7e451a6b5d85a16761e948ad43bc2d9ddf10b155964a8b2b40c"
+  CLICKHOUSE_IMAGE: "clickhouse/clickhouse-server:26.8.76.5@sha256:3aaf0caa693307e5ca94343823afd24d0f3f518eddf1b3ecf887c6283e396ea2"
 
 concurrency:
   group: checks-${{ github.ref }}

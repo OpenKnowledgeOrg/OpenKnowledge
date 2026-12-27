@@ -3,7 +3,7 @@ from typing import Annotated, Self
 from cryptography.fernet import Fernet
 from pydantic import AfterValidator, Field, SecretStr, model_validator
 
-from openknowledge_contracts.api import LoginMode
+from openknowledge_contracts.api import AuthorId, LoginMode
 from openknowledge_contracts.library import MAX_FOLDERS, MAX_SAVED_PAPERS, MAX_SAVED_SEARCHES
 from services.http import Origin, Token
 from services.service_auth import CallerSettings
@@ -23,6 +23,7 @@ class Settings(CallerSettings):
     # Cloudflare adds it to every request, so nobody else reaches a hosted app.
     ok_edge_secret: Annotated[Token, Field(min_length=32)] | None = None
     ok_search_url: Origin | None = None
+    ok_hidden_author_ids: frozenset[AuthorId] = frozenset()
     ok_public_search: bool = False
     ok_public_abstracts: bool = False
     workos_client_id: str | None = Field(default=None, pattern=r"^client_[A-Za-z0-9]+$")
@@ -42,6 +43,8 @@ class Settings(CallerSettings):
     ok_library_papers: int = Field(default=5_000, ge=1, le=MAX_SAVED_PAPERS)
     ok_library_folders: int = Field(default=100, ge=1, le=MAX_FOLDERS)
     ok_library_searches: int = Field(default=100, ge=1, le=MAX_SAVED_SEARCHES)
+    # Needs the table of migration 00005, so it stays off until that has run.
+    ok_feedback: bool = False
 
     @property
     def hosted(self) -> bool:
@@ -73,6 +76,8 @@ class Settings(CallerSettings):
                 )
             if self.ok_search_url and self.ok_search_url.scheme != "https":
                 raise ValueError("WorkOS mode requires HTTPS search")
+        if self.ok_feedback and self.ok_app_mode != "workos":
+            raise ValueError("OK_FEEDBACK needs the database of OK_APP_MODE=workos")
         if self.hosted and not self.ok_edge_secret:
             raise ValueError("Login and public search require OK_EDGE_SECRET")
         if self.ok_app_mode == "dev":

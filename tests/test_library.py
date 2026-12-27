@@ -61,6 +61,7 @@ def cited(paper_id: str) -> CitedPaper:
         licence=None,
         citation=Citation(
             authors=[f"Author {i}" for i in range(6)],
+            author_ids=["123", None, None, None, None, "456"],
             journal="Journal",
             volume="1",
             pages="1-2",
@@ -102,6 +103,67 @@ async def person(hosted: Hosted, subject: str) -> AsyncGenerator[httpx.AsyncClie
         yield browser
 
 
+@pytest.fixture
+def hidden_author(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OK_HIDDEN_AUTHOR_IDS", '["456"]')
+
+
+async def test_hidden_author_links(
+    hidden_author: None, hosted: Hosted, search: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with person(hosted, "user_A") as client:
+        saved = (await client.put(f"{LIBRARY}/papers/7")).raise_for_status().json()
+        assert saved["paper"]["author_ids"] == ["123", None, None, None, None, None]
+        [(stored,)] = await hosted.database.run(
+            "SELECT citation->'author_ids'->>5 FROM app.saved_papers"
+        )
+        assert stored is None
+        await hosted.database.run(
+            """UPDATE app.saved_papers SET citation =
+               jsonb_set(citation, '{author_ids,5}', '"456"')"""
+        )
+        page = (await client.get(f"{LIBRARY}/papers")).raise_for_status().json()
+        assert page["data"][0]["paper"] == saved["paper"]
+        again = await client.put(f"{LIBRARY}/papers/7")
+        assert again.raise_for_status().json()["paper"] == saved["paper"]
+        changed = await client.put(f"{LIBRARY}/papers/7/note", json={"note": "Read"})
+        assert changed.raise_for_status().json()["paper"] == saved["paper"]
+
+        paper = cited("7").model_dump(mode="json")
+        paper["author_ids"] = ["456"]
+        meta = dict(
+            flow="paper",
+            interpretation="paper",
+            limit=10,
+            offset=0,
+            total=1,
+            total_relation="eq",
+            next_offset=None,
+            snapshot="papers-test",
+        )
+
+        async def answer(request: httpx.Request, **_: object) -> bytes:
+            if request.url.path.endswith("/resolve"):
+                match = dict(status="matched", by="doi", papers=[paper])
+                return json.dumps(dict(data=[match], snapshot="papers-test")).encode()
+            if request.url.path.endswith("/7"):
+                detail = dict(
+                    paper, snapshot="papers-test", abstract_truncated=False, tldr_truncated=False
+                )
+                return json.dumps(dict(data=detail)).encode()
+            return json.dumps(dict(data=[paper], meta=meta)).encode()
+
+        monkeypatch.setattr("services.app.papers.fetch", answer)
+        papers = "/api/v1/papers"
+        found = await client.post(papers, json={"q": "Paper"})
+        assert found.raise_for_status().json()["data"][0]["author_ids"] == [None]
+        detail = (await client.get(f"{papers}/7")).raise_for_status().json()
+        assert detail["citation"]["author_ids"] == saved["paper"]["author_ids"]
+        refs = {"references": [{"doi": "10.1000/7"}]}
+        resolved = await client.post(f"{papers}/resolve", json=refs)
+        assert resolved.raise_for_status().json()["data"][0]["papers"][0]["author_ids"] == [None]
+
+
 async def test_two_people_never_see_each_others_library(
     hosted: Hosted,
     search: list[list[str]],
@@ -112,6 +174,7 @@ async def test_two_people_never_see_each_others_library(
     async with person(hosted, "user_A") as a, person(hosted, "user_B") as b:
         saved = (await a.put(f"{LIBRARY}/papers/7")).raise_for_status().json()
         assert saved["paper"]["authors"] == [f"Author {i}" for i in range(6)]
+        assert saved["paper"]["author_ids"] == ["123", None, None, None, None, "456"]
         assert "abstract" not in saved["paper"] and saved["note"] == ""
         # Saving again changes nothing and asks search no more.
         assert (await a.put(f"{LIBRARY}/papers/7")).json() == saved and search == [["7"]]
@@ -395,7 +458,7 @@ async def test_a_change_whose_answer_got_lost_can_be_repeated(
             lambda: a.put(f"{LIBRARY}/papers/7/note", json={"note": "Read again"}),
             lambda: a.put(inside),
             lambda: a.delete(inside),
-            lambda: a.delete(f"{LIBRARY}/papers/7"),
+            lambda: a.delete(f"{LIBRARY}/papers/7?discard_note=true"),
         ):
             first, again = await send(), await send()
             assert first.is_success and (first.status_code, first.text) == (
@@ -403,6 +466,37 @@ async def test_a_change_whose_answer_got_lost_can_be_repeated(
                 again.text,
             )
         assert search == [["7"]]
+
+
+async def test_concurrent_note_edits_and_removal(
+    hosted: Hosted,
+    search: list[list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
+    paper = f"{LIBRARY}/papers/7"
+    async with person(hosted, "user_A") as a:
+        (await a.put(paper)).raise_for_status()
+        original = {"note": PRIVATE[0]}
+        (await a.put(f"{paper}/note", json=original)).raise_for_status()
+        edits = [{"previous": PRIVATE[0], "note": f"private draft {i}"} for i in range(2)]
+        answers = await asyncio.gather(
+            *(confirmed(sender(a, "PUT", "papers/7/note", edit)) for edit in edits)
+        )
+        saved, conflict = sorted(answers, key=lambda answer: answer.status_code)
+        assert (saved.status_code, conflict.status_code) == (200, 409)
+        stored = saved.json()["note"]
+        assert stored in {edit["note"] for edit in edits}
+        assert conflict.json()["code"] == "note_changed" and conflict.json()["note"] == stored
+        late = await a.put(f"{paper}/note", json=original)
+        assert late.status_code == 409 and late.json()["note"] == stored
+        refused = await a.delete(paper)
+        assert (refused.status_code, refused.json()["code"]) == (409, "has_note")
+        assert (await a.put(paper)).json()["note"] == stored
+        assert (await a.delete(paper, params={"discard_note": True})).status_code == 204
+        assert (await a.delete(paper)).status_code == 204
+        assert "private note" not in caplog.text and "private draft" not in caplog.text
 
 
 async def test_two_people_writing_in_a_burst_get_everything_stored(
@@ -466,7 +560,7 @@ async def test_a_burst_past_the_account_places_is_told_to_come_back(
 ) -> None:
     gate = asyncio.Event()
 
-    async def held(*_: object) -> None:
+    async def held(*_: object, discard_note: bool) -> None:
         await gate.wait()
 
     monkeypatch.setattr(Library, "remove", held)
@@ -488,7 +582,7 @@ async def test_a_note_of_the_longest_characters_fits(
         await a.put(f"{LIBRARY}/papers/7")
         # As a browser sends it, and with every character escaped as a surrogate pair.
         for ascii in (False, True):
-            body = json.dumps({"note": note}, ensure_ascii=ascii)
+            body = json.dumps({"note": note, "previous": note if ascii else ""}, ensure_ascii=ascii)
             headers = {"Content-Type": "application/json"}
             changed = await a.put(f"{LIBRARY}/papers/7/note", content=body, headers=headers)
             assert changed.status_code == 200 and changed.json()["note"] == note
@@ -729,3 +823,4 @@ async def test_a_database_without_the_library_is_named_in_the_log(
     assert refused.status_code == 503
     [event] = [json.loads(r.getMessage()) for r in caplog.records if r.levelname == "ERROR"]
     assert event["exception"] == "library_not_migrated"
+    assert event["sqlstate"] == "42P01" and event["account"] is None

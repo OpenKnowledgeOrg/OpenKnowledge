@@ -43,6 +43,7 @@ DERIVED = {
     "paper_links",
     "paper_flags",
     "paper_vectors",
+    "s2orc_citation_contexts",
 }
 
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import multiprocessing
+import signal
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,7 @@ from openknowledge_core.duplicates import (
     ExportManifest,
     select_subset_parts,
 )
+from openknowledge_core.duplicates.progress import DetectionJournal
 from openknowledge_core.duplicates.quality_gate import GateConfig, apply_gate, final_audit
 from openknowledge_core.ingestion.errors import StoreUnavailable
 from openknowledge_core.ingestion.models import StoredObject
@@ -651,3 +654,57 @@ async def test_failed_detector_keeps_only_partial_results() -> None:
     assert "in detect" in progress["error"]["traceback"]
     assert await store.stat(command.paths.output("counts.json")) is None
     assert await store.stat(command.paths.output("attempt.json")) is None
+
+
+async def test_failed_diagnostics_do_not_block_final_outputs() -> None:
+    class UnavailableDiagnostics(FakeStore):
+        async def replace_file(
+            self, path: ObjectPath, file: Path, *, content_type: str
+        ) -> StoredObject:
+            if file.name == "p1.parquet" or (
+                file.name == "progress.json"
+                and json.loads(await asyncio.to_thread(file.read_text))["status"] == "running"
+            ):
+                raise StoreUnavailable("diagnostics offline")
+            return await super().replace_file(path, file, content_type=content_type)
+
+    class Detector(_FakeDetector):
+        async def detect(self, options: DetectOptions) -> DetectResult:
+            assert options.progress and options.temp_dir
+            path = options.temp_dir / "p1.parquet"
+            path.write_bytes(b"partial pairs")
+            await asyncio.to_thread(options.progress, "p1", 3, path)
+            return await super().detect(options)
+
+    store = UnavailableDiagnostics()
+    _seed_store_export(store)
+    command = DetectBatch(bucket="curated", export_id="20261207")
+    await DuplicateBatchDetection(store=store, detector=Detector(), retry_delays=()).run(command)
+    attempt = json.loads(store.data(command.paths.output("counts.json")))["attempt"]
+    journal = json.loads(store.data(command.paths.output("partial", attempt, "progress.json")))
+    assert journal["status"] == "completed"
+    assert any(e.get("missing_file") == "p1.parquet" for e in journal["events"])
+
+
+def _stop_during_detection(root: Path) -> None:
+    async def run() -> None:
+        command = DetectBatch(bucket="curated", export_id="20261207")
+        async with DetectionJournal(FakeStore(), command, "a" * 64, root, ()) as journal:
+            await journal.save("download")
+            signal.raise_signal(signal.SIGTERM)
+            await asyncio.sleep(10)
+
+    asyncio.run(run())
+
+
+def test_sigterm_saves_progress_and_exits(tmp_path: Path) -> None:
+    worker = multiprocessing.get_context("spawn").Process(
+        target=_stop_during_detection, args=(tmp_path,)
+    )
+    worker.start()
+    worker.join(timeout=15)
+    if worker.is_alive():
+        worker.kill()
+        worker.join()
+    assert worker.exitcode == 143
+    assert json.loads((tmp_path / "progress.json").read_text())["status"] == "terminated"
