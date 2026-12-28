@@ -22,10 +22,11 @@ from prefect.deployments.runner import RunnerDeployment
 from prefect.flows import load_flow_from_entrypoint
 from prefect.settings import PREFECT_API_URL, Profile, temporary_settings
 
-from openknowledge_adapters import batch
+from openknowledge_adapters import batch, clickhouse, gcs
 from openknowledge_adapters.batch.jobs import job_spec
 from openknowledge_contracts.manifests import ObjectPath, ShardReceipt
 from openknowledge_contracts.sources import SOURCES
+from openknowledge_core.embedding_runs.commands import ExportResult
 from openknowledge_core.ingestion import (
     DownloadDataset,
     DownloadDatasetService,
@@ -1092,3 +1093,63 @@ def test_embedding_run_commands_are_listed() -> None:
     result = CliRunner().invoke(main, ["embeddings", "--help"])
     for name in ("plan", "export", "embed", "embed-shard", "report", "validate", "cleanup-inputs"):
         assert f"  {name} " in result.output
+
+
+def okp_run(command: str, run: str, *args: str) -> tuple[int, str]:
+    options = ["--run", run, "--bucket", "curated", *args]
+    result = CliRunner().invoke(cli.main, ["embeddings", command, *options], terminal_width=200)
+    return result.exit_code, result.output
+
+
+def test_only_plan_and_export_name_topic_runs_and_the_rest_refuse_them() -> None:
+    topic, granite = "openalex-topic-v2-r1", "granite-r2-v1"
+    shards = ("--shards", "all")
+    for name, options in (("plan", ()), ("export", shards)):
+        _, output = okp_run(name, topic, "--help")
+        assert f"one of {granite}, or the topic run, one of {topic};" in output
+        code, output = okp_run(name, "other", *options)
+        assert code == 2 and f"embedding runs: {granite}; topic runs: {topic}" in output, output
+        code, output = okp_run(name, "A", *options)
+        assert code == 2 and f"{granite}, or a topic run, one of {topic}" in output, output
+    for name, options in (
+        ("embed", (*shards, "--max-tasks", "1", "--max-vm-hours", "1")),
+        ("embed-shard", ("--shard", "0")),
+        ("report", (*shards, "--name", "all")),
+        ("validate", (*shards, "--name", "all")),
+        ("cleanup-inputs", ()),
+    ):
+        assert "topic" not in okp_run(name, topic, "--help")[1]
+        code, output = okp_run(name, topic, *options)
+        assert code == 2 and f"no run '{topic}'; known runs: {granite}\n" in output, output
+
+
+def test_export_reads_the_source_of_its_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    read: list[str] = []
+
+    class Export:
+        def __init__(self, *, source: str, **_: object) -> None:
+            read.append(source)
+
+        async def export(self, command: object) -> ExportResult:
+            return ExportResult(selected=0, exported=(), skipped=0, rows=0)
+
+    @asynccontextmanager
+    async def opened(*_: object, **__: object) -> AsyncGenerator[SimpleNamespace]:
+        yield SimpleNamespace(embedding_inputs="embedding", topic_inputs="topic", applied=None)
+
+    def managed(limits: object) -> None: ...
+
+    monkeypatch.setattr(cli, "_require_managed_server", managed)
+    monkeypatch.setattr(deployments, "one_clickhouse_reader", opened)
+    monkeypatch.setattr(admission, "execution", opened)
+    monkeypatch.setattr(gcs, "connect", opened)
+    monkeypatch.setattr(clickhouse, "connect", opened)
+    monkeypatch.setattr(bootstrap, "InputExport", Export)
+    for name, value in LOAD_ENV.items():
+        monkeypatch.setenv(name, value)
+    for run in ("granite-r2-v1", "openalex-topic-v2-r1"):
+        code, output = okp_run("export", run, "--shards", "all")
+        assert code == 0, output
+    assert read == ["embedding", "topic"]

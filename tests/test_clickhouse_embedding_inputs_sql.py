@@ -4,13 +4,17 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
 import pyarrow as pa
 import pyarrow.parquet as pq
+from pydantic import HttpUrl, SecretStr
 
+from openknowledge_adapters.clickhouse import ClickHouseConfig, connect
 from openknowledge_adapters.clickhouse.embedding_inputs import (
     INPUT_SQL,
     SHARD_PAPERS_SQL,
     TABLES,
+    TOPIC_INPUT_SQL,
 )
 from openknowledge_adapters.clickhouse.export import (
     ExportLimits,
@@ -62,6 +66,54 @@ def test_input_rows_follow_the_search_rule_in_corpusid_order(tmp_path: Path) -> 
     table = pq.read_table(parquet)  # pyright: ignore[reportUnknownMemberType]
     types = dict(zip(table.schema.names, table.schema.types, strict=True))
     assert (types["title"], types["corpusid"]) == (pa.string(), pa.uint64())
+
+
+@needs_clickhouse
+def test_topic_rows_are_the_live_papers_without_a_chosen_work(tmp_path: Path) -> None:
+    unchosen = """
+        INSERT INTO papers (corpusid, title, authors, externalids, source_release, is_deleted)
+        VALUES (6, 'unchosen match', [], {}, '2026-11-01', 0);
+        INSERT INTO paper_abstract_best VALUES (6, 'its abstract', 's2', NULL);
+        INSERT INTO paper_xwalk VALUES (6, 60, 'title', 2, false, false);
+    """
+    rows = clickhouse_local(
+        f"{up()}{ROWS}{unchosen}{TOPIC_INPUT_SQL} FORMAT JSONEachRow;\n",
+        tmp_path / "db",
+        start="0",
+        stop="100",
+    )
+    # 2 is deleted; 3 and 4 have a chosen work.
+    assert rows == [
+        {"corpusid": 1, "title": "new title", "abstract": "own abstract", "abstract_source": "s2"},
+        {"corpusid": 5, "title": "no abstract", "abstract": None, "abstract_source": None},
+        {
+            "corpusid": 6,
+            "title": "unchosen match",
+            "abstract": "its abstract",
+            "abstract_source": "s2",
+        },
+    ]
+
+
+async def test_each_source_names_the_query_it_sends(tmp_path: Path) -> None:
+    sent: list[str] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request.content.decode())
+        return httpx.Response(200, content=b"")
+
+    config = ClickHouseConfig(
+        url=HttpUrl("http://clickhouse:8123"),
+        user="reader",
+        password=SecretStr("dev"),
+        timeout_seconds=1,
+    )
+    async with connect(config, transport=httpx.MockTransport(answer)) as ch:
+        for source, query in ((ch.embedding_inputs, INPUT_SQL), (ch.topic_inputs, TOPIC_INPUT_SQL)):
+            await source.export_inputs(0, 100, tmp_path / "shard.parquet")
+            assert await source.input_query() == query
+            assert sent.pop() == f"{query} FORMAT Parquet"
+    assert INPUT_SQL != TOPIC_INPUT_SQL
 
 
 @needs_clickhouse

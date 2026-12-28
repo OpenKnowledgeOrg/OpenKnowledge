@@ -3,7 +3,8 @@
 A run embeds every paper with one model and one set of settings. Its shards are fixed ranges of
 corpus IDs, so a later call with ``--shards all`` finds the shards a pilot already did by their
 receipts and skips them. Every document a run writes carries the sha256 of its config, so
-vectors of two configs never mix under one run.
+vectors of two configs never mix under one run. A topic run has the same shards and exported
+text, but only of the papers without an OpenAlex work, and a classifier in place of the encoder.
 """
 
 from __future__ import annotations
@@ -60,12 +61,25 @@ PROVENANCE: dict[TextSource, tuple[InputKind, str | None]] = {
 }
 
 
-class RunConfig(BaseModel):
-    """Everything that changes a run's vectors or its shards, hashed into every receipt."""
+class BaseRunConfig(BaseModel):
+    """What every kind of run has: its ID, its shards and the hash of its whole config."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     run: RunId
+    shard_width: PositiveInt
+    pilot_modulus: PositiveInt
+    pilot_residue: NonNegativeInt
+
+    @property
+    def sha256(self) -> str:
+        canonical = json.dumps(self.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+class RunConfig(BaseRunConfig):
+    """Everything that changes a run's vectors or its shards, hashed into every receipt."""
+
     model_id: str
     model_revision: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{40}$")]
     weights_file: str
@@ -87,14 +101,6 @@ class RunConfig(BaseModel):
     precisions: tuple[Precision, ...]
     schema_name: Literal["ok-emb-v1"]
     provenance: dict[TextSource, tuple[InputKind, str | None]]
-    shard_width: PositiveInt
-    pilot_modulus: PositiveInt
-    pilot_residue: NonNegativeInt
-
-    @property
-    def sha256(self) -> str:
-        canonical = json.dumps(self.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
-        return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 GRANITE_R2_V1 = RunConfig(
@@ -127,6 +133,174 @@ def run_config(run: str) -> RunConfig:
     config = RUNS.get(run)
     if config is None:
         raise ValueError(f"no run {run!r}; known runs: {', '.join(sorted(RUNS))}")
+    return config
+
+
+class ReleaseFile(BaseModel):
+    """One file of a model's release, pinned so a task can check what it downloaded."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    name: str
+    size: PositiveInt
+    sha256: Sha256Hex
+
+
+class TopicRunConfig(BaseRunConfig):
+    """Everything that changes a topic run's topics or its shards, hashed into every receipt."""
+
+    model_id: str
+    model_release: str
+    model_revision: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{40}$")]
+    """A commit of the repository three after the release's tag, with the same ``v2/student``."""
+    files: tuple[ReleaseFile, ...] = Field(min_length=1)
+    paper_rule: Literal["no-chosen-work-v1"]
+    """Live papers without a chosen work in paper_xwalk, their text read as ``search-index-v1``.
+    The plan counts all live papers; the input receipts count these."""
+    text_rule: Literal["openalex-work-text-v1"]
+    """``collapse-whitespace-strip``, then the release's ``work_text`` without a venue."""
+    max_tokens: PositiveInt
+    dtype: Literal["bfloat16"]
+    """The released weights as they are, not the FP8 of the release's ``score_vllm.py``."""
+    classes: PositiveInt
+    topics_per_paper: PositiveInt
+    schema_name: Literal["ok-topic-v1"]
+
+
+OPENALEX_TOPIC_V2_R1 = TopicRunConfig(
+    run="openalex-topic-v2-r1",
+    model_id="github.com/ourresearch/openalex-topic-classification",
+    model_release="v2.0.0",
+    model_revision="c99d2929dd28690d61b755bb78659f4fd3132b95",
+    # The release's assets without their ``topic-classifier-v2__`` prefix, then the classes in the
+    # order of the head, ``v2/data/topics/topics.json`` of the repository.
+    files=(
+        ReleaseFile(
+            name="added_tokens.json",
+            size=707,
+            sha256="c0284b582e14987fbd3d5a2cb2bd139084371ed9acbae488829a1c900833c680",
+        ),
+        ReleaseFile(
+            name="chat_template.jinja",
+            size=4_168,
+            sha256="a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8",
+        ),
+        ReleaseFile(
+            name="config.json",
+            size=1_531,
+            sha256="dd8a3e5c3c3ca8cb904f57f5758e7071eb619362e786db5bf79e5cdb6be298f8",
+        ),
+        ReleaseFile(
+            name="head.safetensors",
+            size=74_024_780,
+            sha256="aa5af3e3e50a32282653c3cdcf32975c9e1c19018d2e9986b7bab6b4dab6b03c",
+        ),
+        ReleaseFile(
+            name="merges.txt",
+            size=1_671_853,
+            sha256="8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+        ),
+        ReleaseFile(
+            name="model-00001-of-00009.safetensors",
+            size=1_831_889_016,
+            sha256="38855d0db351c38c0c2b4626aba628e2d0adbd83e1be27fb41836f91fef4131e",
+        ),
+        ReleaseFile(
+            name="model-00002-of-00009.safetensors",
+            size=1_828_806_880,
+            sha256="cb76c3fd883c31ed1693709146428a3b67f79d53c6dfcba5dae33713494e7d3c",
+        ),
+        ReleaseFile(
+            name="model-00003-of-00009.safetensors",
+            size=1_828_790_296,
+            sha256="97f2ab37ead57b2d3e14380148fc942495fc10fcf363bbf00501caa7935e0654",
+        ),
+        ReleaseFile(
+            name="model-00004-of-00009.safetensors",
+            size=1_828_806_928,
+            sha256="c70d0a97fae234739ce3e6b7de3c5c784d98d248f4d1ace9362495c509841d07",
+        ),
+        ReleaseFile(
+            name="model-00005-of-00009.safetensors",
+            size=1_845_583_096,
+            sha256="e056ed4988516b527503b48551868be0617577d720d2bd75510396b886b7cad1",
+        ),
+        ReleaseFile(
+            name="model-00006-of-00009.safetensors",
+            size=1_828_806_928,
+            sha256="b3f9d2f30dd0f514eeef27415fa6d36d4c03492bc4138e0c2d4a053b9d2fc14a",
+        ),
+        ReleaseFile(
+            name="model-00007-of-00009.safetensors",
+            size=1_828_806_936,
+            sha256="ca21b4bcf57480aef9e935c27401e50d7ec765dcd444278c1ba4792906cb6ee6",
+        ),
+        ReleaseFile(
+            name="model-00008-of-00009.safetensors",
+            size=1_828_790_344,
+            sha256="c60e08a2a27fa3deda04423bce31945f3570057d818c5101213ace677e8e9b5f",
+        ),
+        ReleaseFile(
+            name="model-00009-of-00009.safetensors",
+            size=486_574_072,
+            sha256="353ecbdbdbaa297a9536f84368e3d32eee10c987db19f25336323a92f4ebcf00",
+        ),
+        ReleaseFile(
+            name="model.safetensors.index.json",
+            size=30_431,
+            sha256="371ee9dd650cb542575b674bf5d08f284990683481d60b58484f3ff1e04ab72d",
+        ),
+        ReleaseFile(
+            name="special_tokens_map.json",
+            size=613,
+            sha256="76862e765266b85aa9459767e33cbaf13970f327a0e88d1c65846c2ddd3a1ecd",
+        ),
+        ReleaseFile(
+            name="tokenizer.json",
+            size=11_422_920,
+            sha256="adfb57087bf35878c5a8a3dd9d46a5fb97a47c3e4ff93330504adbea55772eda",
+        ),
+        ReleaseFile(
+            name="tokenizer_config.json",
+            size=5_404,
+            sha256="443bfa629eb16387a12edbf92a76f6a6f10b2af3b53d87ba1550adfcf45f7fa0",
+        ),
+        ReleaseFile(
+            name="vocab.json",
+            size=2_776_833,
+            sha256="ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+        ),
+        ReleaseFile(
+            name="topics.json",
+            size=4_019_313,
+            sha256="9d98f950bb26b0b6c4ae3458b83536db049668ee32492bcb9c8dbed1a1972c3c",
+        ),
+    ),
+    paper_rule="no-chosen-work-v1",
+    text_rule="openalex-work-text-v1",
+    max_tokens=384,
+    dtype="bfloat16",
+    classes=4_517,
+    topics_per_paper=3,
+    schema_name="ok-topic-v1",
+    shard_width=100_000,
+    pilot_modulus=240,
+    pilot_residue=15,
+)
+
+TOPIC_RUNS: dict[str, TopicRunConfig] = {OPENALEX_TOPIC_V2_R1.run: OPENALEX_TOPIC_V2_R1}
+
+type InputConfig = RunConfig | TopicRunConfig
+
+
+def input_config(run: str) -> InputConfig:
+    """The config of a run of either kind, whose shards are planned and exported alike."""
+    config = RUNS.get(run) or TOPIC_RUNS.get(run)
+    if config is None:
+        raise ValueError(
+            f"no run {run!r}; embedding runs: {', '.join(sorted(RUNS))}; "
+            f"topic runs: {', '.join(sorted(TOPIC_RUNS))}"
+        )
     return config
 
 
@@ -169,7 +343,7 @@ def shard_name(shard: int) -> str:
     return f"shard-{shard:06d}"
 
 
-def pilot_shards(config: RunConfig, shards: int) -> tuple[int, ...]:
+def pilot_shards(config: BaseRunConfig, shards: int) -> tuple[int, ...]:
     """Every ``pilot_modulus``-th shard from ``pilot_residue``: a sample spread over all IDs."""
     return tuple(range(config.pilot_residue, shards, config.pilot_modulus))
 
@@ -235,7 +409,7 @@ class Document(BaseModel):
 class ShardPlan(Document):
     """Written once by ``okp embeddings plan``; every later command reads its shards from it."""
 
-    config: RunConfig
+    config: InputConfig = Field(discriminator="schema_name")
     max_corpusid: NonNegativeInt
     shards: PositiveInt
     """Shards ``0`` to ``shards - 1`` cover IDs up to ``max_corpusid``."""

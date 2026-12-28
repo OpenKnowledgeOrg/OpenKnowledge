@@ -28,6 +28,7 @@ from openknowledge_core.duplicates import (
 )
 from openknowledge_core.embedding_runs import (
     RUNS,
+    TOPIC_RUNS,
     EmbedSubmission,
     InputCleanup,
     InputExport,
@@ -702,7 +703,9 @@ async def open_run_planner(settings: EmbedExportSettings) -> AsyncGenerator[RunP
 
 
 @asynccontextmanager
-async def open_input_export(settings: EmbedExportSettings) -> AsyncGenerator[InputExport, None]:
+async def open_input_export(
+    settings: EmbedExportSettings, run: str
+) -> AsyncGenerator[InputExport, None]:
     # The read timeout for the small queries; each shard's download sets its own, longer one.
     timeout = settings.clickhouse_read_timeout_seconds
     async with (
@@ -713,7 +716,7 @@ async def open_input_export(settings: EmbedExportSettings) -> AsyncGenerator[Inp
     ):
         yield InputExport(
             store=store,
-            source=ch.embedding_inputs,
+            source=ch.topic_inputs if run in TOPIC_RUNS else ch.embedding_inputs,
             applied=ch.applied,
             producer=producer(settings),
             clock=lambda: datetime.now(UTC),

@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import tracemalloc
 from collections.abc import AsyncGenerator, Mapping, Sequence
@@ -16,6 +17,7 @@ import pytest
 from openknowledge_contracts.manifests import ObjectPath, ObjectRef
 from openknowledge_core.embedding_runs import (
     GRANITE_R2_V1,
+    OPENALEX_TOPIC_V2_R1,
     CleanupInputs,
     EmbedJob,
     EmbedShard,
@@ -41,6 +43,7 @@ from openknowledge_core.embedding_runs import (
 from openknowledge_core.embedding_runs.errors import ShardInvalid
 from openknowledge_core.embedding_runs.models import (
     RunPaths,
+    ShardPlan,
     VectorReceipt,
     pilot_shards,
     select_shards,
@@ -61,6 +64,7 @@ from tests.fakes.ports import PRODUCER, FakeApplied, FakeStore, applied_release,
 
 BUCKET = "curated"
 RUN = "granite-r2-v1"
+TOPIC_RUN = "openalex-topic-v2-r1"
 IMAGE = "sha256:" + "a" * 64
 WIDTH = GRANITE_R2_V1.shard_width
 TABLES = ("papers", "paper_abstract_best", "paper_xwalk")
@@ -209,15 +213,15 @@ async def open_encoder() -> AsyncGenerator[Encoder, None]:
     yield Encoder()
 
 
-def paths() -> RunPaths:
-    return RunPaths(bucket=BUCKET, run=RUN)
+def paths(run: str = RUN) -> RunPaths:
+    return RunPaths(bucket=BUCKET, run=run)
 
 
-async def planned(store: RunStore, source: Source) -> None:
-    await RunPlanner(store, source, PRODUCER, clock).plan(PlanRun(bucket=BUCKET, run=RUN))
+async def planned(store: RunStore, source: Source, run: str = RUN) -> None:
+    await RunPlanner(store, source, PRODUCER, clock).plan(PlanRun(bucket=BUCKET, run=run))
 
 
-async def exported(store: RunStore, source: Source, shards: str) -> None:
+async def exported(store: RunStore, source: Source, shards: str, run: str = RUN) -> None:
     export = InputExport(
         store=store,
         source=source,
@@ -226,7 +230,7 @@ async def exported(store: RunStore, source: Source, shards: str) -> None:
         clock=clock,
         retry_delays=(),
     )
-    await export.export(ExportInputs(bucket=BUCKET, run=RUN, shards=shards))
+    await export.export(ExportInputs(bucket=BUCKET, run=run, shards=shards))
 
 
 def submission(store: RunStore, jobs: Jobs) -> EmbedSubmission:
@@ -282,6 +286,35 @@ def test_config_hash_is_stable_and_covers_every_field() -> None:
     assert changed.sha256 != GRANITE_R2_V1.sha256
 
 
+async def test_the_granite_config_keeps_its_hash_and_its_plan_reads_back() -> None:
+    # The finished run's receipts carry this hash; with another one they would all be refused.
+    sha = "b0c6893ef2ad18f5ba107b576ebd7172dab6814d2531a42aebcc6facbc9f2540"
+    assert GRANITE_R2_V1.sha256 == sha
+    store = RunStore()
+    await planned(store, Source())
+    plan = ShardPlan.model_validate_json(store.data(paths().plan))
+    assert (plan.config, plan.config_sha256) == (GRANITE_R2_V1, sha)
+
+
+def test_the_topic_config_pins_the_release_and_its_hash_covers_the_rules() -> None:
+    files = OPENALEX_TOPIC_V2_R1.files
+    assert len({file.name for file in files}) == 20
+    assert sum(file.size for file in files) == 15_230_813_049
+    for changed in ({"files": files[1:]}, {"paper_rule": "x"}, {"text_rule": "x"}):
+        config = OPENALEX_TOPIC_V2_R1.model_copy(update=changed)
+        assert config.sha256 != OPENALEX_TOPIC_V2_R1.sha256
+
+
+def test_topic_text_is_the_release_work_text_without_a_venue() -> None:
+    def text(title: str, abstract: str) -> str:
+        return render(OPENALEX_TOPIC_V2_R1, title, abstract)
+
+    assert text("A title.", "Two words") == "Title: A title.\nAbstract: Two words\nVenue: (unknown)"
+    assert text("A title.", "") == "Title: A title.\nVenue: (unknown)"
+    long = "a" * 3999 + "bc"
+    assert text("T", long) == "Title: T\nAbstract: " + "a" * 3999 + "b\nVenue: (unknown)"
+
+
 def test_text_is_rendered_as_the_laptop_benchmark_did() -> None:
     assert render(GRANITE_R2_V1, "A title", "An abstract") == "A title\nAn abstract"
     # A title alone loses the empty abstract's newline and trailing dots, as render_text did.
@@ -330,6 +363,40 @@ async def test_export_counts_text_sources_and_skips_receipted_shards() -> None:
     assert receipt["releases"]["papers"] == "2026-11-24"
     await exported(store, source, "all")
     assert source.exported == [1, 2, 0, 3, 4, 5, 6, 7, 8, 9]
+
+
+async def test_a_topic_run_is_planned_and_exported_under_its_own_config(tmp_path: Path) -> None:
+    store, source, topic = RunStore(), Source(), paths(TOPIC_RUN)
+    await planned(store, source, TOPIC_RUN)
+    plan = ShardPlan.model_validate_json(store.data(topic.plan))
+    assert (plan.config, plan.shards) == (OPENALEX_TOPIC_V2_R1, 10)
+    await exported(store, source, "1", TOPIC_RUN)
+    receipt = json.loads(store.data(topic.input_receipt(1)))
+    assert (receipt["run"], receipt["config_sha256"]) == (TOPIC_RUN, OPENALEX_TOPIC_V2_R1.sha256)
+    assert receipt["query_sha256"] == hashlib.sha256(b"SELECT 1").hexdigest()
+    assert (receipt["rows"], receipt["empty_titles"]) == (5, 1)
+    shard = tmp_path / "shard.parquet"
+    shard.write_bytes(store.data(topic.input(1)))
+    assert read_text(shard, OPENALEX_TOPIC_V2_R1, WIDTH, 2 * WIDTH).texts == (
+        "Title: S2 paper.\nAbstract: An s2\\nabstract.\nVenue: (unknown)",
+        "Title: OA paper\nAbstract: From a work.\nVenue: (unknown)",
+        "Title: Title only.\nVenue: (unknown)",
+        "Title: Blank abstract\nVenue: (unknown)",
+    )
+
+
+def test_the_commands_of_embedding_runs_refuse_a_topic_run() -> None:
+    topic = {"bucket": BUCKET, "run": TOPIC_RUN}
+    named = {**topic, "shards": "all", "name": "all"}
+    for kind, values in (
+        (EmbedShards, {**topic, "shards": "all", "max_tasks": 1, "max_vm_hours": 1}),
+        (EmbedShard, {**topic, "shard": 0}),
+        (ReportRun, named),
+        (ValidateRun, named),
+        (CleanupInputs, topic),
+    ):
+        with pytest.raises(ValueError, match=f"no run '{TOPIC_RUN}'; known runs: {RUN}"):
+            kind.model_validate(values)
 
 
 async def test_export_stops_without_a_receipt_when_a_table_changes() -> None:
