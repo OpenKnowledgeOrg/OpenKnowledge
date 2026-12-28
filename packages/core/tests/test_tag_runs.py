@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -43,6 +43,7 @@ from openknowledge_core.embedding_runs.tagging import merge_gpu
 from openknowledge_core.embedding_runs.tags import (
     calibration,
     calibration_sha256,
+    check_origin,
     check_tags,
     confidence,
     decide,
@@ -51,6 +52,7 @@ from openknowledge_core.embedding_runs.tags import (
     write_tags,
 )
 from openknowledge_core.ingestion.errors import ObjectChanged
+from tests.fakes import tag_runs
 from tests.fakes.ports import PRODUCER, clock
 from tests.fakes.tag_runs import (
     BUCKET,
@@ -396,6 +398,49 @@ async def test_a_leftover_tags_object_that_fails_its_check_is_kept_and_named() -
     assert receipt.tags.generation == store.generation(paths().tags(1))
 
 
+@pytest.mark.parametrize("change", ["same IDs, other text", "a shifted ID"])
+async def test_a_leftover_tags_object_of_another_input_is_not_adopted(
+    monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    store, jobs = await ready(), Jobs()
+    await submission(store, jobs).tag(tag("1"))
+    await run_tasks(store, jobs.submitted[0])
+    left = store.generation(paths().tags(1))
+    store.remove(paths().tag_receipt(1))
+    original = tag_runs.papers_of
+
+    def exported_again(shard: int) -> list[dict[str, object]]:
+        rows = original(shard)
+        if change == "a shifted ID":
+            rows[0]["corpusid"] = shard * WIDTH  # still inside the shard, the same counts
+        else:
+            rows[0]["title"] = "Another S2 paper."
+        return rows
+
+    monkeypatch.setattr(tag_runs, "papers_of", exported_again)
+    await write_input_run(store, 10, (1,))
+    with pytest.raises(ShardInvalid, match=f"input_sha .*delete that generation .*#{left}"):
+        await run_tasks(store, jobs.submitted[0], attempt=1)
+    assert store.generation(paths().tags(1)) == left
+    assert await store.stat(paths().tag_receipt(1)) is None
+
+
+async def test_a_leftover_tags_object_with_malformed_columns_is_not_adopted() -> None:
+    store, jobs = await ready(), Jobs()
+    await submission(store, jobs).tag(tag("1"))
+    await run_tasks(store, jobs.submitted[0])
+    table = read(store, 1)
+    store.remove(paths().tag_receipt(1))
+    store.remove(paths().tags(1))
+    ids = pa.array([str(value) for value in table.column("corpusid").to_pylist()], pa.string())
+    sink = pa.BufferOutputStream()
+    pq.write_table(table.set_column(0, "corpusid", ids), sink)  # pyright: ignore[reportUnknownMemberType]
+    left = store.put(paths().tags(1), sink.getvalue().to_pybytes())
+    with pytest.raises(ShardInvalid, match=f"delete that generation .*#{left}"):
+        await run_tasks(store, jobs.submitted[0], attempt=1)
+    assert await store.stat(paths().tag_receipt(1)) is None
+
+
 async def test_text_from_outside_the_frozen_corpus_is_refused() -> None:
     store, jobs = RunStore(), Jobs()
     await write_input_run(store, 10, (1,), releases={"papers": "2026-12-15"})
@@ -611,17 +656,72 @@ def test_the_check_finds_broken_rules(tmp_path: Path) -> None:
     decided[1, NR] = 2  # non_research beside empirical
     out = tmp_path / "tags.parquet"
 
-    def written() -> list[str]:
+    def written(change: Callable[[pa.Table], pa.Table] = lambda table: table) -> list[str]:
         table = tag_table(
             config, pairs, [3, 2], probs, decided, decided.copy(), created_at=created, input_sha="x"
         )
-        write_tags(table, out)
+        write_tags(change(table), out)
         check, problems = check_tags(out, config, 0, WIDTH, pairs.counts(), created)
-        assert check.classifiers[TITLE_ID].rows == 1
+        assert problems or check.classifiers[TITLE_ID].rows == 1
         return problems
 
+    def replaced(name: str, values: list[object]) -> Callable[[pa.Table], pa.Table]:
+        def change(table: pa.Table) -> pa.Table:
+            index = table.schema.get_field_index(name)
+            field = table.schema.field(index)
+            return table.set_column(index, field, pa.array(values, field.type))
+
+        return change
+
+    assert any("non_research beside" in problem for problem in written())
+    decided[1, NR] = 1  # a minor non_research beside empirical's main
     assert any("non_research beside" in problem for problem in written())
     decided[1, NR] = 0
     assert written() == []
+    nan = replaced("confidence", [float("nan"), float("nan")])
+    assert any("confidence is not finite" in problem for problem in written(nan))
+    assert any("n_tokens" in problem for problem in written(replaced("n_tokens", [600, 2])))
+    truncated = replaced("truncated", [True, False])
+    assert any("truncated" in problem for problem in written(truncated))
+
+    def without(name: str) -> Callable[[pa.Table], pa.Table]:
+        return lambda table: table.drop_columns([name])
+
+    def text_ids(table: pa.Table) -> pa.Table:
+        return table.set_column(0, "corpusid", pa.array(["7", "8"], pa.string()))  # pyright: ignore[reportUnknownMemberType]
+
+    for broken in (without("n_tokens"), without("truncated"), text_ids):
+        assert any("columns or types" in problem for problem in written(broken))
     probs[0, 0] = [0.5, 0.5, 0.5]
     assert any("sum to 1" in problem for problem in written())
+
+
+def test_a_file_from_another_input_fails_the_origin_check(tmp_path: Path) -> None:
+    config = TAG_RUNS[TAG_RUN]
+    source = tmp_path / "input.parquet"
+    rows = [
+        {"corpusid": 7, "title": "A", "abstract": "B", "abstract_source": "s2"},
+        {"corpusid": 8, "title": "C", "abstract": None, "abstract_source": None},
+    ]
+    pq.write_table(pa.Table.from_pylist(rows), source)  # pyright: ignore[reportUnknownMemberType]
+    pairs = read_pairs(source, 0, WIDTH)
+    created = datetime(2026, 12, 24, 12, tzinfo=UTC)
+    probs = np.full((2, 9, 3), 1 / 3, dtype=np.float32)
+    decided = np.zeros((2, 9), dtype=np.int8)
+    decided[:, 6] = 2
+    out = tmp_path / "tags.parquet"
+    table = tag_table(
+        config, pairs, [3, 2], probs, decided, decided, created_at=created, input_sha="x"
+    )
+    write_tags(table, out)
+    assert check_origin(out, config, pairs, "x") == []
+    assert any("input_sha" in problem for problem in check_origin(out, config, pairs, "y"))
+    # The same counts by text source, but one paper's corpus ID shifted within the shard.
+    rows[0]["corpusid"] = 6
+    pq.write_table(pa.Table.from_pylist(rows), source)  # pyright: ignore[reportUnknownMemberType]
+    shifted = read_pairs(source, 0, WIDTH)
+    assert shifted.counts() == pairs.counts()
+    assert any("row by row" in problem for problem in check_origin(out, config, shifted, "x"))
+    other = config.model_copy(update={"unsure_below": 0.8})
+    found = check_origin(out, other, pairs, "x")
+    assert any("config_sha256" in problem for problem in found)

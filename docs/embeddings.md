@@ -281,7 +281,10 @@ document the run writes.
   refuse it, and `tag-validate` fails it.
 - **Two attempts on one shard** (overlapping, or one preempted between its upload and its
   receipt): the second finds the first's tags object, checks it as it checks its own, and
-  writes the receipt for it, or finds the receipt already naming it. Either way the shard is
+  writes the receipt for it, or finds the receipt already naming it. It also checks that the
+  object comes from this run and exactly this input: its metadata's `schema`, `tag_run`,
+  `config_sha256`, `input_run` and `input_sha`, and every row's corpus ID and text source in
+  the input's order. Either way the shard is
   `done` with one tags object.
 - **A leftover tags object that fails that check** (written by hand, say) is kept, and the
   task stops with its path and generation. Delete that generation
@@ -315,11 +318,14 @@ document the run writes.
 - **Caps and machines** are as for embedding: `--max-tasks`, `--max-vm-hours`, one active job
   per run, the image lock, retries after preemption only, and the `OKP_EMBED_*` settings.
 - **Checks before any write:** each task checks its written file before uploading it.
+  - **Columns:** exactly the `ok-arch-v2` columns and types.
   - **Order:** corpus IDs in order and inside the shard.
   - **Provenance:** on every row, with the classifier, weights and calibration that its input
     kind maps to.
   - **Probabilities:** in [0, 1] and summing to 1 per tag.
-  - **Decisions:** both rules give 0 to 2, at least one main and `non_research` alone.
+  - **Decisions:** both rules give 0 to 2, at least one main and `non_research` alone (as
+    main; never as minor).
+  - **Tokens:** `n_tokens` within the classifier's limit, and `truncated` only at it.
   - **Derived columns:** `main_tags`, `minor_tags`, `confidence` and `unsure` as derived from
     the probabilities.
   - **Counts:** those of the input receipt.

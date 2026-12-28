@@ -346,6 +346,33 @@ def _empty_use(config: TagRunConfig, spec: ClassifierSpec) -> dict[str, Any]:
     }
 
 
+def check_origin(file: Path, config: TagRunConfig, pairs: ShardPairs, input_sha: str) -> list[str]:
+    """For a tags file this attempt did not write: made by this run from exactly this input.
+
+    ``check_tags`` holds the rows to the run's rules and the input receipt's counts; this holds
+    the file to its input: the metadata the run writes, and every row's corpus ID and text
+    source in order, as the input gives them.
+    """
+    metadata = pq.read_schema(file).metadata or {}  # pyright: ignore[reportUnknownMemberType]
+    expected = {
+        "schema": TAG_SCHEMA,
+        "tag_run": config.run,
+        "config_sha256": config.sha256,
+        "input_run": config.input_run,
+        "input_sha": input_sha,
+    }
+    problems = [
+        f"metadata {key} is {metadata.get(key.encode(), b'').decode()!r}, not {value!r}"
+        for key, value in expected.items()
+        if metadata.get(key.encode()) != value.encode()
+    ]
+    rows = pq.read_table(file, columns=["corpusid", "text_source"])  # pyright: ignore[reportUnknownMemberType]
+    found = list(zip(_column(rows, "corpusid"), _column(rows, "text_source"), strict=True))
+    if found != list(zip(pairs.corpusids, pairs.sources, strict=True)):
+        problems.append("its corpus IDs and text sources are not the input's, row by row")
+    return problems
+
+
 def check_tags(
     file: Path,
     config: TagRunConfig,
@@ -366,12 +393,17 @@ def check_tags(
     uses = {spec.classifier_id: _empty_use(config, spec) for spec in config.classifiers}
     previous, worst, nr_papers = -1, 0.0, 0
     parquet = pq.ParquetFile(file)
+    found = parquet.schema_arrow.remove_metadata()
+    if not found.equals(tag_schema(width)):
+        problems.append(f"columns or types are not {TAG_SCHEMA}'s: {found}")
+        return TagCheck(probability_sum_error_max=0.0, classifiers={}, non_research=0), problems
     for batch in parquet.iter_batches(batch_size=20_000):  # pyright: ignore[reportUnknownMemberType]
         table = pa.Table.from_batches([batch])
         column = partial(_column, table)
         ids, sources, kinds = column("corpusid"), column("text_source"), column("input_kind")
         origins, classifiers = column("abstract_source"), column("classifier_id")
         weights, cals = column("weights_sha256"), column("calibration_sha256")
+        tokens, truncated = column("n_tokens"), column("truncated")
         constant = {
             "tag_run": config.run,
             "corpus_release": config.corpus_release,
@@ -399,6 +431,10 @@ def check_tags(
             ):
                 problems.append(f"corpus ID {corpusid}: not tagged by {spec.classifier_id}")
                 continue
+            if not 0 <= tokens[row] <= spec.max_tokens or (
+                truncated[row] and tokens[row] != spec.max_tokens
+            ):
+                problems.append(f"corpus ID {corpusid}: n_tokens or truncated out of range")
             rows_of[spec.classifier_id].append(row)
         probs = _matrix(table.column("probs"), width * 3, np.float32).reshape(-1, width, 3)
         if not np.isfinite(probs).all() or (probs < 0).any() or (probs > 1).any():
@@ -415,7 +451,7 @@ def check_tags(
                 problems.append(f"{name} values outside 0, 1, 2")
             if len(values) and not (values == 2).any(axis=1).all():
                 problems.append(f"{name}: a paper without a main tag")
-            nr = values[:, non_research] == 2
+            nr = values[:, non_research] > 0
             if (nr & (np.delete(values, non_research, axis=1) > 0).any(axis=1)).any():
                 problems.append(f"{name}: non_research beside another tag")
         argmax = decided["tags_argmax"]
@@ -425,8 +461,11 @@ def check_tags(
         ):
             problems.append("main_tags or minor_tags disagree with tags_argmax")
         scores = np.asarray(column("confidence"), dtype=np.float32)
-        if len(scores) and np.abs(scores - confidence(probs, argmax)).max() > MAX_CONFIDENCE_ERROR:
-            problems.append("confidence disagrees with the probabilities")
+        if len(scores) and (
+            not np.isfinite(scores).all()
+            or np.abs(scores - confidence(probs, argmax)).max() > MAX_CONFIDENCE_ERROR
+        ):
+            problems.append("confidence is not finite or disagrees with the probabilities")
         flags = np.asarray(column("unsure"), dtype=bool)
         if (flags != unsure(config, cast(list[InputKind], kinds), scores)).any():
             problems.append("unsure disagrees with the rule")

@@ -76,6 +76,7 @@ from openknowledge_core.embedding_runs.shards import batches
 from openknowledge_core.embedding_runs.tags import (
     ShardPairs,
     calibration,
+    check_origin,
     check_tags,
     decide,
     probabilities,
@@ -479,9 +480,7 @@ class ShardTagging:
             upload = partial(_create_file, self._store, paths.tags(command.shard), out)
             stored = await retried(upload, self._delays)
             if stored is None:
-                stored, check, created = await self._adopt(
-                    command, source.id_start, source.id_stop, pairs, Path(scratch)
-                )
+                stored, check, created = await self._adopt(command, source, pairs, Path(scratch))
         metrics = ShardMetrics(
             attempt=self._attempt,
             device=device,
@@ -545,9 +544,13 @@ class ShardTagging:
         )
 
     async def _adopt(
-        self, command: TagShard, start: int, stop: int, pairs: ShardPairs, scratch: Path
+        self, command: TagShard, source: InputReceipt, pairs: ShardPairs, scratch: Path
     ) -> tuple[StoredObject, TagCheck, datetime]:
-        """The tags object another attempt created, checked as this attempt checks its own."""
+        """The tags object another attempt created, checked as this attempt checks its own.
+
+        It must also come from this run and exactly this input: its metadata names the run,
+        config, input run and input object, and its rows are the input's papers in order.
+        """
         path = command.paths.tags(command.shard)
         current = await retried(partial(self._store.stat, path), self._delays)
         if current is None:
@@ -559,12 +562,17 @@ class ShardTagging:
             f"; no receipt names it, so delete that generation (gcloud storage rm "
             f"{path}#{generation}) and run the shard again"
         )
+        config = command.config
         try:
-            created = await asyncio.to_thread(_created_at, file)
-            check, problems = await asyncio.to_thread(
-                check_tags, file, command.config, start, stop, pairs.counts(), created
+            problems = await asyncio.to_thread(
+                check_origin, file, config, pairs, source.input.crc32c
             )
-        except (KeyError, ValueError, OSError) as exc:  # unreadable: as for a failed check
+            created = await asyncio.to_thread(_created_at, file)
+            check, found = await asyncio.to_thread(
+                check_tags, file, config, source.id_start, source.id_stop, pairs.counts(), created
+            )
+            problems += found
+        except (KeyError, ValueError, TypeError, OSError) as exc:  # unreadable: as if it failed
             raise ShardInvalid(f"{path} is not a tags file of this run: {exc}{repair}") from None
         if problems:
             raise ShardInvalid(f"{path} fails its check: {'; '.join(problems[:5])}{repair}")
