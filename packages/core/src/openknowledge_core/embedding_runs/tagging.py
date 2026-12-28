@@ -520,15 +520,11 @@ class ShardTagging:
         )
         if await retried(create, self._delays) is None:
             # A retry after a lost reply finds its own receipt, and an overlapping attempt one
-            # for the same tags object; anything else is kept as it is.
+            # that differs only in its timings, producer and times; anything else is kept as
+            # it is.
             found = await read_document(self._store, paths.tag_receipt(command.shard), TagReceipt)
             other = None if found is None else found[0]
-            if other is None or (other.run, other.config_sha256, other.input, other.tags) != (
-                receipt.run,
-                receipt.config_sha256,
-                receipt.input,
-                receipt.tags,
-            ):
+            if other is None or _invariant(other) != _invariant(receipt):
                 raise ArchiveConflict(
                     f"{paths.tag_receipt(command.shard)} appeared meanwhile; it is kept as it is"
                 )
@@ -605,6 +601,27 @@ class ShardTagging:
                     sink.write(chunk)
         if got != size:
             raise ShardInvalid(f"{path} has {got} bytes, expected {size}")
+
+
+def _invariant(receipt: TagReceipt) -> dict[str, object]:
+    """What two attempts' receipts for one shard's one tags object must agree on."""
+    return receipt.model_dump(
+        include={
+            "run",
+            "config_sha256",
+            "shard",
+            "corpus_release",
+            "input_releases",
+            "input",
+            "tags",
+            "image_digest",
+            "model_generations",
+            "created_at",
+            "rows",
+            "rows_by_text_source",
+            "check",
+        }
+    )
 
 
 async def _create_file(store: RunStore, path: ObjectPath, file: Path) -> StoredObject | None:

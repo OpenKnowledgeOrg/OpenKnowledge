@@ -51,7 +51,7 @@ from openknowledge_core.embedding_runs.tags import (
     tag_table,
     write_tags,
 )
-from openknowledge_core.ingestion.errors import ObjectChanged
+from openknowledge_core.ingestion.errors import ArchiveConflict, ObjectChanged
 from tests.fakes import tag_runs
 from tests.fakes.ports import PRODUCER, clock
 from tests.fakes.tag_runs import (
@@ -439,6 +439,45 @@ async def test_a_leftover_tags_object_with_malformed_columns_is_not_adopted() ->
     with pytest.raises(ShardInvalid, match=f"delete that generation .*#{left}"):
         await run_tasks(store, jobs.submitted[0], attempt=1)
     assert await store.stat(paths().tag_receipt(1)) is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"rows": 5},
+        {"image_digest": "sha256:" + "b" * 64},
+        {"model_generations": {"other/file": 1}},
+        {"input_releases": {"papers": "2026-12-15"}},
+        {"shard": 2},
+    ],
+)
+async def test_a_receipt_that_appeared_meanwhile_must_agree_on_more_than_its_tags(
+    change: dict[str, object],
+) -> None:
+    store, jobs = await ready(), Jobs()
+    await submission(store, jobs).tag(tag("1"))
+    await run_tasks(store, jobs.submitted[0])
+    found = TagReceipt.model_validate_json(store.data(paths().tag_receipt(1)))
+    store.remove(paths().tag_receipt(1))
+    # Another writer's receipt, naming the same input and tags object, appears at create.
+    other = found.model_copy(update=change).model_dump_json().encode()
+    store.appears_before_create[str(paths().tag_receipt(1))] = other
+    with pytest.raises(ArchiveConflict, match="kept as it is"):
+        await run_tasks(store, jobs.submitted[0], attempt=1)
+    assert store.data(paths().tag_receipt(1)) == other
+
+
+async def test_a_receipt_that_differs_only_in_timings_is_accepted() -> None:
+    store, jobs = await ready(), Jobs()
+    await submission(store, jobs).tag(tag("1"))
+    await run_tasks(store, jobs.submitted[0])
+    found = TagReceipt.model_validate_json(store.data(paths().tag_receipt(1)))
+    store.remove(paths().tag_receipt(1))
+    metrics = found.metrics.model_copy(update={"wall_seconds": 99.0, "attempt": 0})
+    other = found.model_copy(update={"metrics": metrics}).model_dump_json().encode()
+    store.appears_before_create[str(paths().tag_receipt(1))] = other
+    result = await worker(store, attempt=1).tag_shard(TagShard(bucket=BUCKET, run=TAG_RUN, shard=1))
+    assert result.skipped and store.data(paths().tag_receipt(1)) == other
 
 
 async def test_text_from_outside_the_frozen_corpus_is_refused() -> None:
