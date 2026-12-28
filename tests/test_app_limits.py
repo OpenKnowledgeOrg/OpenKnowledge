@@ -12,6 +12,8 @@ from services.app.limits import (
     DETAIL,
     DOWNLOADS,
     FEEDBACK,
+    GRAPH,
+    GRAPH_NAMING,
     LIBRARY,
     LIBRARY_READS,
     LOGIN,
@@ -22,6 +24,7 @@ from services.app.limits import (
     SEARCH_BODY,
     SIGN_INS,
     SIGN_OUT,
+    ZOTERO,
     Limiter,
     Rate,
     Work,
@@ -64,22 +67,23 @@ def test_policies() -> None:
         (10, 20),
         (5, 5),
     ]
+    assert [(p.per_minute, p.burst) for p in (GRAPH, GRAPH_NAMING)] == [(20, 5), (4, 2)]
     assert [
         (p.slots, p.slots_per_client, p.waiting, p.waiting_per_client)
-        for p in (SEARCH, DETAIL, SEARCH_BODY)
-    ] == [(3, 2, 8, 6), (1, 1, 16, 6), (12, 4, 16, 6)]
+        for p in (SEARCH, DETAIL, SEARCH_BODY, GRAPH)
+    ] == [(3, 2, 5, 5), (1, 1, 12, 6), (12, 4, 16, 6), (2, 1, 2, 1)]
     # Of the 40 requests of an instance.
     assert sum(p.slots + p.waiting for p in (CHECKS, RENEWALS, SIGN_INS)) == 30
     # Every place of an instance, which takes 100 requests at once.
     places = (
-        *(SEARCH, DETAIL, SEARCH_BODY, CHECKS, RENEWALS, SIGN_INS),
+        *(SEARCH, DETAIL, SEARCH_BODY, GRAPH, CHECKS, RENEWALS, SIGN_INS),
         # Building an export happens in the place of its download.
-        *(LIBRARY, LIBRARY_READS, DOWNLOADS, FEEDBACK),
+        *(LIBRARY, LIBRARY_READS, DOWNLOADS, ZOTERO, FEEDBACK),
     )
     # A resolve request runs in a search place, so only the one waiting for it comes on top.
     assert sum(p.slots + p.waiting for p in places) + RESOLVING.waiting == 100
-    # One person must leave a place for checking others, and for others' library bodies.
-    for places in (CHECKS, LIBRARY, LIBRARY_READS):
+    # One person must leave a place for checking others, and for others' library bodies or graphs.
+    for places in (CHECKS, LIBRARY, LIBRARY_READS, GRAPH):
         assert places.slots_per_client < places.slots
 
 
@@ -140,13 +144,14 @@ async def test_running_client_survives_a_flood_of_addresses() -> None:
 async def test_slots_are_shared_in_turn_and_never_leak() -> None:
     start, served, finish = requests(SEARCH)
     async with asyncio.timeout(1):
-        greedy = start(*(f"a{n}" for n in range(9)))
+        greedy = start(*(f"a{n}" for n in range(8)))
         await turn()
-        # Two run, six wait, the ninth is refused at once.
-        assert served == ["a0", "a1"] and isinstance(greedy[8].exception(), RateLimited)
+        # Two run, five wait, the eighth is refused at once.
+        assert served == ["a0", "a1"] and isinstance(greedy[7].exception(), RateLimited)
         others = start("b0", "b1", "c0")
         await turn()
-        assert served[2:] == ["b0"]
+        # The queue was full, so b1 and c0 took the places of a6 and a5.
+        assert served[2:] == ["b0"] and [t.done() for t in greedy[2:]] == [False] * 3 + [True] * 3
         finish["a0"].set()
         await turn()
         assert served[3:] == ["b1"]
@@ -161,12 +166,14 @@ async def test_slots_are_shared_in_turn_and_never_leak() -> None:
         finish["a1"].set()
         await turn()
         assert greedy[3].cancelled() and served[6:] == ["a4"]
-        # a5 leaves while it still waits, so the next slot goes to a6.
-        greedy[5].cancel()
+        # a8 leaves while it still waits, so the next slot goes to a9.
+        greedy += start("a8", "a9")
+        await turn()
+        greedy[8].cancel()
         await turn()
         finish["a2"].set()
         await turn()
-        assert greedy[5].cancelled() and served[7:] == ["a6"]
+        assert greedy[8].cancelled() and served[7:] == ["a9"]
         for task in (*greedy, *others):
             task.cancel()
         await asyncio.gather(*greedy, *others, return_exceptions=True)
@@ -233,7 +240,7 @@ async def test_waiting_ends_without_keeping_a_place() -> None:
         pass
 
 
-async def test_only_sixteen_requests_wait() -> None:
+async def test_detail_wait_queue_is_bounded() -> None:
     limiter = Limiter(clock=lambda: 0)
 
     async def run(client: int, work: Work) -> None:
@@ -241,10 +248,10 @@ async def test_only_sixteen_requests_wait() -> None:
             pass
 
     async with limiter.admit("busy", DETAIL):
-        waiting = [asyncio.create_task(run(client, DETAIL)) for client in range(17)]
+        waiting = [asyncio.create_task(run(client, DETAIL)) for client in range(DETAIL.waiting + 1)]
         await turn()
-        assert [task.done() for task in waiting] == [False] * 16 + [True]
-        assert isinstance(waiting[16].exception(), RateLimited)
+        assert [task.done() for task in waiting] == [False] * DETAIL.waiting + [True]
+        assert isinstance(waiting[DETAIL.waiting].exception(), RateLimited)
         # A full queue of lookups leaves searches their own places.
         async with (
             limiter.admit("a", SEARCH),
@@ -256,4 +263,4 @@ async def test_only_sixteen_requests_wait() -> None:
             assert not search.done()
         await search
     async with asyncio.timeout(1):
-        await asyncio.gather(*waiting[:16])
+        await asyncio.gather(*waiting[: DETAIL.waiting])

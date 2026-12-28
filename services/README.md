@@ -107,7 +107,8 @@ session at WorkOS too. Only if WorkOS does not know the session, for example bec
 deleted, does the browser go to `/` instead, as the hosted logout would stay blank. The log shows
 the outcome `signed_out` only if the record was stored. Without it, a copied cookie works until
 WorkOS refuses its next renewal. A record is kept for 15 days, so the maximum session length at
-WorkOS must not be longer than the 14 days above. Later logouts delete old records.
+WorkOS must not be longer than the 14 days above. Later logouts delete old records. Last, logout ends
+a temporary Zotero key at Zotero, within 5 seconds. If that fails, the log shows `zotero_revoke_failed`.
 
 If neither the call nor the hosted logout reached WorkOS, it continues the same session at the next
 sign-in. The callback then changes no account and sets no session cookie. It logs `signed_out` and
@@ -120,6 +121,9 @@ instance with one worker** until they are shared.
 
 | Setting | Value |
 | --- | --- |
+| `OK_ZOTERO_CLIENT_KEY` | Optional OAuth client identifier. Set all three Zotero settings in WorkOS mode to enable sending, after migration `00006` |
+| `OK_ZOTERO_CLIENT_SECRET` | Zotero OAuth client secret |
+| `OK_ZOTERO_KEY_SECRET` | Separate key from `Fernet.generate_key()`. During rotation use comma-separated keys, newest first |
 | `OK_COOKIE_KEY` | From `Fernet.generate_key()`. A new key signs everybody out |
 | `OK_DATABASE_INSTANCE` | Cloud SQL instance as `project:region:name`, reached over its private address |
 | `OK_DATABASE_USER` | IAM database user of the app's service account, without `.gserviceaccount.com` |
@@ -177,8 +181,7 @@ invitation. The team manages people in the WorkOS dashboard, in the environment 
 - **Remove:** note the user ID, withdraw any other open invitation that the person could use, then
   delete the user. The app signs them out within 5 minutes. Wait at least 30 seconds, then delete their
   account row, which signs them out at once. In the other order, or without the wait, a sign-in that is
-  still running creates the row again. The privacy page promises this step within 30 days. The row of
-  somebody in the user study may stay until the study ends.
+  still running creates the row again. The privacy page promises this step within 30 days.
 
   ```sql
   SET ROLE app_operator;
@@ -186,9 +189,8 @@ invitation. The team manages people in the WorkOS dashboard, in the environment 
   ```
 
 The row holds the WorkOS ID and a few dates, but no name or address. It also holds the person's
-library: saved papers, notes, folders and saved searches, also for somebody in the user study whose
-row stays until the study ends. Deleting the row deletes the library with it, and the feedback the
-person allowed us to answer through the account. Somebody who was
+library: saved papers, notes, folders and saved searches. Deleting the row deletes the library with
+it, and the feedback the person allowed us to answer through the account. Somebody who was
 removed and is invited again gets a new, empty account.
 
 ### Feedback
@@ -266,18 +268,23 @@ queue, which only limits at the public edge can prevent.
 Receiving a search body has its own slots, so slow senders never take search slots. Cloudflare
 documents only the `Full` mode of [Request Body Buffering](https://developers.cloudflare.com/rules/configuration-rules/settings/#request-body-buffering)
 as holding a request back until its body is complete, and that is not the default. Searches, paper
-pages and matching references together run or wait with at most 26 requests per client, 45 for two
-clients and 57 in total. With at most 30 account requests, 6 library bodies, 3 exports and 4 for
-feedback that makes 100, the Cloud Run concurrency. Not counted are the first part of a sign-out,
-which writes to Postgres, a request in the moment between two of its places, such as a library
-change whose body has arrived and that now asks for the place of its check, and a download cut off
-while its client stops reading. Requests beyond the places are answered at once.
+pages and matching references together run or wait with at most 25 requests per client, 42 for two
+clients and 50 in total. With at most 4 graph exploration requests, 30 account requests, 6 library
+bodies, 3 exports, 3 for Zotero and 4 for feedback that makes 100, the Cloud Run concurrency. Not
+counted are two parts of a sign-out, which write to Postgres and end a temporary Zotero key, a
+request in the moment between two of its places, such as a library change whose body has arrived
+and that now asks for the place of its check, and a download cut off while its client stops
+reading. Requests beyond the places are answered at once.
+
+Connecting to Zotero, disconnecting, reading collections and sending each hold a Zotero place while
+they call it: one per person, three in all, and none waits. A refusal is `429 rate_limited` and
+changes nothing, so the same request can be repeated.
 
 Account requests have places of their own, separate for each thing they wait for, so a WorkOS that
 hangs or a flood of callbacks does not take the places of people whose access token is still valid.
 A new instance is the exception: it needs the signing keys from WorkOS before its first check. A
 request uses one kind of place at a time, and together they never take more than 30 places of the
-instance, apart from logouts that are writing to Postgres. A library request reads and writes
+instance, apart from the two parts of a logout named above. A library request reads and writes
 Postgres in the place of its check. Saving a paper looks it up first in the place of a paper page,
 and a body is received in places of its own, so a slow sender holds no check: 4 for changes, 2 of
 them running, and 2 running for filters and the question which results are saved, which never wait.
@@ -397,22 +404,31 @@ which needs `cloudtasks.tasks.get` and `cloudtasks.queues.get` on `ok-graph`.
 ### Graph exploration
 
 `services/graph/explore.py` turns the v1 request in `openknowledge_contracts/graph.py` into a
-clustered, scored graph. No route calls it yet. Exploration always starts from seed papers; for a
-topic, run the normal paper search first and use its top results as seeds.
+clustered, scored graph. Exploration always starts from seed papers; for a topic, run the normal
+paper search first and use its top results as seeds.
 
-Still open before adding the route:
-
-- At the maximum size, the pipeline and its final validation hold the CPU without a pause: about 1
-  second on a laptop, and 3 to 6 seconds in a review of an earlier version. Run it off the event
-  loop, for example in the graph worker. The app needs more time to validate the response again.
-- Such a response is up to 10 MB of JSON, but `fetch` in `services/http.py` stops at 2 MB.
-- Each optional stage may take 2 seconds by default, and generated labels another 5. Fit both,
-  together with loading, into the deadline of the route.
-- Generated labels cost money, so the client cannot ask for them. The server switches them on with
-  `run(request, generate_labels=True)`, and `CachedClusterNamer` allows 20 model calls per request
-  by default. The route must also limit the calls per visitor.
-- Naming reads titles only. If it is to use abstracts or TLDRs, check first that the deployment may
-  show them (`OK_PUBLIC_ABSTRACTS`), since their words end up in public labels.
-- With duplicate groups, a seed's node is the paper that represents its group, and the provenance
-  maps one to the other. Similarity search does not know the groups, so `attach` must leave out
-  similar papers that do not represent theirs. A better way is to find their representatives.
+- **Private worker (`ok-graph`):** `POST /v1/explore` accepts `GraphExploreRequest` (up to 16 KiB)
+  with its own credentials (`OK_EXPLORE_AUTH`, `OK_EXPLORE_TOKEN` locally, or
+  `OK_EXPLORE_AUTH=cloud_run`, `OK_EXPLORE_AUDIENCE` and `OK_EXPLORE_CALLER_IDS`), kept separate
+  from `/v1/tasks/graph`. When `CLICKHOUSE_URL`, `CLICKHOUSE_USER` and `CLICKHOUSE_PASSWORD` (plus
+  optional `CLICKHOUSE_CA_PEM` over HTTPS) are configured, it loads subgraphs from `papers_slim`,
+  `citation_edges_out` and `citation_edges_in` (never reading abstracts or TLDRs) and scores them
+  with `OKScorer`. The ClickHouse user profile must either allow `readonly=2` or preconfigure
+  `cancel_http_readonly_queries_on_client_close=1` (as the `devtool` profile does), otherwise
+  ClickHouse rejects that HTTP parameter with exception 164. CPU-bound clustering, scoring, c-TF-IDF
+  naming, validation and serialization run off the event loop inside a 25-second deadline.
+- **Browser proxy (`ok-app`):** `POST /api/v1/graph/explore` applies the same edge, origin and
+  account/public checks as paper search, enforces per-client `GRAPH` slots (2 concurrent, 1 per
+  client, 2 waiting) and a 12 MiB response cap (`fetch(..., max_bytes=12 MiB)`), validates and
+  re-serializes the response off the event loop, and returns `503` when `OK_GRAPH_URL` is unset.
+- **Generated labels:** off by default (`OK_GRAPH_LLM_LABELS=false`). When enabled on the app, the
+  browser still cannot force model calls: the app spends a per-visitor `GRAPH_NAMING` budget (4/min,
+  burst 2) and sends `X-OK-Generate-Labels: 1` to `ok-graph`, degrading to instant c-TF-IDF labels
+  once that budget is spent. `CachedClusterNamer` also caps model calls at 20 per graph. The
+  default `ok-graph` factory currently builds `CachedClusterNamer()` without a model summarizer, so
+  labels stay c-TF-IDF until a `ClusterSummarizer` is configured or injected.
+- **Naming privacy:** naming reads titles only. If it is ever extended to abstracts or TLDRs, check
+  `OK_PUBLIC_ABSTRACTS` first, since their words end up in public labels.
+- **Duplicate groups:** with duplicate groups, a seed's node is the paper that represents its group,
+  and the provenance maps one to the other. Similarity search does not know the groups, so `attach`
+  must leave out similar papers that do not represent theirs (or map them to their representatives).
