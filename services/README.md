@@ -181,8 +181,7 @@ invitation. The team manages people in the WorkOS dashboard, in the environment 
 - **Remove:** note the user ID, withdraw any other open invitation that the person could use, then
   delete the user. The app signs them out within 5 minutes. Wait at least 30 seconds, then delete their
   account row, which signs them out at once. In the other order, or without the wait, a sign-in that is
-  still running creates the row again. The privacy page promises this step within 30 days. The row of
-  somebody in the user study may stay until the study ends.
+  still running creates the row again. The privacy page promises this step within 30 days.
 
   ```sql
   SET ROLE app_operator;
@@ -190,9 +189,8 @@ invitation. The team manages people in the WorkOS dashboard, in the environment 
   ```
 
 The row holds the WorkOS ID and a few dates, but no name or address. It also holds the person's
-library: saved papers, notes, folders and saved searches, also for somebody in the user study whose
-row stays until the study ends. Deleting the row deletes the library with it, and the feedback the
-person allowed us to answer through the account. Somebody who was
+library: saved papers, notes, folders and saved searches. Deleting the row deletes the library with
+it, and the feedback the person allowed us to answer through the account. Somebody who was
 removed and is invited again gets a new, empty account.
 
 ### Feedback
