@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
 
 from openknowledge_contracts.api import CorpusId
 from openknowledge_contracts.graph import MAX_LABEL, MAX_SUMMARY, LabelSource
+from services.http import run_blocking
 
 logger = logging.getLogger("openknowledge.graph")
 
@@ -389,8 +390,7 @@ class CachedClusterNamer:
         self, layers: Sequence[Mapping[int, ClusterDocuments]], *, allow_llm: bool = False
     ) -> tuple[dict[int, NamedCluster], ...]:
         """Name every cluster, contrasting it with the others in its layer."""
-        reader = _Reader()
-        inputs = [self._inputs(layer, reader) for layer in layers]
+        inputs = await run_blocking(self._prepare_inputs, layers)
         labels: dict[str, ClusterLabel] = {}
         if allow_llm and self._summarizer is not None:
             # Coarse layers first, in case the budget or the calls run out. One label serves a
@@ -412,6 +412,12 @@ class CachedClusterNamer:
                 )
             named.append(names)
         return tuple(named)
+
+    def _prepare_inputs(
+        self, layers: Sequence[Mapping[int, ClusterDocuments]]
+    ) -> list[dict[int, ClusterNamingInput]]:
+        reader = _Reader()
+        return [self._inputs(layer, reader) for layer in layers]
 
     def _inputs(
         self, layer: Mapping[int, ClusterDocuments], reader: _Reader
