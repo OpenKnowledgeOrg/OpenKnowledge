@@ -1,6 +1,7 @@
 """Embedding runs over the whole corpus, shard by shard, and tag runs on their exported text."""
 
 from openknowledge_core.embedding_runs.cache import LocalDirShardCache, LocalFileShardByteSource
+from openknowledge_core.embedding_runs.cleanup import InputCleanup
 from openknowledge_core.embedding_runs.commands import (
     CleanupInputs,
     EmbedShard,
@@ -56,7 +57,6 @@ from openknowledge_core.embedding_runs.provider import (
 )
 from openknowledge_core.embedding_runs.service import (
     EmbedSubmission,
-    InputCleanup,
     InputExport,
     JobLimits,
     RunPlanner,

@@ -26,8 +26,6 @@ from pydantic import BaseModel, ValidationError
 
 from openknowledge_contracts.manifests import ImageDigest, ObjectPath, ObjectRef, Producer
 from openknowledge_core.embedding_runs.commands import (
-    CleanupInputs,
-    CleanupResult,
     EmbedResult,
     EmbedShard,
     EmbedShardResult,
@@ -44,14 +42,12 @@ from openknowledge_core.embedding_runs.commands import (
 )
 from openknowledge_core.embedding_runs.errors import EncoderUnavailable, RunRefused, ShardInvalid
 from openknowledge_core.embedding_runs.models import (
-    TAG_RUNS,
     TEXT_SOURCES,
     EmbedJob,
     InputReceipt,
     ObjectBinding,
     RunConfig,
     RunLock,
-    RunPaths,
     ShardMetrics,
     ShardPlan,
     SourceMetrics,
@@ -841,78 +837,8 @@ class RunValidation:
         )
 
 
-class InputCleanup:
-    def __init__(self, store: RunStore) -> None:
-        self._store = store
-
-    async def cleanup(self, command: CleanupInputs) -> CleanupResult:
-        """Delete every shard's exported text, keeping the receipts, after a full validation.
-
-        A tag run that reads this run's text must have passed its own full validation of the
-        same name first: ``export`` skips finished shards, so text deleted too early would not
-        come back, and the tag run could not finish.
-        """
-        documents = RunDocuments(self._store, command)
-        plan = await documents.plan()
-        for tag_run in sorted(TAG_RUNS.values(), key=lambda config: config.run):
-            if tag_run.input_run != command.run:
-                continue
-            paths = RunPaths(bucket=command.bucket, run=tag_run.run)
-            tagged = paths.report(f"validation-{command.validation}.json")
-            if not _covers(await self._report(tagged), tag_run.sha256, plan.shards):
-                raise RunRefused(
-                    f"tag run {tag_run.run} still reads this run's text: {tagged} is missing, "
-                    f"failed or does not cover every shard; run okp embeddings tag-validate "
-                    f"--run {tag_run.run} --shards all --name {command.validation} first"
-                )
-        path = command.paths.report(f"validation-{command.validation}.json")
-        report = await self._report(path)
-        if not _covers(report, command.config.sha256, plan.shards):
-            raise RunRefused(
-                f"{path} is missing, failed or does not cover every shard; run "
-                f"okp embeddings validate --shards all --name {command.validation} first"
-            )
-        lock = await documents.lock()
-        image = None if lock is None else lock.image_digest
-        checked = {
-            cast(int, check["shard"]): check.get("vectors_generation")
-            for check in cast(list[dict[str, object]], report.get("checks", []))
-        }
-        states = await documents.states(range(plan.shards), image)
-        for state in states:
-            generation = None if state.vectors is None else state.vectors.vectors.generation
-            if state.status not in ("done", "empty") or checked.get(state.shard) != generation:
-                raise RunRefused(f"shard {state.shard} changed since {path}; validate again")
-
-        async def delete(state: ShardState) -> bool:
-            source = state.input
-            if source is None or not state.present:
-                return False
-            return await self._store.delete(
-                command.paths.input(state.shard), source.input.generation
-            )
-
-        deleted = sum(await bounded(states, delete))
-        return CleanupResult(deleted=deleted, kept_receipts=plan.shards)
-
-    async def _report(self, path: ObjectPath) -> dict[str, object]:
-        stored = await self._store.stat(path)
-        data = None if stored is None else await read_small(self._store, stored, DOCUMENT_LIMIT)
-        return cast(dict[str, object], json.loads(data)) if data else {}
-
-
-def _covers(report: dict[str, object], config_sha256: str, shards: int) -> bool:
-    """Whether a validation report passed, for that config, on every shard of the plan."""
-    return (
-        report.get("passed") is True
-        and report.get("config_sha256") == config_sha256
-        and sorted(cast(list[int], report.get("shards", []))) == list(range(shards))
-    )
-
-
 __all__ = [
     "EmbedSubmission",
-    "InputCleanup",
     "InputExport",
     "JobLimits",
     "RunDocuments",

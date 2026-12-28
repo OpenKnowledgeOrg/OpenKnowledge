@@ -120,8 +120,9 @@ Its sha256 is in every document the run writes, and a changed config needs a new
 - `cleanup-inputs` deletes the exported text once a validation named `all` has passed for
   every shard. It keeps the receipts; reports and validation read only those. It refuses
   while a tag run in the code reads this run's text and its own `tag-validate --shards all
-  --name all` has not passed: `export` skips finished shards, so deleted text would not come
-  back.
+  --name all` has not passed, or any of its shards is no longer as that validation found it
+  (`done` with the same tags object, or `empty`): `export` skips finished shards, so deleted
+  text would not come back.
 
 ## Output: `ok-emb-v1`
 

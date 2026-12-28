@@ -514,6 +514,25 @@ async def test_cleanup_of_the_input_run_waits_for_the_tag_runs_full_validation(
         ValidateTags(bucket=BUCKET, run=TAG_RUN, shards="all", name="all")
     )
     assert full.passed
+    # A tag receipt removed after that validation: the shard needs its text again.
+    receipt = store.data(paths().tag_receipt(1))
+    store.remove(paths().tag_receipt(1))
+    with pytest.raises(RunRefused, match=f"tag run {TAG_RUN}'s shard 1 is ready and changed"):
+        await InputCleanup(store).cleanup(cleanup)
+    # And a tags object replaced after it: the shard is stale.
+    store.put(paths().tag_receipt(1), receipt)
+    tags = store.data(paths().tags(2))
+    store.put(paths().tags(2), tags)
+    with pytest.raises(RunRefused, match=f"tag run {TAG_RUN}'s shard 2 is stale"):
+        await InputCleanup(store).cleanup(cleanup)
+    assert all([await store.stat(inputs.input(shard)) is not None for shard in range(3)])
+    await store.delete(paths().tags(2), store.generation(paths().tags(2)))
+    store.remove(paths().tag_receipt(2))
+    await run_tasks(store, jobs.submitted[1], attempt=1)
+    again = await TagValidation(store, clock).validate(
+        ValidateTags(bucket=BUCKET, run=TAG_RUN, shards="all", name="all")
+    )
+    assert again.passed
     # The tag run no longer holds the text back; the input run's own validation still does.
     with pytest.raises(RunRefused, match="okp embeddings validate --shards all"):
         await InputCleanup(store).cleanup(cleanup)
