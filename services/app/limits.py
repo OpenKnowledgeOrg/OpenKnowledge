@@ -44,6 +44,8 @@ class Work(Places, Rate):
 # Outlasts search, so a slot becomes free only after its work in the store has ended. If the
 # browser leaves, both end early.
 UPSTREAM_SECONDS = READ_SECONDS + 2
+# Outlasts the graph worker's 25-second exploration deadline by two seconds.
+GRAPH_UPSTREAM_SECONDS = 27
 
 # One sign-in spends two, so ten people behind one address can start together.
 LOGIN = Rate(per_minute=40, burst=20)
@@ -54,6 +56,8 @@ DETAIL = Work(
     slots_per_client=1,
     # As long as one request can hold the only slot, so that the next client gets its turn.
     wait_seconds=TOKEN_SECONDS + UPSTREAM_SECONDS,
+    # Four fewer waiting places than before: reserved for GRAPH below.
+    waiting=12,
 )
 SEARCH = Work(
     per_minute=120,
@@ -66,8 +70,8 @@ SEARCH = Work(
     # request that waits.
     waiting=8,
 )
-# Receiving a search. A slow sender holds one of these slots and never one for searching, and
-# broken bodies count too. One client gets few, but a few clients can take all of them.
+# Receiving a search, resolve or graph exploration body. A slow sender holds one of these slots
+# and never one for searching or graph work, and broken bodies count too.
 SEARCH_BODY = Work(
     per_minute=SEARCH.per_minute,
     burst=SEARCH.burst,
@@ -75,6 +79,19 @@ SEARCH_BODY = Work(
     slots_per_client=4,
     wait_seconds=BODY_SECONDS,
 )
+# Interactive graph exploration. Responses can reach ~10 MiB, so at most two run at once and one
+# client never takes both places.
+GRAPH = Work(
+    per_minute=20,
+    burst=5,
+    slots=2,
+    slots_per_client=1,
+    wait_seconds=5,
+    waiting=2,
+    waiting_per_client=1,
+)
+# Per-visitor LLM label generation budget. Exceeding it falls back to instant c-TF-IDF labels.
+GRAPH_NAMING = Rate(per_minute=4, burst=2)
 # Matching a reference list, up to 25 references a request, which the browser sends one after
 # another. A list of 300 takes 12 requests within the burst, and a longer one waits for the budget.
 RESOLVE = Rate(per_minute=20, burst=12)
@@ -124,8 +141,8 @@ RENEWAL = Rate(per_minute=10, burst=20)
 SIGN_OUT = Rate(per_minute=5, burst=5)
 
 # Places for account requests, by what they wait for. Each request uses one kind at a time. Running
-# and waiting they take at most 30 of the 100 requests of an instance, searches and paper pages 57,
-# library bodies 6, exports 3 and feedback 4.
+# and waiting they take at most 30 of the 100 requests of an instance, searches and paper pages 53,
+# graph exploration 4, library bodies 6, exports 3 and feedback 4.
 # Only the first part of a sign-out, which writes to Postgres, runs outside of them.
 # Checks of a valid token need only Postgres and take milliseconds. Per person, enough for ten tabs
 # at once, and one person never runs them all.

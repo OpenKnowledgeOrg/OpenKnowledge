@@ -1,8 +1,8 @@
-"""Turn an exploration request into a named, scored cluster hierarchy. Not wired to a route yet.
+"""Turn an exploration request into a named, scored cluster hierarchy.
 
 Only the subgraph loader is required. Every other part has a default that needs no model, and a
-model arrives as another implementation of the same protocol. The defaults compute on the event
-loop, like the final validation, so a worker should run the pipeline off its request loop.
+model arrives as another implementation of the same protocol. CPU-bound clustering, scoring,
+ranking and final response validation run off the event loop via ``asyncio.to_thread``.
 """
 
 import asyncio
@@ -10,6 +10,7 @@ import logging
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from functools import partial
 from hashlib import sha256
 from math import fsum, inf, isfinite, log1p
@@ -47,6 +48,12 @@ from openknowledge_contracts.graph import (
     UnitFloat,
 )
 from services.graph.naming import CachedClusterNamer, ClusterDocuments, ClusterLabel, NamedCluster
+from services.graph.scoring import (
+    OKScorer,
+    PaperSignalInput,
+    ScoreWeights,
+)
+from services.http import run_blocking
 
 logger = logging.getLogger("openknowledge.graph")
 
@@ -317,6 +324,9 @@ class LabelPropagationEngine:
     async def cluster(
         self, request: GraphExploreRequest, subgraph: Subgraph, intents: Intents
     ) -> Clustering:
+        return await run_blocking(self._cluster, request, subgraph)
+
+    def _cluster(self, request: GraphExploreRequest, subgraph: Subgraph) -> Clustering:
         neighbours: dict[str, set[str]] = {paper.id: set() for paper in subgraph.papers}
         for citation in subgraph.citations:
             neighbours[citation.citing].add(citation.cited)
@@ -407,6 +417,11 @@ class BaselineScorer:
     async def score(
         self, request: GraphExploreRequest, subgraph: Subgraph, archetypes: Archetypes
     ) -> Mapping[str, NodeOKScore]:
+        return await run_blocking(self._score_all, request, subgraph)
+
+    def _score_all(
+        self, request: GraphExploreRequest, subgraph: Subgraph
+    ) -> dict[str, NodeOKScore]:
         weights = request.custom_weights or self.weights[request.score_preset]
         most = max((paper.citation_count or 0 for paper in subgraph.papers), default=0)
         return {
@@ -468,6 +483,95 @@ class BaselineScorer:
             missing_signals=tuple(detail.signal for detail in breakdown if not detail.available),
             breakdown=tuple(breakdown),
         )
+
+
+def _reference_year(releases: Mapping[str, str | None]) -> int:
+    """Derive a reproducible year from dataset releases, falling back to current UTC year."""
+    for key in ("papers_slim", "papers", "s2"):
+        release = releases.get(key)
+        if release and len(release) >= 4 and release[:4].isdigit():
+            return int(release[:4])
+    return datetime.now(UTC).year
+
+
+class OKScorerAdapter:
+    """Adapts ``OKScorer`` to the graph exploration ``NodeScorer`` protocol off the event loop."""
+
+    uses_vectors = False
+
+    def __init__(self, scorer: OKScorer | None = None) -> None:
+        self._scorer = scorer or OKScorer()
+
+    async def score(
+        self, request: GraphExploreRequest, subgraph: Subgraph, archetypes: Archetypes
+    ) -> Mapping[str, NodeOKScore]:
+        return await run_blocking(self._score_sync, request, subgraph, archetypes)
+
+    def _score_sync(
+        self, request: GraphExploreRequest, subgraph: Subgraph, archetypes: Archetypes
+    ) -> dict[str, NodeOKScore]:
+        papers = [
+            PaperSignalInput(
+                corpusid=paper.id,
+                year=paper.year,
+                citation_count=paper.citation_count,
+                semantic_cosine=paper.similarity,
+                archetype_main_tags=(
+                    archetypes.by_paper[paper.id].main_tags
+                    if paper.id in archetypes.by_paper
+                    else None
+                ),
+                archetype_unsure=(
+                    archetypes.by_paper[paper.id].unsure
+                    if paper.id in archetypes.by_paper
+                    else False
+                ),
+            )
+            for paper in subgraph.papers
+        ]
+        edges = [(citation.citing, citation.cited) for citation in subgraph.citations]
+        custom = (
+            ScoreWeights(
+                relevance=request.custom_weights.get("relevance", 0.0),
+                recency_velocity=request.custom_weights.get("recency_velocity", 0.0),
+                graph_authority=request.custom_weights.get("graph_authority", 0.0),
+                archetype_boost=request.custom_weights.get("archetype_boost", 0.0),
+            )
+            if request.custom_weights is not None
+            else None
+        )
+        results = self._scorer.score_subgraph(
+            papers,
+            edges,
+            preset=request.score_preset,
+            custom_weights=custom,
+            reference_year=_reference_year(subgraph.releases),
+        )
+        return {
+            result.corpusid: NodeOKScore(
+                total=result.total,
+                display_score=result.display_score,
+                preset=result.preset,
+                retraction_factor=result.retraction_factor,
+                active_signals=result.active_signals,
+                missing_signals=result.missing_signals,
+                breakdown=tuple(
+                    ScoreSignalDetail(
+                        signal=part.signal,
+                        available=part.available,
+                        raw=part.raw,
+                        normalized=part.normalized,
+                        assumed=part.assumed,
+                        requested_weight=part.requested_weight,
+                        weight_effective=part.weight_effective,
+                        contribution=part.contribution,
+                        explanation=part.explanation,
+                    )
+                    for part in result.breakdown
+                ),
+            )
+            for result in results
+        }
 
 
 @dataclass(slots=True)
@@ -546,60 +650,26 @@ class GraphExplorePipeline:
         archetypes = await optional("archetypes", self._load_archetypes(subgraph), Archetypes())
         scores = await self._scorer.score(request, subgraph, archetypes)
 
-        ranked = sorted(
-            subgraph.papers,
-            key=lambda p: (-scores[p.id].total, not _measured(scores[p.id]), int(p.id)),
+        ranked, layers, paths, edges = await run_blocking(
+            _prepare_layout, request, subgraph, intents, clustering, scores
         )
-        layers, paths = _layers(request, [paper.id for paper in ranked], clustering.paths)
-        edges = _edges(subgraph, intents, clustering.weights)
         names = await self._name(request, layers, ranked, generate_labels)
-        roles = None if archetypes.model is None else archetypes.by_paper
-        hierarchy = tuple(
-            ClusterLayer(
-                depth=depth,
-                clusters=_summaries(
-                    layer, _bridges(depth, layer, edges, paths), names[depth], roles
-                ),
-            )
-            for depth, layer in enumerate(layers)
-        )
-        grouping = subgraph.grouping
-        generated = any(name.label.label_source == "llm" for layer in names for name in layer)
-        return GraphExploreResponse(
-            provenance=GraphProvenance(
-                releases=dict(subgraph.releases),
-                duplicate_layer=grouping.layer if grouping else None,
-                group_build=grouping.build if grouping else None,
-                seed_nodes=_seed_nodes(request, subgraph),
-                embedding_model=subgraph.embedding_model,
-                intent_model=intents.model,
-                archetype_model=archetypes.model,
-                naming_model=_model(self._namer.model_id, used=True) if generated else None,
-                clustering_method=request.clustering_method,
-                clustering_engine=clustering.engine,
-                nodes_truncated=subgraph.nodes_truncated,
-                edges_truncated=subgraph.edges_truncated,
-                semantic_candidates_added=sum(p.similarity is not None for p in ranked),
-                degraded=tuple(degraded),
-                elapsed_ms=(perf_counter() - start) * 1000,
-            ),
-            nodes=tuple(
-                GraphNode(
-                    id=paper.id,
-                    discovery_source=_source(paper),
-                    hop=paper.hop,
-                    title=paper.title,
-                    year=paper.year,
-                    venue=paper.venue,
-                    citation_count=paper.citation_count,
-                    cluster_path=paths[paper.id],
-                    ok_score=scores[paper.id],
-                    archetype=archetypes.by_paper.get(paper.id),
-                )
-                for paper in ranked
-            ),
+        return await run_blocking(
+            _build_response,
+            request=request,
+            subgraph=subgraph,
+            intents=intents,
+            clustering=clustering,
+            archetypes=archetypes,
+            scores=scores,
+            ranked=ranked,
+            layers=layers,
+            paths=paths,
             edges=edges,
-            hierarchy=hierarchy,
+            names=names,
+            namer_model_id=self._namer.model_id,
+            degraded=tuple(degraded),
+            start=start,
         )
 
     async def _expand(self, request: GraphExploreRequest, subgraph: Subgraph) -> Subgraph:
@@ -680,6 +750,89 @@ class GraphExplorePipeline:
         ]
         named = await self._namer.name(documents, allow_llm=generate)
         return [[names[cluster_id] for cluster_id in range(len(names))] for names in named]
+
+
+def _prepare_layout(
+    request: GraphExploreRequest,
+    subgraph: Subgraph,
+    intents: Intents,
+    clustering: Clustering,
+    scores: Mapping[str, NodeOKScore],
+) -> tuple[
+    list[LoadedPaper], list[list[_Cluster]], dict[str, tuple[int, ...]], tuple[GraphEdge, ...]
+]:
+    ranked = sorted(
+        subgraph.papers,
+        key=lambda p: (-scores[p.id].total, not _measured(scores[p.id]), int(p.id)),
+    )
+    layers, paths = _layers(request, [paper.id for paper in ranked], clustering.paths)
+    edges = _edges(subgraph, intents, clustering.weights)
+    return ranked, layers, paths, edges
+
+
+def _build_response(
+    *,
+    request: GraphExploreRequest,
+    subgraph: Subgraph,
+    intents: Intents,
+    clustering: Clustering,
+    archetypes: Archetypes,
+    scores: Mapping[str, NodeOKScore],
+    ranked: Sequence[LoadedPaper],
+    layers: Sequence[Sequence[_Cluster]],
+    paths: Mapping[str, tuple[int, ...]],
+    edges: tuple[GraphEdge, ...],
+    names: Sequence[Sequence[NamedCluster]],
+    namer_model_id: str | None,
+    degraded: tuple[OptionalStage, ...],
+    start: float,
+) -> GraphExploreResponse:
+    roles = None if archetypes.model is None else archetypes.by_paper
+    hierarchy = tuple(
+        ClusterLayer(
+            depth=depth,
+            clusters=_summaries(layer, _bridges(depth, layer, edges, paths), names[depth], roles),
+        )
+        for depth, layer in enumerate(layers)
+    )
+    grouping = subgraph.grouping
+    generated = any(name.label.label_source == "llm" for layer in names for name in layer)
+    return GraphExploreResponse(
+        provenance=GraphProvenance(
+            releases=dict(subgraph.releases),
+            duplicate_layer=grouping.layer if grouping else None,
+            group_build=grouping.build if grouping else None,
+            seed_nodes=_seed_nodes(request, subgraph),
+            embedding_model=subgraph.embedding_model,
+            intent_model=intents.model,
+            archetype_model=archetypes.model,
+            naming_model=_model(namer_model_id, used=True) if generated else None,
+            clustering_method=request.clustering_method,
+            clustering_engine=clustering.engine,
+            nodes_truncated=subgraph.nodes_truncated,
+            edges_truncated=subgraph.edges_truncated,
+            semantic_candidates_added=sum(p.similarity is not None for p in ranked),
+            degraded=degraded,
+            elapsed_ms=(perf_counter() - start) * 1000,
+        ),
+        nodes=tuple(
+            GraphNode(
+                id=paper.id,
+                discovery_source=_source(paper),
+                hop=paper.hop,
+                title=paper.title,
+                year=paper.year,
+                venue=paper.venue,
+                citation_count=paper.citation_count,
+                cluster_path=paths[paper.id],
+                ok_score=scores[paper.id],
+                archetype=archetypes.by_paper.get(paper.id),
+            )
+            for paper in ranked
+        ),
+        edges=edges,
+        hierarchy=hierarchy,
+    )
 
 
 def _measured(score: NodeOKScore) -> bool:

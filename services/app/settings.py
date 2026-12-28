@@ -1,4 +1,4 @@
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 
 from cryptography.fernet import Fernet
 from pydantic import AfterValidator, Field, SecretStr, model_validator
@@ -23,6 +23,12 @@ class Settings(CallerSettings):
     # Cloudflare adds it to every request, so nobody else reaches a hosted app.
     ok_edge_secret: Annotated[Token, Field(min_length=32)] | None = None
     ok_search_url: Origin | None = None
+    ok_graph_url: Origin | None = None
+    ok_graph_auth: Literal["bearer", "cloud_run"] | None = None
+    ok_graph_token: Token | None = None
+    ok_graph_audience: Origin | None = None
+    # Server-side switch for LLM cluster labels; kept off unless explicitly enabled.
+    ok_graph_llm_labels: bool = False
     ok_hidden_author_ids: frozenset[AuthorId] = frozenset()
     ok_public_search: bool = False
     ok_public_abstracts: bool = False
@@ -50,10 +56,41 @@ class Settings(CallerSettings):
     def hosted(self) -> bool:
         return self.ok_app_mode == "workos" or self.ok_public_search
 
+    @property
+    def effective_graph_auth(self) -> Literal["bearer", "cloud_run"]:
+        return self.ok_graph_auth if self.ok_graph_auth is not None else self.ok_search_auth
+
     @model_validator(mode="after")
     def deployment(self) -> Self:
         if self.ok_search_auth == "cloud_run" and self.ok_search_audience != self.ok_search_url:
             raise ValueError("Cloud Run search URL must match its audience")
+        graph_configured = any(
+            (self.ok_graph_url, self.ok_graph_auth, self.ok_graph_token, self.ok_graph_audience)
+        )
+        if graph_configured:
+            graph_auth = self.effective_graph_auth
+            if self.k_service is not None and graph_auth != "cloud_run":
+                raise ValueError("Cloud Run services require OK_GRAPH_AUTH=cloud_run")
+            if graph_auth == "cloud_run":
+                aud = self.ok_graph_audience
+                if (
+                    self.ok_graph_token is not None
+                    or not aud
+                    or aud.scheme != "https"
+                    or aud.port != 443
+                    or not (aud.host or "").endswith(".run.app")
+                    or (self.ok_graph_url is not None and aud != self.ok_graph_url)
+                ):
+                    raise ValueError(
+                        "Cloud Run graph requires matching HTTPS OK_GRAPH_AUDIENCE and no token"
+                    )
+            else:
+                if self.ok_graph_audience is not None:
+                    raise ValueError("OK_GRAPH_AUDIENCE requires OK_GRAPH_AUTH=cloud_run")
+                if self.ok_graph_token is not None and not (
+                    32 <= len(self.ok_graph_token.get_secret_value()) <= 8192
+                ):
+                    raise ValueError("OK_GRAPH_TOKEN must contain 32 to 8192 characters")
         if self.ok_public_search:
             if self.ok_app_mode == "dev":
                 raise ValueError("OK_PUBLIC_SEARCH needs a deployment, not OK_APP_MODE=dev")
@@ -76,6 +113,8 @@ class Settings(CallerSettings):
                 )
             if self.ok_search_url and self.ok_search_url.scheme != "https":
                 raise ValueError("WorkOS mode requires HTTPS search")
+            if self.ok_graph_url and self.ok_graph_url.scheme != "https":
+                raise ValueError("WorkOS mode requires HTTPS graph")
         if self.ok_feedback and self.ok_app_mode != "workos":
             raise ValueError("OK_FEEDBACK needs the database of OK_APP_MODE=workos")
         if self.hosted and not self.ok_edge_secret:
@@ -92,6 +131,8 @@ class Settings(CallerSettings):
                 or self.ok_database_user
                 or self.ok_search_auth != "bearer"
                 or (self.ok_search_url and self.ok_search_url.host not in {"127.0.0.1", "[::1]"})
+                or (graph_configured and self.effective_graph_auth != "bearer")
+                or (self.ok_graph_url and self.ok_graph_url.host not in {"127.0.0.1", "[::1]"})
             ):
                 raise ValueError(
                     "dev requires isolated loopback settings and no provider credentials"

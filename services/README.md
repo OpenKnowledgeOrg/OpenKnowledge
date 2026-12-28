@@ -267,8 +267,8 @@ Receiving a search body has its own slots, so slow senders never take search slo
 documents only the `Full` mode of [Request Body Buffering](https://developers.cloudflare.com/rules/configuration-rules/settings/#request-body-buffering)
 as holding a request back until its body is complete, and that is not the default. Searches, paper
 pages and matching references together run or wait with at most 26 requests per client, 45 for two
-clients and 57 in total. With at most 30 account requests, 6 library bodies, 3 exports and 4 for
-feedback that makes 100, the Cloud Run concurrency. Not counted are the first part of a sign-out,
+clients and 53 in total. With at most 4 graph exploration requests, 30 account requests, 6 library
+bodies, 3 exports and 4 for feedback that makes 100, the Cloud Run concurrency. Not counted are the first part of a sign-out,
 which writes to Postgres, a request in the moment between two of its places, such as a library
 change whose body has arrived and that now asks for the place of its check, and a download cut off
 while its client stops reading. Requests beyond the places are answered at once.
@@ -397,22 +397,31 @@ which needs `cloudtasks.tasks.get` and `cloudtasks.queues.get` on `ok-graph`.
 ### Graph exploration
 
 `services/graph/explore.py` turns the v1 request in `openknowledge_contracts/graph.py` into a
-clustered, scored graph. No route calls it yet. Exploration always starts from seed papers; for a
-topic, run the normal paper search first and use its top results as seeds.
+clustered, scored graph. Exploration always starts from seed papers; for a topic, run the normal
+paper search first and use its top results as seeds.
 
-Still open before adding the route:
-
-- At the maximum size, the pipeline and its final validation hold the CPU without a pause: about 1
-  second on a laptop, and 3 to 6 seconds in a review of an earlier version. Run it off the event
-  loop, for example in the graph worker. The app needs more time to validate the response again.
-- Such a response is up to 10 MB of JSON, but `fetch` in `services/http.py` stops at 2 MB.
-- Each optional stage may take 2 seconds by default, and generated labels another 5. Fit both,
-  together with loading, into the deadline of the route.
-- Generated labels cost money, so the client cannot ask for them. The server switches them on with
-  `run(request, generate_labels=True)`, and `CachedClusterNamer` allows 20 model calls per request
-  by default. The route must also limit the calls per visitor.
-- Naming reads titles only. If it is to use abstracts or TLDRs, check first that the deployment may
-  show them (`OK_PUBLIC_ABSTRACTS`), since their words end up in public labels.
-- With duplicate groups, a seed's node is the paper that represents its group, and the provenance
-  maps one to the other. Similarity search does not know the groups, so `attach` must leave out
-  similar papers that do not represent theirs. A better way is to find their representatives.
+- **Private worker (`ok-graph`):** `POST /v1/explore` accepts `GraphExploreRequest` (up to 16 KiB)
+  with its own credentials (`OK_EXPLORE_AUTH`, `OK_EXPLORE_TOKEN` locally, or
+  `OK_EXPLORE_AUTH=cloud_run`, `OK_EXPLORE_AUDIENCE` and `OK_EXPLORE_CALLER_IDS`), kept separate
+  from `/v1/tasks/graph`. When `CLICKHOUSE_URL`, `CLICKHOUSE_USER` and `CLICKHOUSE_PASSWORD` (plus
+  optional `CLICKHOUSE_CA_PEM` over HTTPS) are configured, it loads subgraphs from `papers_slim`,
+  `citation_edges_out` and `citation_edges_in` (never reading abstracts or TLDRs) and scores them
+  with `OKScorer`. The ClickHouse user profile must either allow `readonly=2` or preconfigure
+  `cancel_http_readonly_queries_on_client_close=1` (as the `devtool` profile does), otherwise
+  ClickHouse rejects that HTTP parameter with exception 164. CPU-bound clustering, scoring, c-TF-IDF
+  naming, validation and serialization run off the event loop inside a 25-second deadline.
+- **Browser proxy (`ok-app`):** `POST /api/v1/graph/explore` applies the same edge, origin and
+  account/public checks as paper search, enforces per-client `GRAPH` slots (2 concurrent, 1 per
+  client, 2 waiting) and a 12 MiB response cap (`fetch(..., max_bytes=12 MiB)`), validates and
+  re-serializes the response off the event loop, and returns `503` when `OK_GRAPH_URL` is unset.
+- **Generated labels:** off by default (`OK_GRAPH_LLM_LABELS=false`). When enabled on the app, the
+  browser still cannot force model calls: the app spends a per-visitor `GRAPH_NAMING` budget (4/min,
+  burst 2) and sends `X-OK-Generate-Labels: 1` to `ok-graph`, degrading to instant c-TF-IDF labels
+  once that budget is spent. `CachedClusterNamer` also caps model calls at 20 per graph. The
+  default `ok-graph` factory currently builds `CachedClusterNamer()` without a model summarizer, so
+  labels stay c-TF-IDF until a `ClusterSummarizer` is configured or injected.
+- **Naming privacy:** naming reads titles only. If it is ever extended to abstracts or TLDRs, check
+  `OK_PUBLIC_ABSTRACTS` first, since their words end up in public labels.
+- **Duplicate groups:** with duplicate groups, a seed's node is the paper that represents its group,
+  and the provenance maps one to the other. Similarity search does not know the groups, so `attach`
+  must leave out similar papers that do not represent theirs (or map them to their representatives).
