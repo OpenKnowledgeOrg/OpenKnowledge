@@ -66,9 +66,10 @@ SEARCH = Work(
     slots_per_client=2,
     # Outlasts most searches, so a short burst waits for its turn.
     wait_seconds=5,
-    # Eight fewer than the others: three for exports, four for feedback and one for a resolve
-    # request that waits.
-    waiting=8,
+    # Eleven fewer than the others: three for exports, three for Zotero, four for feedback and one
+    # for a resolve request that waits.
+    waiting=5,
+    waiting_per_client=5,
 )
 # Receiving a search, resolve or graph exploration body. A slow sender holds one of these slots
 # and never one for searching or graph work, and broken bodies count too.
@@ -129,6 +130,9 @@ LIBRARY_READS = Work(
     waiting=0,
     waiting_per_client=0,
 )
+# Every request that calls Zotero, except a sign-out, which ends a temporary key even while a batch
+# of the same person runs.
+ZOTERO = Places(slots=3, slots_per_client=1, wait_seconds=5, waiting=0, waiting_per_client=0)
 # Exports, from the first query until the file is sent or given up: it is in memory all along. Three
 # files of at most 24 MiB fit in an instance, one for each person.
 DOWNLOADS = Places(slots=3, slots_per_client=1, wait_seconds=5, waiting=0, waiting_per_client=0)
@@ -141,9 +145,10 @@ RENEWAL = Rate(per_minute=10, burst=20)
 SIGN_OUT = Rate(per_minute=5, burst=5)
 
 # Places for account requests, by what they wait for. Each request uses one kind at a time. Running
-# and waiting they take at most 30 of the 100 requests of an instance, searches and paper pages 53,
-# graph exploration 4, library bodies 6, exports 3 and feedback 4.
-# Only the first part of a sign-out, which writes to Postgres, runs outside of them.
+# and waiting they take at most 30 of the 100 requests of an instance, searches and paper pages 50,
+# graph exploration 4, library bodies 6, exports 3, Zotero 3 and feedback 4.
+# Two parts of a sign-out run outside of them: writing to Postgres and ending a temporary key at
+# Zotero.
 # Checks of a valid token need only Postgres and take milliseconds. Per person, enough for ten tabs
 # at once, and one person never runs them all.
 CHECKS = Places(slots=4, slots_per_client=3, wait_seconds=3, waiting=8, waiting_per_client=7)

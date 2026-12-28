@@ -107,7 +107,8 @@ session at WorkOS too. Only if WorkOS does not know the session, for example bec
 deleted, does the browser go to `/` instead, as the hosted logout would stay blank. The log shows
 the outcome `signed_out` only if the record was stored. Without it, a copied cookie works until
 WorkOS refuses its next renewal. A record is kept for 15 days, so the maximum session length at
-WorkOS must not be longer than the 14 days above. Later logouts delete old records.
+WorkOS must not be longer than the 14 days above. Later logouts delete old records. Last, logout ends
+a temporary Zotero key at Zotero, within 5 seconds. If that fails, the log shows `zotero_revoke_failed`.
 
 If neither the call nor the hosted logout reached WorkOS, it continues the same session at the next
 sign-in. The callback then changes no account and sets no session cookie. It logs `signed_out` and
@@ -120,6 +121,9 @@ instance with one worker** until they are shared.
 
 | Setting | Value |
 | --- | --- |
+| `OK_ZOTERO_CLIENT_KEY` | Optional OAuth client identifier. Set all three Zotero settings in WorkOS mode to enable sending, after migration `00006` |
+| `OK_ZOTERO_CLIENT_SECRET` | Zotero OAuth client secret |
+| `OK_ZOTERO_KEY_SECRET` | Separate key from `Fernet.generate_key()`. During rotation use comma-separated keys, newest first |
 | `OK_COOKIE_KEY` | From `Fernet.generate_key()`. A new key signs everybody out |
 | `OK_DATABASE_INSTANCE` | Cloud SQL instance as `project:region:name`, reached over its private address |
 | `OK_DATABASE_USER` | IAM database user of the app's service account, without `.gserviceaccount.com` |
@@ -177,8 +181,7 @@ invitation. The team manages people in the WorkOS dashboard, in the environment 
 - **Remove:** note the user ID, withdraw any other open invitation that the person could use, then
   delete the user. The app signs them out within 5 minutes. Wait at least 30 seconds, then delete their
   account row, which signs them out at once. In the other order, or without the wait, a sign-in that is
-  still running creates the row again. The privacy page promises this step within 30 days. The row of
-  somebody in the user study may stay until the study ends.
+  still running creates the row again. The privacy page promises this step within 30 days.
 
   ```sql
   SET ROLE app_operator;
@@ -186,9 +189,8 @@ invitation. The team manages people in the WorkOS dashboard, in the environment 
   ```
 
 The row holds the WorkOS ID and a few dates, but no name or address. It also holds the person's
-library: saved papers, notes, folders and saved searches, also for somebody in the user study whose
-row stays until the study ends. Deleting the row deletes the library with it, and the feedback the
-person allowed us to answer through the account. Somebody who was
+library: saved papers, notes, folders and saved searches. Deleting the row deletes the library with
+it, and the feedback the person allowed us to answer through the account. Somebody who was
 removed and is invited again gets a new, empty account.
 
 ### Feedback
@@ -266,18 +268,23 @@ queue, which only limits at the public edge can prevent.
 Receiving a search body has its own slots, so slow senders never take search slots. Cloudflare
 documents only the `Full` mode of [Request Body Buffering](https://developers.cloudflare.com/rules/configuration-rules/settings/#request-body-buffering)
 as holding a request back until its body is complete, and that is not the default. Searches, paper
-pages and matching references together run or wait with at most 26 requests per client, 45 for two
-clients and 53 in total. With at most 4 graph exploration requests, 30 account requests, 6 library
-bodies, 3 exports and 4 for feedback that makes 100, the Cloud Run concurrency. Not counted are the first part of a sign-out,
-which writes to Postgres, a request in the moment between two of its places, such as a library
-change whose body has arrived and that now asks for the place of its check, and a download cut off
-while its client stops reading. Requests beyond the places are answered at once.
+pages and matching references together run or wait with at most 25 requests per client, 42 for two
+clients and 50 in total. With at most 4 graph exploration requests, 30 account requests, 6 library
+bodies, 3 exports, 3 for Zotero and 4 for feedback that makes 100, the Cloud Run concurrency. Not
+counted are two parts of a sign-out, which write to Postgres and end a temporary Zotero key, a
+request in the moment between two of its places, such as a library change whose body has arrived
+and that now asks for the place of its check, and a download cut off while its client stops
+reading. Requests beyond the places are answered at once.
+
+Connecting to Zotero, disconnecting, reading collections and sending each hold a Zotero place while
+they call it: one per person, three in all, and none waits. A refusal is `429 rate_limited` and
+changes nothing, so the same request can be repeated.
 
 Account requests have places of their own, separate for each thing they wait for, so a WorkOS that
 hangs or a flood of callbacks does not take the places of people whose access token is still valid.
 A new instance is the exception: it needs the signing keys from WorkOS before its first check. A
 request uses one kind of place at a time, and together they never take more than 30 places of the
-instance, apart from logouts that are writing to Postgres. A library request reads and writes
+instance, apart from the two parts of a logout named above. A library request reads and writes
 Postgres in the place of its check. Saving a paper looks it up first in the place of a paper page,
 and a body is received in places of its own, so a slow sender holds no check: 4 for changes, 2 of
 them running, and 2 running for filters and the question which results are saved, which never wait.

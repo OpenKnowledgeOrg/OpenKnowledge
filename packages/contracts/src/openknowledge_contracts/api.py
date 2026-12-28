@@ -4,6 +4,7 @@ import re
 from datetime import date
 from typing import Annotated, Literal, Self
 from unicodedata import category, east_asian_width, name
+from uuid import UUID
 
 from pydantic import (
     AfterValidator,
@@ -306,6 +307,7 @@ class LogoutResponse(BaseModel):
 
 class SessionResponse(BaseModel):
     mode: LoginMode
+    zotero: bool = False
     # Search and paper pages work without login.
     public_search: bool
     # POST /feedback stores what the form sends.
@@ -323,3 +325,4 @@ class ProblemDetail(BaseModel):
     code: str = Field(pattern=r"^[a-z_]+$")
     title: str
     request_id: str
+    connection: UUID | None = None
