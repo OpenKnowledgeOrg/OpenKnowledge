@@ -355,6 +355,17 @@ def test_cli_detect_batch_downloads_detects_and_uploads_only_to_output(
     }
     assert any(name.endswith("pairs_all.parquet") for name in payload["uploaded"])
     assert payload["uploaded"][-1] == f"duplicates/output/{export_id}/subset-1p/counts.json"
+    prefix = f"duplicates/output/{export_id}/subset-1p"
+    counts = json.loads(store.data(ObjectPath.under(bucket, prefix, "counts.json")))
+    partial = f"{prefix}/partial/{counts['attempt']}"
+    progress = json.loads(store.data(ObjectPath.under(bucket, partial, "progress.json")))
+    completed = [e for e in progress["events"] if "file" in e]
+    assert [e["phase"] for e in completed] == ["p1", "p2", "p3", "p4", "p5", "candidates", "scored"]
+    for entry in completed:
+        data = store.data(ObjectPath.under(bucket, partial, entry["file"]))
+        assert entry["sha256"] == hashlib.sha256(data).hexdigest()
+        assert pq.ParquetFile(pa.BufferReader(data)).metadata.num_rows == entry["rows"]
+    assert completed[-1]["rows"] == payload["scored_pairs"]
     # Input prefix remained strictly read-only
     after_inputs = {
         k: v for k, v in store.objects.items() if k.startswith("gs://curated/duplicates/input/")

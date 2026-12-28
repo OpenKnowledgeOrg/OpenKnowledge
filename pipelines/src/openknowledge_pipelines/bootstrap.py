@@ -8,6 +8,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from importlib.metadata import version
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from openknowledge_adapters import batch, clickhouse, gcs, openalex, opensearch, semantic_scholar
@@ -15,6 +16,7 @@ from openknowledge_adapters.clickhouse.embedding_index import write_index
 from openknowledge_contracts.datasets import DatasetName, ReleaseId
 from openknowledge_contracts.manifests import TRANSFORM_VERSION, Producer
 from openknowledge_contracts.sources import SOURCES
+from openknowledge_core.citation_intent import CitationIntentScoringService, ScorerUnavailable
 from openknowledge_core.duplicates import (
     DetectJob,
     DetectJobs,
@@ -56,11 +58,13 @@ from openknowledge_core.ingestion.errors import IngestionError
 from openknowledge_core.ingestion.families import ArchiveFamily
 from openknowledge_core.ingestion.measurement import LoadObservation
 from openknowledge_core.ingestion.ports import LoadTelemetry, ReadTables
+from openknowledge_core.ingestion.s2orc_contexts import S2orcContextsLoad
 from openknowledge_core.search import IndexPapers, SearchIndexService
 from openknowledge_core.search.commands import IndexPapersResult
 from openknowledge_pipelines.settings import (
     BatchJobSettings,
     BatchSettings,
+    CitationIntentSettings,
     ClickHouseSettings,
     CommonSettings,
     DetectBatchSettings,
@@ -286,6 +290,24 @@ async def open_index_load(settings: LoadSettings) -> AsyncGenerator[EmbeddingInd
         yield EmbeddingIndexLoad(
             store=store,
             index=ch.locations,
+            applied=ch.applied,
+            producer=producer(settings),
+            clock=lambda: datetime.now(UTC),
+        )
+
+
+@asynccontextmanager
+async def open_s2orc_contexts_load(
+    settings: LoadSettings,
+) -> AsyncGenerator[S2orcContextsLoad, None]:
+    async with (
+        gcs.connect(_gcs(settings)) as store,
+        clickhouse.connect(_clickhouse(settings, settings.clickhouse_timeout_seconds)) as ch,
+    ):
+        yield S2orcContextsLoad(
+            store=store,
+            tables=ch.tables,
+            contexts=ch.s2orc_contexts,
             applied=ch.applied,
             producer=producer(settings),
             clock=lambda: datetime.now(UTC),
@@ -776,3 +798,34 @@ async def open_run_validation(settings: CommonSettings) -> AsyncGenerator[RunVal
 async def open_input_cleanup(settings: CommonSettings) -> AsyncGenerator[InputCleanup, None]:
     async with gcs.connect(_gcs(settings)) as store:
         yield InputCleanup(store)
+
+
+_ENCODER_MODULES: frozenset[str] = frozenset({"torch", "transformers", "safetensors", "tokenizers"})
+
+
+@asynccontextmanager
+async def open_citation_intent_scorer(
+    settings: CitationIntentSettings,
+    package_dir: Path,
+) -> AsyncGenerator[CitationIntentScoringService, None]:
+    # Imported here: only the encoder extra installs torch, so the control VM never loads it.
+    try:
+        from openknowledge_adapters import citation_intent
+    except ModuleNotFoundError as exc:
+        top_level = (exc.name or "").split(".", 1)[0]
+        if top_level not in _ENCODER_MODULES:
+            raise
+        raise ScorerUnavailable(
+            f"citation-intent scoring requires the openknowledge-adapters encoder extra "
+            f"(missing {exc.name!r}; install encoder-cpu or encoder-gpu)"
+        ) from None
+
+    config = citation_intent.CitationIntentAdapterConfig(
+        package_dir=package_dir,
+        device=settings.citation_intent_device,
+        batch_size=settings.citation_intent_batch_size,
+        require_gpu=settings.citation_intent_require_gpu,
+        allow_unapproved=settings.citation_intent_allow_unapproved,
+    )
+    async with citation_intent.connect(config) as scorer:
+        yield CitationIntentScoringService(scorer)

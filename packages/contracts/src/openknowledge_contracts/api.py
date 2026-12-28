@@ -1,8 +1,10 @@
 """The v1 paper API shared by the app and search, independent of the index mapping."""
 
 import re
+from datetime import date
 from typing import Annotated, Literal, Self
 from unicodedata import category, east_asian_width, name
+from uuid import UUID
 
 from pydantic import (
     AfterValidator,
@@ -119,6 +121,9 @@ def _uint64(value: str) -> str:
 CorpusId = Annotated[str, Field(pattern=r"^(0|[1-9][0-9]{0,19})$"), AfterValidator(_uint64)]
 
 
+AuthorId = Annotated[str, Field(pattern=r"^[0-9]{1,12}$")]
+
+
 class Paper(BaseModel):
     id: CorpusId
     ids: PaperIds
@@ -130,6 +135,8 @@ class Paper(BaseModel):
     text_hidden: bool = False
     reference_count: NonNegativeInt | None
     authors: list[str | None] | None = Field(max_length=5)
+    author_ids: list[AuthorId | None] | None = Field(default=None, max_length=5)
+    matched_author_name: str | None = None
     author_count: NonNegativeInt | None
     venue: str | None
     year: int | None
@@ -140,12 +147,53 @@ class Paper(BaseModel):
     release: ReleaseId | None
     licence: str | None
 
+    @model_validator(mode="after")
+    def align_authors(self) -> Self:
+        # Older search services send only names.
+        if self.author_ids is None and self.authors is not None:
+            self.author_ids = [None for _ in self.authors]
+        elif self.author_ids is not None and (
+            self.authors is None or len(self.author_ids) != len(self.authors)
+        ):
+            self.author_ids = None
+        return self
+
 
 MAX_ABSTRACT = 65_536
 MAX_TLDR = 8_192
+# Authors of a reference, in order. The search service sends at most OK_CITED_AUTHORS (50) of them.
+# Of 2,000 sampled papers, none had more than 34.
+MAX_CITED_AUTHORS = 100
+# Papers in one batch lookup, so that its answer stays far below 2 MiB.
+MAX_LOOKUP = 10
+
+
+class Citation(BaseModel):
+    """What a reference needs beyond a search hit. Unknown values are null or empty."""
+
+    authors: list[str | None] = Field(max_length=MAX_CITED_AUTHORS)
+    author_ids: list[AuthorId | None] | None = Field(default=None, max_length=MAX_CITED_AUTHORS)
+    journal: str | None = Field(max_length=512)
+    volume: str | None = Field(max_length=64)
+    pages: str | None = Field(max_length=64)
+    publication_date: date | None
+    publication_types: list[Annotated[str, Field(max_length=64)]] = Field(max_length=16)
+
+    @model_validator(mode="after")
+    def align_authors(self) -> Self:
+        if self.author_ids is not None and len(self.author_ids) != len(self.authors):
+            self.author_ids = None
+        return self
+
+
+class CitedPaper(Paper):
+    citation: Citation
 
 
 class PaperDetail(Paper):
+    # Always sent by the search service. None only from one that is older than the app, so that
+    # either service can be deployed first.
+    citation: Citation | None = None
     snapshot: str = Field(pattern=r"^[a-z0-9][a-z0-9_.-]{0,254}$")
     abstract: str | None = Field(max_length=MAX_ABSTRACT)
     tldr: str | None = Field(max_length=MAX_TLDR)
@@ -157,21 +205,82 @@ class PaperLookup(BaseModel):
     data: PaperDetail | None
 
 
-class SearchMeta(BaseModel):
-    flow: Flow
-    interpretation: Flow | Identifier
-    total: NonNegativeInt
-    total_relation: Literal["eq", "gte"]
+class PaperBatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ids: list[CorpusId] = Field(min_length=1, max_length=MAX_LOOKUP)
+
+    @field_validator("ids")
+    @classmethod
+    def distinct(cls, value: list[str]) -> list[str]:
+        if len(set(value)) != len(value):
+            raise ValueError("repeated paper ID")
+        return value
+
+
+class PaperBatch(BaseModel):
+    """The papers that were found, in the order asked for. Missing ones are left out."""
+
+    data: list[CitedPaper] = Field(max_length=MAX_LOOKUP)
+
+
+class PageMeta(BaseModel):
     limit: int = Field(ge=1, le=MAX_PAGE)
     offset: NonNegativeInt
     next_offset: NonNegativeInt | None
     snapshot: str | None
 
 
+class SearchMeta(PageMeta):
+    flow: Flow
+    interpretation: Flow | Identifier
+    total: NonNegativeInt
+    total_relation: Literal["eq", "gte"]
+
+
 class SearchResponse(BaseModel):
     data: list[Paper] = Field(max_length=MAX_PAGE)
     meta: SearchMeta
     links: dict[str, str] = Field(default_factory=dict)
+
+
+class AuthorRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    sort: Literal["citations", "year"] = "citations"
+    limit: int = Field(default=10, ge=1, le=MAX_PAGE)
+    offset: int = Field(default=0, ge=0, lt=WINDOW)
+
+    @model_validator(mode="after")
+    def bounds(self) -> Self:
+        if self.limit + self.offset > WINDOW:
+            raise ValueError("page outside search window")
+        return self
+
+
+class AuthorYear(BaseModel):
+    year: int
+    count: NonNegativeInt
+
+
+class AuthorPage(BaseModel):
+    id: AuthorId
+    name: str | None
+    names: list[str]
+    paper_count: NonNegativeInt
+    # Summary statistics are only computed on the first page.
+    citation_count: NonNegativeInt | None = None
+    first_year: int | None = None
+    last_year: int | None = None
+    years: list[AuthorYear]
+    fields: list[str] = Field(max_length=5)
+    venues: list[str] = Field(max_length=5)
+    papers: list[Paper] = Field(max_length=MAX_PAGE)
+    meta: PageMeta
+
+
+class AuthorLookup(BaseModel):
+    data: AuthorPage | None
 
 
 type LoginMode = Literal["disabled", "dev", "workos"]
@@ -186,6 +295,10 @@ class LoginRequest(BaseModel):
 
     screen: Literal["sign-in", "sign-up"] = "sign-in"
     invitation_token: str | None = Field(default=None, min_length=1, max_length=512, repr=False)
+    # Stay signed in after the browser closes.
+    remember: bool = False
+    # Come back to the library instead of the home page.
+    library: bool = False
 
 
 class LogoutResponse(BaseModel):
@@ -194,8 +307,11 @@ class LogoutResponse(BaseModel):
 
 class SessionResponse(BaseModel):
     mode: LoginMode
+    zotero: bool = False
     # Search and paper pages work without login.
     public_search: bool
+    # POST /feedback stores what the form sends.
+    feedback: bool = False
     # There is a session, even if its account could not be checked.
     authenticated: bool
     account: AccountState
@@ -209,3 +325,4 @@ class ProblemDetail(BaseModel):
     code: str = Field(pattern=r"^[a-z_]+$")
     title: str
     request_id: str
+    connection: UUID | None = None

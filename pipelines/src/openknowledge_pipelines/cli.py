@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import struct
 from collections.abc import Callable, Coroutine, Mapping
@@ -55,11 +56,13 @@ from openknowledge_core.ingestion import (
     OpenAlexLoadResult,
     PinRelease,
 )
+from openknowledge_core.ingestion.commands import LoadS2orcContexts
 from openknowledge_core.ingestion.families import ArchiveFamily, archive_family
 from openknowledge_pipelines import bootstrap
 from openknowledge_pipelines.settings import (
     BatchJobSettings,
     BatchSettings,
+    CitationIntentSettings,
     ClickHouseSettings,
     CommonSettings,
     DetectBatchSettings,
@@ -663,6 +666,32 @@ def load_diff(from_release: str, release: str, dataset: str, bucket: str, prefix
     _run_load(run)
 
 
+@s2.command(
+    "load-s2orc-contexts",
+    help="Replace s2orc_citation_contexts with the sentences of a finished S2ORC v2 join.",
+)
+@click.option("--bucket", required=True, help="Bucket holding the join's output.")
+@click.option("--prefix", required=True, help="Folder of the join that holds its success.json.")
+@click.option(
+    "--expect-mentions",
+    required=True,
+    type=click.IntRange(min=1),
+    help="Mentions the whole join brings; any other total is refused.",
+)
+def load_s2orc_contexts(bucket: str, prefix: str, expect_mentions: int) -> None:
+    rules = {**OPTION_RULES, "prefix": "--prefix must be a folder with no empty, '.' or '..' part"}
+    command = _command(
+        LoadS2orcContexts, rules, bucket=bucket, prefix=prefix, expect_mentions=expect_mentions
+    )
+    settings = _settings(LoadSettings)
+
+    async def run() -> BaseModel:
+        async with bootstrap.open_s2orc_contexts_load(settings) as service:
+            return await service.load(command)
+
+    _run_load(run)
+
+
 @main.group()
 def embeddings() -> None:
     """SPECTER2 vectors as flat Float32 files with a corpusid index, and embedding runs."""
@@ -1008,6 +1037,7 @@ DETECT_RULES = {
     "manifest_sha256": "--manifest-sha256 must be 64 hexadecimal digits",
     "rule_version": "--rule-version must be letters, digits, dots, hyphens or underscores",
     "output_tag": "--output-tag must be lowercase letters, digits and hyphens",
+    "checkpoint_sha256": "--checkpoint-sha256 must be 64 hex digits",
     "max_papers_parts": "--max-papers-parts must be a whole number above 0",
     "threads": "--threads must be a whole number above 0",
     "stage_workers": "--stage-workers must be a whole number above 0",
@@ -1112,7 +1142,17 @@ DETECT_RULES = {
     default=None,
     help="Subset test mode: read only the first N paper parts and overlapping companion parts.",
 )
+@click.option(
+    "--checkpoint-dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    help="Save full-run review inputs in a new private directory. Requires a manifest pin.",
+)
+@click.option(
+    "--checkpoint-sha256", help="Replay from --checkpoint-dir with this trusted receipt SHA-256."
+)
 def duplicates_detect(
+    checkpoint_dir: Path | None,
+    checkpoint_sha256: str | None,
     input_dir: Path,
     output_dir: Path | None,
     check_sample: bool,
@@ -1135,6 +1175,8 @@ def duplicates_detect(
     command = _command(
         DetectDuplicates,
         DETECT_RULES,
+        checkpoint_dir=checkpoint_dir,
+        checkpoint_sha256=checkpoint_sha256,
         input_dir=input_dir,
         output_dir=output_dir,
         check_sample=check_sample,
@@ -1263,6 +1305,9 @@ def duplicates_detect_batch(
         temp_dir=temp_dir,
     )
     settings = _settings(CommonSettings)
+    # Batch sends stderr to Cloud Logging, a second record beside progress.json in the bucket.
+    logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    logging.getLogger("openknowledge_core.duplicates").setLevel(logging.INFO)
 
     async def run() -> BaseModel:
         async with bootstrap.open_duplicate_batch_detection(settings) as service:
@@ -1607,3 +1652,93 @@ def read_base(
         asyncio.run(run())
     except IngestionError as exc:
         raise click.ClickException(str(exc)) from None
+
+
+@main.group("citation-intent", help="Score citation mentions with a packaged intent classifier.")
+def citation_intent() -> None:
+    pass
+
+
+@citation_intent.command(
+    "score",
+    help="Score a Parquet or JSONL file of citation mentions with a verified model package.",
+)
+@click.option(
+    "--package",
+    "package_dir",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    required=True,
+)
+@click.option(
+    "--input",
+    "input_path",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    required=True,
+)
+@click.option(
+    "--output",
+    "output_path",
+    type=click.Path(dir_okay=False, path_type=Path),
+    required=True,
+)
+@click.option(
+    "--device",
+    type=click.Choice(["auto", "cpu", "mps", "cuda"]),
+    default="auto",
+    show_default=True,
+)
+@click.option("--batch-size", type=click.IntRange(1, 1024), default=32, show_default=True)
+@click.option(
+    "--allow-unapproved",
+    is_flag=True,
+    help="Also accept a package that is not on the approved list, such as a candidate model.",
+)
+def score_citation_intent(
+    package_dir: Path,
+    input_path: Path,
+    output_path: Path,
+    device: Literal["auto", "cpu", "mps", "cuda"],
+    batch_size: int,
+    allow_unapproved: bool,
+) -> None:
+    from openknowledge_core.citation_intent import (
+        ScoreCitationIntentFile,
+        ScoreCitationIntentResult,
+        check_output_writable,
+        file_kind,
+        read_mentions_file,
+        write_scores_file,
+    )
+
+    try:
+        command = ScoreCitationIntentFile(
+            package_dir=package_dir,
+            input_path=input_path,
+            output_path=output_path,
+            device=device,
+            batch_size=batch_size,
+            allow_unapproved=allow_unapproved,
+        )
+        settings = CitationIntentSettings(
+            citation_intent_device=command.device,
+            citation_intent_batch_size=command.batch_size,
+            citation_intent_allow_unapproved=command.allow_unapproved,
+        )
+        file_kind(command.output_path)
+        check_output_writable(command.output_path)
+        mentions = read_mentions_file(command.input_path)
+    except (ValueError, OSError) as exc:
+        raise click.ClickException(str(exc)) from None
+
+    async def run() -> ScoreCitationIntentResult:
+        async with bootstrap.open_citation_intent_scorer(settings, command.package_dir) as service:
+            scores, summary = await service.score_mentions(mentions)
+            roles = await service.package_roles()
+            write_scores_file(command.output_path, scores, roles)
+            return ScoreCitationIntentResult.from_summary(command.output_path, summary)
+
+    try:
+        result = asyncio.run(run())
+    except (IngestionError, ValueError, OSError) as exc:
+        raise click.ClickException(str(exc)) from None
+    click.echo(result.model_dump_json())

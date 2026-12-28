@@ -18,10 +18,14 @@ from openknowledge_adapters.clickhouse.crosswalk import (
     title_stats_sql,
     xwalk_select,
 )
-from openknowledge_adapters.clickhouse.tables import ClickHouseAppliedReleases, ClickHouseTables
+from openknowledge_adapters.clickhouse.tables import (
+    ClickHouseAppliedReleases,
+    ClickHouseTables,
+    require_free,
+)
 from openknowledge_contracts.datasets import ReleaseId
 from openknowledge_contracts.manifests import Producer
-from openknowledge_core.ingestion.errors import TableAccessDenied, TableRejected
+from openknowledge_core.ingestion.errors import TableRejected
 from openknowledge_core.ingestion.models import AppliedRelease, TableState, held_release
 from openknowledge_core.ingestion.read_tables import (
     GROUP_SOURCES,
@@ -576,7 +580,7 @@ class ClickHouseReadTables:
         started = monotonic()
         async with self._stage("read tables: in-only"):
             outgoing = (await self._counts(OUT))[OUT]
-            await self._require_free(outgoing * BYTES_PER_IN_ONLY, f"rebuilding {IN}")
+            await require_free(self._client, outgoing * BYTES_PER_IN_ONLY, f"rebuilding {IN}")
             create, insert = in_only_sql(budget)
             await self._run(create)
             rows = await self._run(insert)
@@ -601,7 +605,8 @@ class ClickHouseReadTables:
         tables = GROUPS[source]
         async with self._stage(f"read tables: {source} delta"):
             # Reserve for delta_sql's full cap plus its over-cap sentinel before writing keys.
-            await self._require_free(
+            await require_free(
+                self._client,
                 (self._max_delta_keys + 1) * BYTES_PER_SCRATCH_KEY + DELTA_HEADROOM,
                 f"collecting the {source} delta keys",
             )
@@ -621,7 +626,8 @@ class ClickHouseReadTables:
                     self._max_delta_share * 100,
                 )
                 return touched, None
-            await self._require_free(
+            await require_free(
+                self._client,
                 touched * BYTES_PER_KEY[source] + DELTA_HEADROOM,
                 f"updating the {source} read tables",
             )
@@ -844,7 +850,8 @@ class ClickHouseReadTables:
             "citations": {"citations": BYTES_PER_CITATION},
             "openalex": {"papers": BYTES_PER_XWALK + BYTES_PER_TITLE_SCRATCH + BYTES_PER_ABSTRACT},
         }
-        await self._require_free(
+        await require_free(
+            self._client,
             sum(
                 found.get(source, 0) * size
                 for group in groups
@@ -865,19 +872,3 @@ class ClickHouseReadTables:
                 raise TableRejected(
                     f"{table}.citationid is missing; run migration {migration} before rebuilding"
                 )
-
-    async def _require_free(self, needed: int, action: str) -> None:
-        try:
-            disk = await self._client.rows(
-                "SELECT free_space FROM system.disks WHERE name = 'default'"
-            )
-        except TableAccessDenied:
-            raise TableAccessDenied(
-                "the read table rebuild checks free disk first; grant SELECT ON system.disks"
-            ) from None
-        free = int(disk[0]["free_space"])
-        if free < needed:
-            raise TableRejected(
-                f"{action} needs about {needed // 2**30} GiB free, but the disk "
-                f"has {free // 2**30} GiB; nothing was built"
-            )

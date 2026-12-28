@@ -1,9 +1,10 @@
 from typing import Annotated, Self
 
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, MultiFernet
 from pydantic import AfterValidator, Field, SecretStr, model_validator
 
-from openknowledge_contracts.api import LoginMode
+from openknowledge_contracts.api import AuthorId, LoginMode
+from openknowledge_contracts.library import MAX_FOLDERS, MAX_SAVED_PAPERS, MAX_SAVED_SEARCHES
 from services.http import Origin, Token
 from services.service_auth import CallerSettings
 
@@ -22,6 +23,7 @@ class Settings(CallerSettings):
     # Cloudflare adds it to every request, so nobody else reaches a hosted app.
     ok_edge_secret: Annotated[Token, Field(min_length=32)] | None = None
     ok_search_url: Origin | None = None
+    ok_hidden_author_ids: frozenset[AuthorId] = frozenset()
     ok_public_search: bool = False
     ok_public_abstracts: bool = False
     workos_client_id: str | None = Field(default=None, pattern=r"^client_[A-Za-z0-9]+$")
@@ -31,12 +33,34 @@ class Settings(CallerSettings):
     workos_api_key: Token | None = None
     # Seals the cookies. A new key signs everybody out.
     ok_cookie_key: Annotated[SecretStr, AfterValidator(_cookie_key)] | None = None
+    ok_zotero_client_key: Token | None = None
+    ok_zotero_client_secret: Token | None = None
+    ok_zotero_key_secret: SecretStr | None = None
+
+    @property
+    def zotero_cipher(self) -> MultiFernet:
+        assert self.ok_zotero_key_secret
+        keys = self.ok_zotero_key_secret.get_secret_value().split(",")
+        if self.ok_cookie_key and self.ok_cookie_key.get_secret_value() in keys:
+            raise ValueError("Use separate encryption keys for Zotero")
+        return MultiFernet([Fernet(k) for k in keys])
+
+    @property
+    def zotero(self) -> bool:
+        return self.ok_zotero_key_secret is not None
+
     # The Cloud SQL instance as project:region:name, and the IAM database user of this service.
     ok_database_instance: str | None = Field(
         default=None, pattern=r"^[a-z0-9.:-]+:[a-z0-9-]+:[a-z0-9-]+$"
     )
     ok_database_user: str | None = Field(default=None, min_length=1)
     ok_database_name: str = Field(default="openknowledge", min_length=1)
+    # Most items of each kind in one account's library.
+    ok_library_papers: int = Field(default=5_000, ge=1, le=MAX_SAVED_PAPERS)
+    ok_library_folders: int = Field(default=100, ge=1, le=MAX_FOLDERS)
+    ok_library_searches: int = Field(default=100, ge=1, le=MAX_SAVED_SEARCHES)
+    # Needs the table of migration 00005, so it stays off until that has run.
+    ok_feedback: bool = False
 
     @property
     def hosted(self) -> bool:
@@ -44,6 +68,17 @@ class Settings(CallerSettings):
 
     @model_validator(mode="after")
     def deployment(self) -> Self:
+        if self.zotero or self.ok_zotero_client_key or self.ok_zotero_client_secret:
+            if not (
+                self.ok_app_mode == "workos"
+                and self.zotero
+                and self.ok_zotero_client_key
+                and self.ok_zotero_client_secret
+            ):
+                raise ValueError(
+                    "Zotero requires WorkOS, client key, client secret and encryption keys"
+                )
+            _ = self.zotero_cipher
         if self.ok_search_auth == "cloud_run" and self.ok_search_audience != self.ok_search_url:
             raise ValueError("Cloud Run search URL must match its audience")
         if self.ok_public_search:
@@ -68,6 +103,8 @@ class Settings(CallerSettings):
                 )
             if self.ok_search_url and self.ok_search_url.scheme != "https":
                 raise ValueError("WorkOS mode requires HTTPS search")
+        if self.ok_feedback and self.ok_app_mode != "workos":
+            raise ValueError("OK_FEEDBACK needs the database of OK_APP_MODE=workos")
         if self.hosted and not self.ok_edge_secret:
             raise ValueError("Login and public search require OK_EDGE_SECRET")
         if self.ok_app_mode == "dev":

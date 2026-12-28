@@ -8,7 +8,7 @@ import json
 import logging
 import time
 from collections.abc import Sequence
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -29,6 +29,7 @@ from openknowledge_core.duplicates.models import (
     select_subset_parts,
 )
 from openknowledge_core.duplicates.ports import DuplicateDetector, ExportStore
+from openknowledge_core.duplicates.progress import DetectionJournal
 from openknowledge_core.ingestion.errors import IncompleteTransfer
 from openknowledge_core.ingestion.exports import PARQUET, retried
 from openknowledge_core.ingestion.service import read_small
@@ -103,6 +104,12 @@ class DuplicateBatchDetection:
                 f"{manifest_path} has export_id {manifest.export_id}, expected {command.export_id}"
             )
 
+        counts_dest = self._safe_output_path(paths, "counts.json")
+        claim = paths.output("attempt.json")
+        for dest in (counts_dest, claim):
+            if await retried(partial(self._store.stat, dest), self._retry_delays) is not None:
+                raise DetectionRefused(f"{dest} already exists. Choose a fresh --output-tag.")
+
         selected = (
             select_subset_parts(manifest, command.max_papers_parts)
             if command.max_papers_parts is not None
@@ -110,11 +117,15 @@ class DuplicateBatchDetection:
         )
         parts_to_download = [part for parts in selected.values() for part in parts]
 
-        with TemporaryDirectory(
-            prefix=f"ok-dup-batch-{command.export_id}-",
-            dir=str(command.work_dir) if command.work_dir is not None else None,
-        ) as scratch:
-            root = Path(scratch)
+        async with AsyncExitStack() as stack:
+            root = Path(
+                stack.enter_context(
+                    TemporaryDirectory(
+                        prefix=f"ok-dup-batch-{command.export_id}-",
+                        dir=str(command.work_dir) if command.work_dir is not None else None,
+                    )
+                )
+            )
             input_dir = root / "input"
             output_dir = root / "output"
             temp_dir = command.temp_dir or (root / "duckdb_tmp")
@@ -124,6 +135,10 @@ class DuplicateBatchDetection:
                 temp_dir.mkdir(parents=True, exist_ok=True)
 
             (input_dir / "manifest.json").write_bytes(raw_manifest)
+            journal = await stack.enter_async_context(
+                DetectionJournal(self._store, command, manifest_sha256, root, self._retry_delays)
+            )
+            await journal.save("download")
             dl_start = time.perf_counter()
             downloaded_bytes = await self._download_parts(parts_to_download, paths, input_dir)
             download_seconds = round(time.perf_counter() - dl_start, 3)
@@ -142,31 +157,40 @@ class DuplicateBatchDetection:
                 temp_dir=None if command.sample_only else temp_dir,
                 sample_seed=command.sample_seed,
                 max_papers_parts=command.max_papers_parts,
+                progress=journal.record,
             )
             result = await self._detector.detect(options)
+            await journal.save("upload", result.scored_pairs)
 
             upload_start = time.perf_counter()
             uploaded_names: list[str] = []
             uploaded_bytes = 0
-            counts_dest = self._safe_output_path(paths, "counts.json")
-            existing_counts = await retried(
-                partial(self._store.stat, counts_dest), self._retry_delays
+            # Competing attempts can write only their own checkpoints. Claim the final
+            # paths once, after detection, so preemption during compute remains retryable.
+            receipt = json.dumps(
+                {"attempt": journal.attempt, "manifest_sha256": manifest_sha256}
+            ).encode()
+            created = await retried(
+                partial(self._store.create, claim, receipt, content_type="application/json"),
+                self._retry_delays,
             )
-            if existing_counts is not None:
-                deleted = await retried(
-                    partial(self._store.delete, counts_dest, existing_counts.ref.generation),
-                    self._retry_delays,
-                )
-                if not deleted:
-                    current_counts = await retried(
-                        partial(self._store.stat, counts_dest), self._retry_delays
+            if created is None:
+                # A retry after a lost response can find our own successful create.
+                existing = await retried(partial(self._store.stat, claim), self._retry_delays)
+                if (
+                    existing is None
+                    or await retried(
+                        partial(read_small, self._store, existing, len(receipt)), self._retry_delays
                     )
-                    if current_counts is not None:
-                        raise DetectionRefused(
-                            f"Concurrent run replaced {counts_dest} "
-                            f"(generation {existing_counts.ref.generation} -> "
-                            f"{current_counts.ref.generation}); refusing to overwrite"
-                        )
+                    != receipt
+                ):
+                    raise DetectionRefused(
+                        f"Output already claimed at {claim}. Choose a fresh --output-tag."
+                    )
+            if await retried(partial(self._store.stat, counts_dest), self._retry_delays):
+                raise DetectionRefused(
+                    f"{counts_dest} already exists. Choose a fresh --output-tag."
+                )
 
             if command.sample_only:
                 sample_counts_path = output_dir / "counts.json"
@@ -186,6 +210,7 @@ class DuplicateBatchDetection:
                     "export_id": result.export_id,
                     "rule_version": result.rule_version,
                     "check_sample": True,
+                    "attempt": journal.attempt,
                     "release_ready": False,
                     "papers": result.papers,
                     "scored_pairs": result.scored_pairs,
@@ -243,6 +268,7 @@ class DuplicateBatchDetection:
                         "uploaded_bytes": uploaded_bytes,
                     }
                 )
+                counts_data["attempt"] = journal.attempt
                 counts_data["telemetry"] = telemetry.model_dump(mode="json")
                 counts_file.write_text(json.dumps(counts_data, indent=2), encoding="utf-8")
 

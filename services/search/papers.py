@@ -5,28 +5,41 @@ import re
 import ssl
 from collections.abc import AsyncGenerator, Callable, Coroutine
 from contextlib import asynccontextmanager
-from typing import Any, Self
+from typing import Annotated, Any, Self
 
 import httpx
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.routing import APIRoute
-from pydantic import SecretStr, ValidationError, model_validator
+from pydantic import Field, JsonValue, SecretStr, ValidationError, model_validator
 
 from openknowledge_contracts.api import (
     CONCURRENT_READS,
     MAX_ABSTRACT,
+    MAX_CITED_AUTHORS,
     MAX_SEARCH_BODY,
     MAX_TLDR,
     READ_SECONDS,
+    AuthorId,
+    AuthorLookup,
+    AuthorRequest,
     CorpusId,
+    PaperBatch,
+    PaperBatchRequest,
     PaperDetail,
     PaperLookup,
     SearchRequest,
     SearchResponse,
 )
+from openknowledge_contracts.resolve import (
+    MAX_RESOLVE_BODY,
+    Reference,
+    ResolveRequest,
+    ResolveResponse,
+)
 from openknowledge_contracts.search.papers import PAPERS
 from services.http import Origin, Problem, RateLimited, connected, fetch, read_json
-from services.search.query import build_query, is_title
+from services.search import resolve
+from services.search.query import author_query, author_summary, build_lookup, build_query, is_title
 from services.search.result import Reply, excerpt
 from services.service_auth import CallerSettings, require_caller
 
@@ -36,6 +49,11 @@ _STORE_SHARE = 0.8
 _SHORTEST_SECONDS = 2
 # Kept back from a second search, to still answer with what the first one found.
 _FALLBACK_SECONDS = 0.5
+# Separate budgets for the required papers and optional first-page statistics.
+_AUTHOR_SECONDS = 6
+_SUMMARY_SECONDS = 2.5
+# One search of a reference list, so that a slow one leaves time for the others.
+_RESOLVE_SECONDS = 3
 # If a browser leaves, the app gives its slot to the next search at once, but the one here is free
 # only when the disconnect arrives.
 _HANDOVER_SECONDS = 1
@@ -46,6 +64,8 @@ class Settings(CallerSettings):
     opensearch_username: str | None = None
     opensearch_password: SecretStr | None = None
     opensearch_ca_pem: SecretStr | None = None
+    # Authors of a reference in a detail or batch lookup.
+    ok_cited_authors: int = Field(default=50, ge=1, le=MAX_CITED_AUTHORS)
 
     def store_tls(self) -> ssl.SSLContext | None:
         if self.opensearch_ca_pem is None:
@@ -110,19 +130,11 @@ def routes(config: Settings) -> APIRouter:
         finally:
             slots.release()
 
-    async def ask(
-        query: SearchRequest,
-        auth: httpx.BasicAuth,
-        deadline: float,
-        *,
-        detail: bool = False,
-        fixes: dict[str, str] | None = None,
-    ) -> tuple[Reply, SearchResponse]:
+    async def send(body: dict[str, JsonValue], auth: httpx.BasicAuth, deadline: float) -> Reply:
         """Search the store once. Any failure is a Problem."""
         left = deadline - asyncio.get_running_loop().time()
         if left < _SHORTEST_SECONDS:
             raise Problem(504, "upstream_timeout")
-        interpretation, body = build_query(query, detail=detail, fixes=fixes)
         request = httpx.Request(
             "POST",
             f"{config.opensearch_url}{PAPERS.name}/_search",
@@ -134,23 +146,47 @@ def routes(config: Settings) -> APIRouter:
         )
         payload = await fetch(request, seconds=left, auth=auth, tls=tls)
         try:
-            reply = Reply.model_validate_json(payload, strict=True)
+            return Reply.model_validate_json(payload, strict=True)
+        except ValidationError:
+            raise Problem(503, "upstream_unavailable") from None
+
+    async def ask(
+        query: SearchRequest,
+        auth: httpx.BasicAuth,
+        deadline: float,
+        *,
+        detail: bool = False,
+        fixes: dict[str, str] | None = None,
+        empty_retry: bool = False,
+    ) -> tuple[Reply, SearchResponse]:
+        interpretation, body = build_query(
+            query,
+            detail=detail,
+            fixes=fixes,
+            empty_retry=empty_retry,
+            authors=config.ok_cited_authors,
+        )
+        reply = await send(body, auth, deadline)
+        try:
             return reply, reply.page(query, interpretation)
         except ValidationError:
             raise Problem(503, "upstream_unavailable") from None
 
-    async def read(
-        caller: Request, query: SearchRequest, *, detail: bool = False
-    ) -> tuple[Reply, SearchResponse]:
+    def store_auth() -> httpx.BasicAuth:
         if (
             not config.opensearch_url
             or not config.opensearch_username
             or not config.opensearch_password
         ):
             raise Problem(503, "upstream_unavailable")
-        auth = httpx.BasicAuth(
+        return httpx.BasicAuth(
             config.opensearch_username, config.opensearch_password.get_secret_value()
         )
+
+    async def read(
+        caller: Request, query: SearchRequest, *, detail: bool = False
+    ) -> tuple[Reply, SearchResponse]:
+        auth = store_auth()
         deadline: float = caller.state.deadline
         async with connected(caller), slot():
             first = reply, page = await ask(query, auth, deadline, detail=detail)
@@ -161,14 +197,49 @@ def routes(config: Settings) -> APIRouter:
                 and not page.meta.total
                 and not is_title(query.q)
             )
-            if not fixes and not nothing:
+            sorted_empty = (
+                query.sort != "relevance"
+                and not page.meta.total
+                and (nothing or page.meta.interpretation == "topic")
+            )
+            if not fixes and not nothing and not sorted_empty:
                 return first
             if not page.data:
-                return await ask(query, auth, deadline, fixes=fixes)
+                return await ask(query, auth, deadline, fixes=fixes, empty_retry=sorted_empty)
             try:
                 return await ask(query, auth, deadline - _FALLBACK_SECONDS, fixes=fixes)
             except Problem:
                 return first
+
+    @router.get("/authors/{author_id}")
+    async def author(
+        request: Request, author_id: AuthorId, query: Annotated[AuthorRequest, Query()]
+    ) -> AuthorLookup:
+        auth = store_auth()
+        loop = asyncio.get_running_loop()
+        async with connected(request), slot():
+            # Leave room to return papers even if the optional aggregation times out.
+            deadline = min(
+                request.state.deadline - _FALLBACK_SECONDS, loop.time() + _AUTHOR_SECONDS
+            )
+            reply = await send(author_query(author_id, query), auth, deadline)
+            try:
+                result = reply.author(author_id, query)
+            except ValidationError:
+                raise Problem(503, "upstream_unavailable") from None
+            page = result.data
+            if page and not query.offset and page.meta.snapshot:
+                deadline = min(
+                    request.state.deadline - _FALLBACK_SECONDS, loop.time() + _SUMMARY_SECONDS
+                )
+                try:
+                    body = author_summary(author_id)
+                    summary = await send(body, auth, deadline)
+                    summary.add_summary(page)
+                except Problem as error:
+                    request.state.outcome = f"author_summary_{error.code}"
+                    request.state.warning = True
+            return result
 
     @router.post("/papers")
     async def papers(request: Request) -> SearchResponse:
@@ -190,9 +261,14 @@ def routes(config: Settings) -> APIRouter:
         hit = reply.hits.hits[0]
         source = hit.source
         abstract = source.abstract if paper.abstract_source else None
+        try:
+            citation = hit.citation()
+        except ValidationError:
+            raise Problem(503, "upstream_unavailable") from None
         return PaperLookup(
             data=PaperDetail(
                 **paper.model_dump(exclude={"abstract", "tldr"}),
+                citation=citation,
                 snapshot=hit.index,
                 abstract=excerpt(abstract, MAX_ABSTRACT),
                 abstract_truncated=len(abstract or "") > MAX_ABSTRACT,
@@ -200,5 +276,49 @@ def routes(config: Settings) -> APIRouter:
                 tldr_truncated=len(source.tldr or "") > MAX_TLDR,
             )
         )
+
+    @router.post("/papers/batch")
+    async def batch(request: Request) -> PaperBatch:
+        lookup = await read_json(request, PaperBatchRequest, limit=MAX_SEARCH_BODY)
+        auth = store_auth()
+        async with connected(request), slot():
+            body = build_lookup(lookup.ids, config.ok_cited_authors)
+            reply = await send(body, auth, request.state.deadline)
+        try:
+            return PaperBatch(data=reply.found(lookup.ids))
+        except ValidationError:
+            raise Problem(503, "upstream_unavailable") from None
+
+    @router.post("/papers/resolve")
+    async def resolve_papers(request: Request) -> ResolveResponse:
+        found = await read_json(request, ResolveRequest, limit=MAX_RESOLVE_BODY)
+        auth = store_auth()
+        loop = asyncio.get_running_loop()
+        # Leaves time to answer with what was checked, and the rest as not checked.
+        end = request.state.deadline - _FALLBACK_SECONDS
+        searching = asyncio.Semaphore(resolve.CONCURRENT_SEARCHES)
+
+        async def one(reference: Reference) -> bytes | None:
+            async with searching:
+                left = end - loop.time()
+                # Too little time for a search that is worth it.
+                if left < _SHORTEST_SECONDS / 2:
+                    return None
+                upstream = httpx.Request(
+                    "POST",
+                    f"{config.opensearch_url}{PAPERS.name}/_search",
+                    params={"allow_partial_search_results": "true"},
+                    json=resolve.search(reference, min(left, _RESOLVE_SECONDS) * _STORE_SHARE),
+                )
+                try:
+                    return await fetch(
+                        upstream, seconds=min(left, _RESOLVE_SECONDS), auth=auth, tls=tls
+                    )
+                except Problem:
+                    return None
+
+        async with connected(request), slot():
+            payloads = await asyncio.gather(*(one(r) for r in found.references))
+        return resolve.resolutions(found.references, payloads)
 
     return router

@@ -32,6 +32,7 @@ ISSUER = f"https://api.workos.com/user_management/{CLIENT}"
 _open = cast(Connect, asyncpg.connect)  # pyright: ignore[reportUnknownMemberType]
 MIGRATIONS = sorted((Path(__file__).parents[1] / "migrations/postgres").glob("*.sql"))
 RUNTIME = "app_runtime_login"
+ROLES = ("app_owner", "app_runtime", "app_operator", "feedback_writer", "feedback_reader")
 
 
 def login_settings() -> dict[str, str]:
@@ -78,7 +79,7 @@ class Database:
             user=RUNTIME,
             database="ok_graph_test",
             ssl=False,
-            password="",
+            password="private-password",
             **{"host": socket_directory(), **options},
         )
 
@@ -89,9 +90,11 @@ async def accounts_database() -> AsyncGenerator[Database]:
     try:
         async with admin.begin() as connection:
             # What an administrator does once, before the first migration.
-            for role in ("app_owner", "app_runtime"):
+            for role in ROLES:
                 await connection.execute(text(f"CREATE ROLE {role} NOLOGIN"))
             await connection.execute(text("CREATE SCHEMA app AUTHORIZATION app_owner"))
+            await connection.execute(text("CREATE SCHEMA feedback AUTHORIZATION app_owner"))
+            await connection.execute(text("GRANT feedback_writer TO app_runtime"))
             await connection.execute(text(f"CREATE ROLE {RUNTIME} LOGIN IN ROLE app_runtime"))
             await _apply(connection, MIGRATIONS, "Up")
         try:
@@ -99,8 +102,8 @@ async def accounts_database() -> AsyncGenerator[Database]:
         finally:
             async with admin.begin() as connection:
                 await _apply(connection, MIGRATIONS[::-1], "Down")
-                await connection.execute(text("DROP SCHEMA app"))
-                await connection.execute(text(f"DROP ROLE {RUNTIME}, app_runtime, app_owner"))
+                await connection.execute(text("DROP SCHEMA app, feedback"))
+                await connection.execute(text(f"DROP ROLE {RUNTIME}, {', '.join(ROLES)}"))
     finally:
         await admin.dispose()
 
@@ -112,6 +115,7 @@ class FakeWorkOS:
     api_key: str
     subject: str = "user_Invited"
     email: str = "invited@example.org"
+    email_verified: bool = True
     impersonator: object = None
     # Seconds until a new token runs out. At 0 the next account request renews it.
     lifetime: int = 300
@@ -174,7 +178,7 @@ class FakeWorkOS:
         user = dict(
             id=self.subject,
             email=self.email,
-            email_verified=True,
+            email_verified=self.email_verified,
             first_name="Private",
             last_name=None,
             profile_picture_url=None,

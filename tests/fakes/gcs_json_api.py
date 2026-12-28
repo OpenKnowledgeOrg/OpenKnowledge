@@ -53,6 +53,7 @@ class FakeGcs:
         self.after_media: Callable[[], None] | None = None
         self.before_media: Callable[[tuple[str, str]], None] | None = None
         self.media_stall_seconds = 0.0
+        self.damage_media = False
         self.metadata_reply: bytes | None = None
         self.media_headers: list[dict[str, str]] = []
         self.media_preconditions: list[tuple[str, str | None]] = []
@@ -141,7 +142,10 @@ class FakeGcs:
             self.media_headers.append(dict(request.headers))
             if self.media_stall_seconds:
                 return await self._stall(request, blob.data)
-            response = web.Response(body=blob.data, content_type="application/octet-stream")
+            body = blob.data
+            if self.damage_media:  # one flipped bit, so the size still fits
+                body = bytes([body[0] ^ 1]) + body[1:]
+            response = web.Response(body=body, content_type="application/octet-stream")
             if self.after_media is not None:
                 self.after_media()
             return response
