@@ -218,7 +218,7 @@ reads papers from anywhere in the corpus without downloading their shards.
 - **Reads:** take the latest row per paper with `ORDER BY corpusid, loaded_at DESC,
   source_generation DESC LIMIT 1 BY corpusid`. That reads less than `FINAL`, which is also correct.
 - **Migration order:** goose refuses a migration numbered below the latest applied one, so `00055`
-  and `00056` have to be applied before `00057`.
+  has to be applied before `00057`. `00056` is not used.
 
 ```sh
 okp embeddings load-vectors --run granite-r2-v1 --bucket openknowledge-508216-curated --shards all --validation full --dry-run
@@ -256,7 +256,7 @@ If that does not help, it stops, and a rerun continues.
 
 ClickHouse keeps the parts that a merge replaced for 8 minutes by default, and they count as used.
 This table keeps them for 30 seconds. The disk has 1,477 GiB, and 80% of it is 1,181 GiB. The
-919 GiB were read before #190, so before the load take a new reading once #190 and #199 are done,
+919 GiB were read before #190, so before the load take a new reading (#190 is loaded by now),
 and a dry run, whose `disk_share_at_most` is the figure to compare:
 
 | | GiB | Basis |
