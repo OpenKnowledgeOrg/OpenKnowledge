@@ -480,6 +480,21 @@ async def test_a_receipt_that_differs_only_in_timings_is_accepted() -> None:
     assert result.skipped and store.data(paths().tag_receipt(1)) == other
 
 
+async def test_shards_outside_the_plan_are_refused_by_every_tag_command() -> None:
+    store, jobs = await ready(), Jobs()
+    with pytest.raises(RunRefused, match="not within the plan's shards 0-9"):
+        await submission(store, jobs).tag(tag("10"))
+    with pytest.raises(RunRefused, match="not within the plan's shards"):
+        await TagValidation(store, clock).validate(
+            ValidateTags(bucket=BUCKET, run=TAG_RUN, shards="5-12", name="t")
+        )
+    with pytest.raises(RunRefused, match="not within the plan's shards"):
+        await TagReport(store, jobs, clock).report(
+            ReportTags(bucket=BUCKET, run=TAG_RUN, shards="99", name="t")
+        )
+    assert not jobs.submitted
+
+
 async def test_text_from_outside_the_frozen_corpus_is_refused() -> None:
     store, jobs = RunStore(), Jobs()
     await write_input_run(store, 10, (1,), releases={"papers": "2026-12-15"})

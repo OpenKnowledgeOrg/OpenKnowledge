@@ -203,6 +203,14 @@ class TagDocuments:
         )
 
 
+def _selected(selector: str, plan: ShardPlan) -> tuple[int, ...]:
+    """The shards ``--shards`` names in the input run's plan, refused like any other input."""
+    try:
+        return select_shards(selector, plan.shards, plan.pilot)
+    except ValueError as exc:
+        raise RunRefused(str(exc)) from None
+
+
 def _listed(shards: Sequence[int]) -> str:
     return ", ".join(map(str, shards[:20])) + (" …" if len(shards) > 20 else "")
 
@@ -225,7 +233,7 @@ class TagSubmission:
         documents = TagDocuments(self._store, command)
         config = command.config
         plan = await documents.plan()
-        selected = select_shards(command.shards, plan.shards, plan.pilot)
+        selected = _selected(command.shards, plan)
         active = await self._jobs.active_tag_jobs(config.run)
         if active:
             raise RunRefused(f"{', '.join(active)} of this tag run is still active; wait for it")
@@ -730,7 +738,7 @@ class TagReport:
         documents = TagDocuments(self._store, command)
         plan = await documents.plan()
         lock = await documents.lock()
-        selected = select_shards(command.shards, plan.shards, plan.pilot)
+        selected = _selected(command.shards, plan)
         states = await documents.states(selected, lock)
         jobs = [await self._jobs.describe(name) for name in command.jobs]
         summary = summarise_tags(command.config, plan, selected, states)
@@ -868,7 +876,7 @@ class TagValidation:
         config = command.config
         plan = await documents.plan()
         lock = await documents.lock()
-        selected = select_shards(command.shards, plan.shards, plan.pilot)
+        selected = _selected(command.shards, plan)
         states = await documents.states(selected, lock)
         failures: list[str] = []
         checks: list[dict[str, object]] = []
