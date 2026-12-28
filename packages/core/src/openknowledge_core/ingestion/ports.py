@@ -224,7 +224,7 @@ class S2orcContexts(Protocol):
         ...
 
     async def stage(self) -> UUID:
-        """Replace the staging copy with an empty one and return its UUID."""
+        """Create this attempt's empty copy, drop those of all others and return its UUID."""
         ...
 
     async def load(
