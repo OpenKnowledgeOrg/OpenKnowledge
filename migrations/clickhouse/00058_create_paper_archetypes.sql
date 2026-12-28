@@ -8,6 +8,11 @@
 -- that produced it; tags are indexes into the run's tag order (survey, dataset_benchmark,
 -- artifact, opinion, theoretical, methodological, empirical, non_research, interpretive),
 -- 0 none, 1 minor, 2 main; probs holds p(none), p(minor), p(main) per tag in that order.
+-- Duplicates are refused at insert, not merged away later: each shard is loaded in one INSERT
+-- with insert_deduplication_token = '<tag_run>/<source_object>@<source_generation>', and the
+-- deduplication window makes a retried or repeated load of that shard a no-op. Rows are never
+-- replaced or collapsed, so no read needs FINAL. The window covers 100,000 inserted blocks,
+-- about 30 tag runs of 2,974 shards at one block each.
 CREATE TABLE IF NOT EXISTS paper_archetypes
 (
     tag_run LowCardinality(String),
@@ -33,7 +38,8 @@ CREATE TABLE IF NOT EXISTS paper_archetypes
     source_generation UInt64
 )
 ENGINE = MergeTree
-ORDER BY (tag_run, corpusid);
+ORDER BY (tag_run, corpusid)
+SETTINGS non_replicated_deduplication_window = 100000;
 
 -- +goose Down
 DROP TABLE IF EXISTS paper_archetypes;

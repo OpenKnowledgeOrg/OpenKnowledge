@@ -365,3 +365,42 @@ def test_paper_xwalk_title_key_upgrade_and_refused_rollback(tmp_path: Path) -> N
     assert refused.returncode != 0
     assert "paper_xwalk holds title matches; rollback refused" in refused.stderr
     assert clickhouse_local(select, tmp_path) == existing
+
+
+def _archetype_rows(*corpusids: int, source: str = "gs://b/tags/shard-000000.parquet") -> str:
+    return ", ".join(
+        f"('archetype-v05-r1', {corpusid}, 'ok-corpus-2026-12-08', 's2_abstract', "
+        "'title_abstract', 's2', 'v05_production_seed20261120', 'w', 'c', 181, false, "
+        "[0.9, 0.05, 0.05], [2], [2], ['empirical'], [], 0.97, false, "
+        f"'2026-12-28 10:00:00.000', '{source}', 7)"
+        for corpusid in corpusids
+    )
+
+
+@needs_clickhouse
+def test_paper_archetypes_refuses_a_repeated_shard_load(tmp_path: Path) -> None:
+    """A retried or repeated INSERT of one shard, with its token, adds nothing; rows stay as
+    they were, so a plain count without FINAL is exact."""
+    migration = MIGRATIONS / "00058_create_paper_archetypes.sql"
+
+    def load(token: str, rows: str) -> str:
+        return (
+            f"INSERT INTO paper_archetypes SETTINGS insert_deduplication_token = '{token}' "
+            f"VALUES {rows};"
+        )
+
+    shard0 = _archetype_rows(1, 2)
+    shard1 = _archetype_rows(100001, source="gs://b/tags/shard-000001.parquet")
+    count = (
+        "SELECT count() AS rows, uniqExact(tag_run, corpusid) AS keys FROM paper_archetypes "
+        "FORMAT JSONEachRow;"
+    )
+    sql = f"""
+        {section(migration, "Up")}
+        {load("archetype-v05-r1/shard-000000@7", shard0)}
+        {load("archetype-v05-r1/shard-000000@7", shard0)}
+        {load("archetype-v05-r1/shard-000001@8", shard1)}
+        {load("archetype-v05-r1/shard-000000@7", shard0)}
+        {count}
+    """
+    assert clickhouse_local(sql, tmp_path) == [{"rows": 3, "keys": 3}]
