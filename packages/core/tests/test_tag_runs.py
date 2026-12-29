@@ -12,6 +12,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from openknowledge_contracts.manifests import ObjectPath
 from openknowledge_core.embedding_runs import (
     ARCHETYPE_V05_R1,
     GRANITE_R2_V1,
@@ -55,8 +56,10 @@ from openknowledge_core.embedding_runs.tags import (
 from openknowledge_core.ingestion.errors import (
     ArchiveConflict,
     BatchRejected,
+    BatchRequestRejected,
     BatchUnavailable,
     ObjectChanged,
+    StoreUnavailable,
 )
 from tests.fakes import tag_runs
 from tests.fakes.ports import PRODUCER, clock
@@ -639,9 +642,14 @@ async def test_a_refused_tag_command_gives_its_claim_back() -> None:
 
 
 @pytest.mark.parametrize(
-    ("error", "kept"), [(BatchUnavailable("unconfirmed"), True), (BatchRejected("no"), False)]
+    ("error", "kept"),
+    [
+        (BatchUnavailable("unconfirmed"), True),
+        (BatchRejected("HTTP 501"), True),  # a server error: the job may exist
+        (BatchRequestRejected("HTTP 403"), False),
+    ],
 )
-async def test_only_an_unconfirmed_submission_keeps_the_claim(error: Exception, kept: bool) -> None:
+async def test_only_a_refused_request_gives_the_claim_back(error: Exception, kept: bool) -> None:
     class Failing(Jobs):
         async def submit_tag(self, job: TagJob) -> str:
             raise error
@@ -658,6 +666,65 @@ async def test_only_an_unconfirmed_submission_keeps_the_claim(error: Exception, 
         # The documented way out.
         assert await store.delete(paths().claim, found.ref.generation)
     assert (await submission(store, jobs).tag(tag("1", digest=None))).job is not None
+
+
+@pytest.mark.parametrize("damage", [b"{", b"", b'{"run": 1}', b"\xff"])
+async def test_a_damaged_claim_is_refused_with_the_way_to_clear_it(damage: bytes) -> None:
+    store, jobs = await ready(), Jobs()
+    held = store.put(paths().claim, damage)
+    with pytest.raises(RunRefused, match=f"gcloud storage rm .*submission.json#{held}"):
+        await submission(store, jobs).tag(tag("1"))
+    assert not jobs.submitted and store.generation(paths().claim) == held
+    assert await store.delete(paths().claim, held)
+    assert (await submission(store, jobs).tag(tag("1"))).job is not None
+
+
+async def test_a_claim_that_cannot_be_deleted_leaves_the_submission_standing() -> None:
+    class Sticky(RunStore):
+        failing = True
+
+        async def delete(self, path: ObjectPath, generation: int) -> bool:
+            if self.failing:
+                raise StoreUnavailable("HTTP 503")
+            return await super().delete(path, generation)
+
+    store, jobs = Sticky(), Jobs()
+    await write_input_run(store, 10, (1, 2))
+    upload_bundles(store, TAG_RUN, BUNDLES)
+    assert (await submission(store, jobs).tag(tag("1"))).job == "jobs/tag-1"
+    held = store.generation(paths().claim)
+    with pytest.raises(RunRefused, match=f"submission.json#{held}"):
+        await submission(store, jobs).tag(tag("2", digest=None))
+    store.failing = False
+    assert await store.delete(paths().claim, held)
+    assert (await submission(store, jobs).tag(tag("2", digest=None))).job == "jobs/tag-2"
+
+
+@pytest.mark.parametrize("during", ["active_tag_jobs", "submit_tag"])
+async def test_a_command_cancelled_while_it_submits_keeps_its_claim(during: str) -> None:
+    """Before the request no job can exist, so the claim goes; from then on it stays."""
+    reached = asyncio.Event()
+
+    class Hanging(Jobs):
+        async def active_tag_jobs(self, run: str) -> list[str]:
+            return await self._hang("active_tag_jobs") or []
+
+        async def submit_tag(self, job: TagJob) -> str:
+            await self._hang("submit_tag")
+            return await super().submit_tag(job)
+
+        async def _hang(self, call: str) -> None:
+            if call == during:
+                reached.set()
+                await asyncio.Event().wait()
+
+    store = await ready()
+    command = asyncio.create_task(submission(store, Hanging()).tag(tag("1")))
+    await reached.wait()
+    command.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await command
+    assert (await store.stat(paths().claim) is not None) == (during == "submit_tag")
 
 
 @pytest.mark.parametrize("replaced", [False, True])

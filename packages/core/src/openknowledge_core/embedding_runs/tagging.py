@@ -31,6 +31,7 @@ from typing import Literal, cast
 import numpy as np
 import numpy.typing as npt
 import pyarrow.parquet as pq
+from pydantic import ValidationError
 
 from openknowledge_contracts.manifests import ImageDigest, ObjectPath, ObjectRef, Producer
 from openknowledge_core.embedding_runs.commands import (
@@ -67,6 +68,7 @@ from openknowledge_core.embedding_runs.models import (
 )
 from openknowledge_core.embedding_runs.ports import ArchetypeClassifier, RunStore, TagJobs
 from openknowledge_core.embedding_runs.service import (
+    DOCUMENT_LIMIT,
     JSON,
     MARKDOWN,
     PARQUET,
@@ -89,9 +91,14 @@ from openknowledge_core.embedding_runs.tags import (
     tag_table,
     write_tags,
 )
-from openknowledge_core.ingestion.errors import ArchiveConflict, BatchRejected, IngestionError
+from openknowledge_core.ingestion.errors import (
+    ArchiveConflict,
+    BatchRequestRejected,
+    IngestionError,
+)
 from openknowledge_core.ingestion.exports import retried
 from openknowledge_core.ingestion.models import CheckedStream, StoredObject
+from openknowledge_core.ingestion.service import read_small
 
 type OpenClassifier = Callable[[Path, int], AbstractAsyncContextManager[ArchetypeClassifier]]
 """A classifier from a downloaded, checked bundle directory and its token limit."""
@@ -268,15 +275,22 @@ class TagSubmission:
         stored = await self._store.create(path, data, content_type=JSON)
         if stored is not None:
             return _Claim(path, stored.ref.generation)
-        found = await read_document(self._store, path, TagClaim)
-        if found is None:
+        held = await self._store.stat(path)
+        if held is None:
             raise RunRefused("another tag command of this run just ended; run tag again")
-        other, held = found
+        data = await read_small(self._store, held, DOCUMENT_LIMIT)
+        try:
+            other = TagClaim.model_validate_json(data or b"")
+            whose = (
+                f"another tag command of this run (--shards {other.shards}) has been submitting "
+                f"since {other.claimed_at.isoformat()}"
+            )
+        except ValidationError:
+            whose = f"another tag command of this run may be submitting, but {path} is damaged"
         raise RunRefused(
-            f"another tag command of this run (--shards {other.shards}) has been submitting since "
-            f"{other.claimed_at.isoformat()}; wait for it. If it stopped without finishing, make "
-            f"sure Batch lists no job of {other.run} that it may have created, then delete its "
-            f"claim: gcloud storage rm {path}#{held.ref.generation}"
+            f"{whose}; wait for it. If it stopped without finishing, make sure Batch lists no job "
+            f"of {claim.run} that it may have created, then delete its claim: "
+            f"gcloud storage rm {path}#{held.ref.generation}"
         )
 
     async def _release(self, claim: _Claim) -> None:
@@ -336,7 +350,7 @@ class TagSubmission:
             claim.keep = True  # until Batch's answer says whether the job exists
             try:
                 name = await self._jobs.submit_tag(job)
-            except BatchRejected:
+            except BatchRequestRejected:  # a client error: only then is there surely no job
                 claim.keep = False
                 raise
             claim.keep = False
