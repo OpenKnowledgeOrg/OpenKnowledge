@@ -273,8 +273,8 @@ jobs:
             echo "An embedding run's first \`okp embeddings embed\` takes \`--image-digest ${DIGEST}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # Every push to main publishes ok-app and ok-search, so for these two a run replaced in the queue
-  # loses nothing. Pull requests build and check them in alpha.yml. ok-graph is never published.
+  # Every run on main publishes ok-app, ok-search and ok-graph, so a run replaced in the queue only
+  # skips the images of its own commit. Pull requests build and check them in alpha.yml.
   publish-services:
     if: github.event_name == 'push' && github.repository == 'OpenKnowledgeOrg/OpenKnowledge'
     runs-on: ubuntu-latest
@@ -282,7 +282,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [app, search]
+        target: [app, search, graph]
     env:
       TARGET: ${{ matrix.target }}
       SERVICE_IMAGE: europe-west4-docker.pkg.dev/openknowledge-508216/openknowledge/ok-${{ matrix.target }}:${{ github.sha }}
