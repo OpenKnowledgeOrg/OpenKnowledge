@@ -131,6 +131,9 @@ def test_unsafe_settings_stop_the_start(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.delenv("OK_PUBLIC_SEARCH")
     with pytest.raises(ValidationError, match="dev requires isolated"):
         web()
+    monkeypatch.setenv("OK_PUBLIC_GRAPH", "true")
+    with pytest.raises(ValidationError, match="requires OK_PUBLIC_SEARCH"):
+        web()
 
 
 @pytest.mark.parametrize("login", [False, True])

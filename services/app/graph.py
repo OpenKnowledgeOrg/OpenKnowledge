@@ -107,7 +107,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
     async def admitted(request: Request) -> Client:
         require_origin(request, config)
         client = identify(request, config)
-        if not config.ok_public_search:
+        if not config.ok_public_graph:
             await sessions.require_account(request)
         return client
 

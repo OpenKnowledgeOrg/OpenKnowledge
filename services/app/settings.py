@@ -32,6 +32,8 @@ class Settings(CallerSettings):
     ok_hidden_author_ids: frozenset[AuthorId] = frozenset()
     ok_public_search: bool = False
     ok_public_abstracts: bool = False
+    # Opens graph exploration without login. Costs far more per request than a search.
+    ok_public_graph: bool = False
     workos_client_id: str | None = Field(default=None, pattern=r"^client_[A-Za-z0-9]+$")
     workos_issuer: str | None = Field(
         default=None, pattern=r"^https://[a-zA-Z0-9.-]+(/[a-zA-Z0-9_/-]*)?$"
@@ -123,6 +125,8 @@ class Settings(CallerSettings):
                 raise ValueError("OK_PUBLIC_SEARCH needs a deployment, not OK_APP_MODE=dev")
             if not self.ok_app_origin or self.ok_app_origin.scheme != "https":
                 raise ValueError("OK_PUBLIC_SEARCH requires an HTTPS OK_APP_ORIGIN")
+        elif self.ok_public_graph:
+            raise ValueError("OK_PUBLIC_GRAPH requires OK_PUBLIC_SEARCH")
         if self.ok_app_mode == "workos":
             if not (
                 self.ok_app_origin

@@ -54,6 +54,7 @@ SESSION = "/api/v1/session"
 INTRODUCTION = "/api/v1/introduction"
 PAPERS = "/api/v1/papers"
 PAPER = f"{PAPERS}/42"
+GRAPH = "/api/v1/graph/explore"
 QUERY = {"q": "private-query"}
 SESSION_COOKIE = "__Host-ok_session"
 LOGIN_COOKIE = "__Host-ok_login"
@@ -1067,3 +1068,25 @@ async def test_public_search_leaves_accounts_alone(
             answer = await visitor.get(PAPER)
             assert answer.status_code == 404 and "set-cookie" not in answer.headers
     assert hosted.workos.calls == []
+
+
+async def test_public_search_leaves_the_graph_to_accounts(
+    hosted: Hosted, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await hosted.sign_in()
+
+    async def explore(browser: httpx.AsyncClient) -> tuple[int, str]:
+        answer = await browser.post(GRAPH, json={"seeds": ["42"]})
+        return answer.status_code, answer.json()["code"]
+
+    # Admitted, but no graph worker is configured.
+    admitted = (503, "upstream_unavailable")
+    monkeypatch.setenv("OK_PUBLIC_SEARCH", "true")
+    async with client(create_app(connect=hosted.database.connect)) as browser:
+        assert (await browser.get(PAPER)).status_code == 404
+        assert await explore(browser) == (401, "signed_out")
+        browser.cookies = hosted.browser.cookies
+        assert await explore(browser) == admitted
+    monkeypatch.setenv("OK_PUBLIC_GRAPH", "true")
+    async with client(create_app(connect=hosted.database.connect)) as browser:
+        assert await explore(browser) == admitted
