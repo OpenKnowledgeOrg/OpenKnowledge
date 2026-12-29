@@ -19,7 +19,7 @@ import hashlib
 import json
 import logging
 import time
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, aclosing
 from dataclasses import dataclass
 from datetime import datetime
@@ -47,8 +47,10 @@ from openknowledge_core.embedding_runs.commands import (
 from openknowledge_core.embedding_runs.errors import EncoderUnavailable, RunRefused, ShardInvalid
 from openknowledge_core.embedding_runs.models import (
     TEXT_SOURCES,
+    Calibration,
     ClassifierSpec,
     GpuStats,
+    InputKind,
     InputReceipt,
     ObjectBinding,
     ShardMetrics,
@@ -78,6 +80,7 @@ from openknowledge_core.embedding_runs.shards import batches
 from openknowledge_core.embedding_runs.tags import (
     ShardPairs,
     calibration,
+    check_decisions,
     check_origin,
     check_tags,
     decide,
@@ -513,6 +516,7 @@ class ShardTagging:
             count = 0
             device, versions = "none", {}
             gpu: list[GpuStats] = []
+            calibrations: dict[InputKind, Calibration] = {}
             for spec in config.classifiers:
                 rows = [i for i, kind in enumerate(kinds) if kind == spec.input_kind]
                 if not rows:
@@ -521,6 +525,7 @@ class ShardTagging:
                 bundle = Path(scratch) / "model" / spec.classifier_id
                 await self._bundle(command, lock, spec, bundle)
                 chosen = calibration((bundle / "meta.json").read_bytes(), spec, config)
+                calibrations[spec.input_kind] = chosen
                 async with self._classifier(bundle, spec.max_tokens) as classifier:
                     loaded = time.monotonic()
                     device, versions = await classifier.device()
@@ -568,7 +573,9 @@ class ShardTagging:
             upload = partial(_create_file, self._store, paths.tags(command.shard), out)
             stored = await retried(upload, self._delays)
             if stored is None:
-                stored, check, created = await self._adopt(command, source, pairs, Path(scratch))
+                stored, check, created = await self._adopt(
+                    command, source, pairs, calibrations, Path(scratch)
+                )
         metrics = ShardMetrics(
             attempt=self._attempt,
             device=device,
@@ -628,12 +635,18 @@ class ShardTagging:
         )
 
     async def _adopt(
-        self, command: TagShard, source: InputReceipt, pairs: ShardPairs, scratch: Path
+        self,
+        command: TagShard,
+        source: InputReceipt,
+        pairs: ShardPairs,
+        calibrations: Mapping[InputKind, Calibration],
+        scratch: Path,
     ) -> tuple[StoredObject, TagCheck, datetime]:
         """The tags object another attempt created, checked as this attempt checks its own.
 
         It must also come from this run and exactly this input: its metadata names the run,
-        config, input run and input object, and its rows are the input's papers in order.
+        config, input run and input object, and its rows are the input's papers in order. Both
+        decisions are recomputed from its probabilities.
         """
         path = command.paths.tags(command.shard)
         current = await retried(partial(self._store.stat, path), self._delays)
@@ -656,6 +669,8 @@ class ShardTagging:
                 check_tags, file, config, source.id_start, source.id_stop, pairs.counts(), created
             )
             problems += found
+            if not problems:
+                problems = await asyncio.to_thread(check_decisions, file, config, calibrations)
         except (KeyError, ValueError, TypeError, OSError) as exc:  # unreadable: as if it failed
             raise ShardInvalid(f"{path} is not a tags file of this run: {exc}{repair}") from None
         if problems:

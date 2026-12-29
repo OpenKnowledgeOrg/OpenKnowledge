@@ -373,6 +373,40 @@ def check_origin(file: Path, config: TagRunConfig, pairs: ShardPairs, input_sha:
     return problems
 
 
+def check_decisions(
+    file: Path, config: TagRunConfig, calibrations: Mapping[InputKind, Calibration]
+) -> list[str]:
+    """For a tags file this attempt did not write: both decisions follow from its probabilities.
+
+    ``check_tags`` holds the decisions to the rules every decision obeys, which another valid
+    decision passes too; this recomputes them, ``tags_tuned`` with each paper's classifier's
+    thresholds.
+    """
+    width, non_research = len(config.tags), config.tags.index("non_research")
+    wrong = {"tags_argmax": 0, "tags_tuned": 0}
+    columns = ["input_kind", "probs", *wrong]
+    for batch in pq.ParquetFile(file).iter_batches(batch_size=20_000, columns=columns):  # pyright: ignore[reportUnknownMemberType]
+        table = pa.Table.from_batches([batch])
+        kinds = np.asarray(_column(table, "input_kind"))
+        probs = _matrix(table.column("probs"), width * 3, np.float32).reshape(-1, width, 3)
+        expected = {
+            "tags_argmax": decide(probs, non_research),
+            "tags_tuned": np.zeros((len(probs), width), dtype=np.int8),
+        }
+        for kind in np.unique(kinds):
+            rows = kinds == kind
+            chosen = calibrations[cast(InputKind, str(kind))]
+            expected["tags_tuned"][rows] = decide(probs[rows], non_research, chosen)
+        for name, values in expected.items():
+            found = _matrix(table.column(name), width, np.int8)
+            wrong[name] += int((found != values).any(axis=1).sum())
+    return [
+        f"{name} of {count} papers do not follow from their probabilities"
+        for name, count in wrong.items()
+        if count
+    ]
+
+
 def check_tags(
     file: Path,
     config: TagRunConfig,

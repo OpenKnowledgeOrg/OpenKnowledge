@@ -402,8 +402,9 @@ document the run writes.
   writes the receipt for it, or finds the receipt already naming it. It also checks that the
   object comes from this run and exactly this input: its metadata's `schema`, `tag_run`,
   `config_sha256`, `input_run` and `input_sha`, and every row's corpus ID and text source in
-  the input's order. Either way the shard is
-  `done` with one tags object.
+  the input's order. And it recomputes `tags_argmax` and `tags_tuned` from the object's
+  probabilities and the classifiers' thresholds. Either way the shard is `done` with one tags
+  object.
 - **A leftover tags object that fails that check** (written by hand, say) is kept, and the
   task stops with its path and generation. Delete that generation
   (`gcloud storage rm gs://…/tags/shard-NNNNNN.parquet#<generation>`) and run the shard again;

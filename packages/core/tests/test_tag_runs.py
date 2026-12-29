@@ -677,6 +677,37 @@ async def test_a_later_job_is_refused_once_a_locked_bundle_file_is_gone(replaced
     assert (await submission(store, jobs).tag(tag("1", digest=None))).done == 1
 
 
+@pytest.mark.parametrize("column", ["tags_tuned", "tags_argmax"])
+async def test_a_leftover_whose_decisions_do_not_follow_is_not_adopted(column: str) -> None:
+    store, jobs = await ready(), Jobs()
+    await submission(store, jobs).tag(tag("1"))
+    await run_tasks(store, jobs.submitted[0])
+    table = read(store, 1)
+    receipt = json.loads(store.data(paths().tag_receipt(1)))
+    # Another decision that obeys every rule: one main, another tag than the paper's.
+    rows = table.to_pylist()
+    main = next(j for j in range(len(TAGS)) if j != NR and rows[0][column][j] != 2)
+    rows[0][column] = [2 if j == main else 0 for j in range(len(TAGS))]
+    if column == "tags_argmax":  # with every column that is derived from it
+        rows[0]["main_tags"], rows[0]["minor_tags"] = [TAGS[main]], []
+        rows[0]["confidence"] = rows[0]["probs"][3 * main + 2]
+    changed = pa.Table.from_pylist(rows, schema=table.schema)
+    sink = pa.BufferOutputStream()
+    pq.write_table(changed, sink)  # pyright: ignore[reportUnknownMemberType]
+    store.remove(paths().tag_receipt(1))
+    left = store.put(paths().tags(1), sink.getvalue().to_pybytes())
+    with pytest.raises(ShardInvalid, match=f"{column} of 1 papers do not follow.*#{left}"):
+        await run_tasks(store, jobs.submitted[0], attempt=1)
+    assert await store.stat(paths().tag_receipt(1)) is None
+    # The same file with its own decisions is adopted, so the probabilities survive the file.
+    sink = pa.BufferOutputStream()
+    pq.write_table(table, sink)  # pyright: ignore[reportUnknownMemberType]
+    left = store.put(paths().tags(1), sink.getvalue().to_pybytes())
+    await run_tasks(store, jobs.submitted[0], attempt=1)
+    found = json.loads(store.data(paths().tag_receipt(1)))
+    assert found["tags"]["generation"] == left and found["check"] == receipt["check"]
+
+
 def _another_release(receipt: dict[str, Any]) -> None:
     receipt["corpus_release"] = "ok-corpus-2026-01-01"
 
