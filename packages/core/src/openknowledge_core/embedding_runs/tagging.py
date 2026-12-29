@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import time
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, aclosing
@@ -54,6 +55,7 @@ from openknowledge_core.embedding_runs.models import (
     ShardPlan,
     SourceMetrics,
     TagCheck,
+    TagClaim,
     TagJob,
     TagReceipt,
     TagRunConfig,
@@ -84,7 +86,7 @@ from openknowledge_core.embedding_runs.tags import (
     tag_table,
     write_tags,
 )
-from openknowledge_core.ingestion.errors import ArchiveConflict
+from openknowledge_core.ingestion.errors import ArchiveConflict, BatchRejected, IngestionError
 from openknowledge_core.ingestion.exports import retried
 from openknowledge_core.ingestion.models import CheckedStream, StoredObject
 
@@ -92,6 +94,7 @@ type OpenClassifier = Callable[[Path, int], AbstractAsyncContextManager[Archetyp
 """A classifier from a downloaded, checked bundle directory and its token limit."""
 type TagStatus = Literal["done", "empty", "ready", "missing", "stale"]
 UPLOAD_CHUNK = 8 << 20
+log = logging.getLogger(__name__)
 
 
 def _binding(stored: StoredObject) -> ObjectBinding:
@@ -215,6 +218,15 @@ def _listed(shards: Sequence[int]) -> str:
     return ", ".join(map(str, shards[:20])) + (" …" if len(shards) > 20 else "")
 
 
+@dataclass
+class _Claim:
+    """This command's ``submission.json``; kept if a job may exist that Batch did not confirm."""
+
+    path: ObjectPath
+    generation: int
+    keep: bool = False
+
+
 class TagSubmission:
     def __init__(
         self, store: RunStore, jobs: TagJobs, limits: JobLimits, clock: Callable[[], datetime]
@@ -229,7 +241,49 @@ class TagSubmission:
 
         The first job locks the image and every bundle file's generation in ``run.json``, once
         each file is there with its pinned size and sha256; tasks then read exactly those objects.
+
+        One command at a time: it holds ``submission.json``, created only if there is none, from
+        before it looks for active jobs until its own job is submitted. Two commands could
+        otherwise both find no active job and submit the same shards.
         """
+        claim = await self._claim(command)
+        try:
+            return await self._submit(command, claim)
+        finally:
+            if not claim.keep:
+                await self._release(claim)
+
+    async def _claim(self, command: TagShards) -> _Claim:
+        path = command.paths.claim
+        claim = TagClaim(
+            run=command.config.run,
+            config_sha256=command.config.sha256,
+            shards=command.shards,
+            claimed_at=self._clock(),
+        )
+        data = claim.model_dump_json(indent=2).encode()
+        stored = await self._store.create(path, data, content_type=JSON)
+        if stored is not None:
+            return _Claim(path, stored.ref.generation)
+        found = await read_document(self._store, path, TagClaim)
+        if found is None:
+            raise RunRefused("another tag command of this run just ended; run tag again")
+        other, held = found
+        raise RunRefused(
+            f"another tag command of this run (--shards {other.shards}) has been submitting since "
+            f"{other.claimed_at.isoformat()}; wait for it. If it stopped without finishing, make "
+            f"sure Batch lists no job of {other.run} that it may have created, then delete its "
+            f"claim: gcloud storage rm {path}#{held.ref.generation}"
+        )
+
+    async def _release(self, claim: _Claim) -> None:
+        try:
+            await self._store.delete(claim.path, claim.generation)
+        except IngestionError as exc:
+            # The next tag refuses and says how to clear it; this one's outcome stands.
+            log.warning("could not delete %s: %s", claim.path, exc)
+
+    async def _submit(self, command: TagShards, claim: _Claim) -> TagResult:
         documents = TagDocuments(self._store, command)
         config = command.config
         plan = await documents.plan()
@@ -274,7 +328,13 @@ class TagSubmission:
                 image_digest=image,
                 phase="pilot" if all(shard in pilot for shard in todo) else "rest",
             )
-            name = await self._jobs.submit_tag(job)
+            claim.keep = True  # until Batch's answer says whether the job exists
+            try:
+                name = await self._jobs.submit_tag(job)
+            except BatchRejected:
+                claim.keep = False
+                raise
+            claim.keep = False
         return TagResult(
             job=name,
             submitted=tuple(todo),

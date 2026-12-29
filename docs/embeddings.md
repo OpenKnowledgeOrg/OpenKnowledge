@@ -408,6 +408,12 @@ document the run writes.
   task stops with its path and generation. Delete that generation
   (`gcloud storage rm gs://…/tags/shard-NNNNNN.parquet#<generation>`) and run the shard again;
   no receipt names it, so nothing else changes.
+- **One `tag` command at a time:** it holds `embeddings/<tag run>/submission.json`, created only
+  if there is none, while it checks and submits, so two commands cannot submit the same shards.
+  - It deletes the claim when it ends, refused or not.
+  - The claim stays if the command was killed, or if Batch did not confirm the submission. The
+    next `tag` then refuses and prints the claim's generation: check that Batch lists no job of
+    the run that it may have created, then delete that generation.
 - A changed classifier, calibration or rule is a new tag run with a new id, such as
   `archetype-v05-r2`, beside the old one.
 

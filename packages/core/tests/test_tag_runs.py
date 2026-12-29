@@ -52,7 +52,12 @@ from openknowledge_core.embedding_runs.tags import (
     tag_table,
     write_tags,
 )
-from openknowledge_core.ingestion.errors import ArchiveConflict, ObjectChanged
+from openknowledge_core.ingestion.errors import (
+    ArchiveConflict,
+    BatchRejected,
+    BatchUnavailable,
+    ObjectChanged,
+)
 from tests.fakes import tag_runs
 from tests.fakes.ports import PRODUCER, clock
 from tests.fakes.tag_runs import (
@@ -591,6 +596,68 @@ async def test_cleanup_of_the_input_run_waits_for_the_tag_runs_full_validation(
     # The tag run no longer holds the text back; the input run's own validation still does.
     with pytest.raises(RunRefused, match="okp embeddings validate --shards all"):
         await InputCleanup(store).cleanup(cleanup)
+
+
+class LiveJobs(Jobs):
+    """Batch as two commands see it: each call takes a moment, and a submitted job is active."""
+
+    async def active_tag_jobs(self, run: str) -> list[str]:
+        await asyncio.sleep(0)
+        return await super().active_tag_jobs(run)
+
+    async def submit_tag(self, job: TagJob) -> str:
+        await asyncio.sleep(0)
+        name = await super().submit_tag(job)
+        self.active.append(name)
+        return name
+
+
+@pytest.mark.parametrize("second", ["1-3", "2"])
+async def test_two_simultaneous_tag_commands_submit_one_job(second: str) -> None:
+    store, jobs = await ready(), LiveJobs()
+    # The run is locked already, so run.json no longer keeps the second command out.
+    await submission(store, jobs).tag(tag("1"))
+    await run_tasks(store, jobs.submitted[0])
+    jobs.active.clear()
+    results = await asyncio.gather(
+        submission(store, jobs).tag(tag("1-3", digest=None)),
+        submission(store, jobs).tag(tag(second, digest=None)),
+        return_exceptions=True,
+    )
+    assert [job.shards for job in jobs.submitted[1:]] == [(2, 3)]
+    (refused,) = [result for result in results if isinstance(result, BaseException)]
+    assert isinstance(refused, RunRefused) and "another tag command" in str(refused)
+    assert await store.stat(paths().claim) is None
+
+
+async def test_a_refused_tag_command_gives_its_claim_back() -> None:
+    store, jobs = await ready(), Jobs()
+    with pytest.raises(RunRefused, match="exceed --max-tasks"):
+        await submission(store, jobs).tag(tag("1-2", tasks=1))
+    assert await store.stat(paths().claim) is None
+    assert (await submission(store, jobs).tag(tag("1-2"))).job is not None
+
+
+@pytest.mark.parametrize(
+    ("error", "kept"), [(BatchUnavailable("unconfirmed"), True), (BatchRejected("no"), False)]
+)
+async def test_only_an_unconfirmed_submission_keeps_the_claim(error: Exception, kept: bool) -> None:
+    class Failing(Jobs):
+        async def submit_tag(self, job: TagJob) -> str:
+            raise error
+
+    store, jobs = await ready(), Jobs()
+    with pytest.raises(type(error)):
+        await submission(store, Failing()).tag(tag("1"))
+    found = await store.stat(paths().claim)
+    assert (found is not None) == kept
+    if found is not None:
+        with pytest.raises(RunRefused, match=f"submission.json#{found.ref.generation}"):
+            await submission(store, jobs).tag(tag("1", digest=None))
+        assert not jobs.submitted
+        # The documented way out.
+        assert await store.delete(paths().claim, found.ref.generation)
+    assert (await submission(store, jobs).tag(tag("1", digest=None))).job is not None
 
 
 def _another_release(receipt: dict[str, Any]) -> None:

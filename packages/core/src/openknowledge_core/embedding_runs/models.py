@@ -150,6 +150,11 @@ class RunPaths(BaseModel):
     def lock(self) -> ObjectPath:
         return self._at("run.json")
 
+    @property
+    def claim(self) -> ObjectPath:
+        """Held by a tag run's one submission in progress."""
+        return self._at("submission.json")
+
     def input(self, shard: int) -> ObjectPath:
         return self._at("inputs", f"{shard_name(shard)}.parquet")
 
@@ -680,6 +685,14 @@ class TagRunLock(TagDocument):
     model_generations: dict[str, PositiveInt]
     """By ``<classifier>/<file>``."""
     locked_at: AwareDatetime
+
+
+class TagClaim(TagDocument):
+    """Exists while one ``tag`` command checks and submits, so that no second one does."""
+
+    claim_id: UUID = Field(default_factory=uuid4)
+    shards: str
+    claimed_at: AwareDatetime
 
 
 class ClassifierUse(BaseModel):
