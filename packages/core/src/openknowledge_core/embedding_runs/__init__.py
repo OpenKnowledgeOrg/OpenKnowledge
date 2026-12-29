@@ -6,15 +6,23 @@ from openknowledge_core.embedding_runs.commands import (
     EmbedShard,
     EmbedShards,
     ExportInputs,
+    LoadVectors,
+    LoadVectorsResult,
     PlanRun,
     ReportRun,
     ValidateRun,
 )
-from openknowledge_core.embedding_runs.errors import EncoderUnavailable, RunRefused, ShardInvalid
+from openknowledge_core.embedding_runs.errors import (
+    EncoderUnavailable,
+    RunRefused,
+    ShardInvalid,
+    VectorStoreInvalid,
+)
 from openknowledge_core.embedding_runs.models import (
     FAMILY,
     GRANITE_R2_V1,
     RUNS,
+    DiskSpace,
     EmbeddingBatch,
     EmbedJob,
     GpuStats,
@@ -28,8 +36,10 @@ from openknowledge_core.embedding_runs.models import (
     expand,
 )
 from openknowledge_core.embedding_runs.ports import (
+    ClickHouseVectorRows,
     EmbedJobs,
     InputSource,
+    PaperVectorTable,
     RunStore,
     ShardByteSource,
     ShardCache,
@@ -53,7 +63,9 @@ from openknowledge_core.embedding_runs.service import (
     RunValidation,
     ShardEmbedding,
 )
+from openknowledge_core.embedding_runs.vector_load import VectorLoad
 from openknowledge_core.embedding_runs.vector_store import (
+    ClickHouseVectorLookup,
     CompositeVectorStore,
     InMemoryVectorStore,
     mmr_select,
@@ -65,7 +77,10 @@ __all__ = [
     "GRANITE_R2_V1",
     "RUNS",
     "CleanupInputs",
+    "ClickHouseVectorLookup",
+    "ClickHouseVectorRows",
     "CompositeVectorStore",
+    "DiskSpace",
     "EmbedJob",
     "EmbedJobs",
     "EmbedShard",
@@ -84,9 +99,12 @@ __all__ = [
     "JobLimits",
     "JobSummary",
     "LocalDirShardCache",
+    "LoadVectors",
+    "LoadVectorsResult",
     "LocalFileShardByteSource",
     "NullEmbeddingProvider",
     "PaperMetadataPayload",
+    "PaperVectorTable",
     "PlanRun",
     "ReportRun",
     "RunConfig",
@@ -104,9 +122,11 @@ __all__ = [
     "TextEncoder",
     "ValidateRun",
     "VectorFilter",
+    "VectorLoad",
     "VectorLookup",
     "VectorSearch",
     "VectorStore",
+    "VectorStoreInvalid",
     "compact",
     "expand",
     "mmr_select",
