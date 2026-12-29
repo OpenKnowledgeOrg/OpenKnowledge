@@ -43,7 +43,7 @@ The physical index comes from each search hit. Only an explicit `source_release`
 ## Browser access
 
 `OK_APP_MODE` defaults to `disabled`. Login and protected reads are denied, except for
-[public search](#public-search) if that is switched on.
+[public search](#public-search) and the [public graph](#graph-exploration) if those are switched on.
 To serve the [web client](https://github.com/OpenKnowledgeOrg/OpenKnowledgeWeb) on the same origin,
 use `web/` at the repository root locally. The `app` image target builds it in its own Node
 stage from the commit pinned in `services/alpha.Dockerfile` (`ADD ...OpenKnowledgeWeb.git#<sha>`,
@@ -413,12 +413,22 @@ paper search first and use its top results as seeds.
   from `/v1/tasks/graph`. When `CLICKHOUSE_URL`, `CLICKHOUSE_USER` and `CLICKHOUSE_PASSWORD` (plus
   optional `CLICKHOUSE_CA_PEM` over HTTPS) are configured, it loads subgraphs from `papers_slim`,
   `citation_edges_out` and `citation_edges_in` (never reading abstracts or TLDRs) and scores them
-  with `OKScorer`. The ClickHouse user profile must either allow `readonly=2` or preconfigure
-  `cancel_http_readonly_queries_on_client_close=1` (as the `devtool` profile does), otherwise
-  ClickHouse rejects that HTTP parameter with exception 164. CPU-bound clustering, scoring, c-TF-IDF
-  naming, validation and serialization run off the event loop inside a 25-second deadline.
-- **Browser proxy (`ok-app`):** `POST /api/v1/graph/explore` applies the same edge, origin and
-  account/public checks as paper search, enforces per-client `GRAPH` slots (2 concurrent, 1 per
+  with `OKScorer`. CPU-bound clustering, scoring, c-TF-IDF naming, validation and serialization run
+  off the event loop inside a 25-second deadline.
+- **One exploration per worker:** an instance runs one exploration and answers `429` to the rest.
+  Set the Cloud Run concurrency of `ok-graph` to 1 and give it a maximum number of instances.
+  That maximum bounds the worker's cost and its load on ClickHouse.
+- **ClickHouse user:** set `CLICKHOUSE_DATABASE=openknowledge`, the default is `default`. Give
+  `ok-graph` its own user with `SELECT` on those three tables and `applied`. Its profile can be
+  `readonly=1` if it pins `cancel_http_readonly_queries_on_client_close=1`, otherwise ClickHouse
+  rejects that parameter with exception 164. Pin `output_format_json_quote_64bit_integers=0` as
+  well, in case its default changes. Never put `wait_end_of_query` in a profile. It is an HTTP
+  parameter, not a setting, and ClickHouse does not start with it. The profile must also limit
+  execution time, memory and concurrent queries.
+- **Browser proxy (`ok-app`):** `POST /api/v1/graph/explore` applies the same edge and origin
+  checks as paper search. It needs an account even with `OK_PUBLIC_SEARCH=true`, because one graph
+  costs far more than a search. `OK_PUBLIC_GRAPH=true` opens it to everybody. That switch is off by
+  default and needs `OK_PUBLIC_SEARCH`. The route enforces `GRAPH` slots (2 concurrent, 1 per
   client, 2 waiting) and a 12 MiB response cap (`fetch(..., max_bytes=12 MiB)`), validates and
   re-serializes the response off the event loop, and returns `503` when `OK_GRAPH_URL` is unset.
 - **Generated labels:** off by default (`OK_GRAPH_LLM_LABELS=false`). When enabled on the app, the
