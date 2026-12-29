@@ -320,6 +320,8 @@ class TagSubmission:
         if todo:
             if lock is None:
                 await self._lock(command, image)
+            else:
+                await self._still_locked(command, lock)
             pilot = set(plan.pilot)
             job = TagJob(
                 run=config.run,
@@ -342,6 +344,24 @@ class TagSubmission:
             empty=sum(state.status == "empty" for state in states),
             worst_vm_hours=round(worst, 2),
         )
+
+    async def _still_locked(self, command: TagShards, lock: TagRunLock) -> None:
+        """Refuse if a task could not read a bundle file at the generation the run locked."""
+        gone: list[str] = []
+        for spec in command.config.classifiers:
+            for item in spec.files:
+                path = command.paths.model(spec.classifier_id, item.name)
+                locked = lock.model_generations.get(lock_key(spec, item.name))
+                stored = await self._store.stat(path)
+                if stored is None or stored.ref.generation != locked:
+                    now = "missing" if stored is None else f"now generation {stored.ref.generation}"
+                    gone.append(f"{path}#{locked} is {now}")
+        if gone:
+            raise RunRefused(
+                f"the tag run is locked to bundle files that are gone: {'; '.join(gone)}. "
+                "Every task would fail on its GPU VM; an upload gets a new generation, so this "
+                "needs a new tag run"
+            )
 
     @staticmethod
     def _image(lock: TagRunLock | None, command: TagShards) -> ImageDigest:

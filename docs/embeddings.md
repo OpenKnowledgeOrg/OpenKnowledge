@@ -433,7 +433,8 @@ document the run writes.
 
   The config pins each file's sha256 and size and each calibration's sha256. The first `tag`
   job reads every file, checks its size and sha256, and only then records each file's
-  generation in `run.json`, so a wrong upload is refused before anything is locked to it. A
+  generation in `run.json`, so a wrong upload is refused before anything is locked to it. Every
+  later `tag` first checks that each file is still at its locked generation. A
   task reads exactly those generations and checks their sha256 again, and loads one classifier at a time, only for a shard that has
   papers of its kind.
 - **Text:** the input's cleaned title and abstract as a tokenizer pair, the abstract

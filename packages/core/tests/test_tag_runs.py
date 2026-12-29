@@ -660,6 +660,23 @@ async def test_only_an_unconfirmed_submission_keeps_the_claim(error: Exception, 
     assert (await submission(store, jobs).tag(tag("1", digest=None))).job is not None
 
 
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_a_later_job_is_refused_once_a_locked_bundle_file_is_gone(replaced: bool) -> None:
+    store, jobs = await ready(), Jobs()
+    await submission(store, jobs).tag(tag("1"))
+    await run_tasks(store, jobs.submitted[0])
+    weights = paths().model(TITLE_ID, "seed2.pt")
+    locked = store.generation(weights)
+    store.remove(weights)
+    if replaced:  # the same bytes again, but tasks read only the locked generation
+        upload_bundles(store, TAG_RUN, {TITLE_ID: {"seed2.pt": TITLE["seed2.pt"]}})
+    with pytest.raises(RunRefused, match=f"seed2.pt#{locked} is (missing|now generation)"):
+        await submission(store, jobs).tag(tag("1-2", digest=None))
+    assert len(jobs.submitted) == 1
+    # With nothing left to submit there is nothing to refuse.
+    assert (await submission(store, jobs).tag(tag("1", digest=None))).done == 1
+
+
 def _another_release(receipt: dict[str, Any]) -> None:
     receipt["corpus_release"] = "ok-corpus-2026-01-01"
 
