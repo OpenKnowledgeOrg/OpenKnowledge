@@ -6,23 +6,23 @@ so it lives apart from either.
 
 from __future__ import annotations
 
-import json
-from typing import cast
-
-from openknowledge_contracts.manifests import ObjectPath
 from openknowledge_core.embedding_runs.commands import CleanupInputs, CleanupResult, TagCommand
-from openknowledge_core.embedding_runs.errors import RunRefused
-from openknowledge_core.embedding_runs.models import TAG_RUNS, ShardPlan, TagRunConfig
+from openknowledge_core.embedding_runs.errors import RunRefused, ShardInvalid
+from openknowledge_core.embedding_runs.models import (
+    TAG_RUNS,
+    ShardPlan,
+    TagRunConfig,
+    TagValidationReport,
+)
 from openknowledge_core.embedding_runs.ports import RunStore
 from openknowledge_core.embedding_runs.service import (
-    DOCUMENT_LIMIT,
     RunDocuments,
     ShardState,
     bounded,
+    read_document,
     require_validated,
 )
-from openknowledge_core.embedding_runs.tagging import TagDocuments
-from openknowledge_core.ingestion.service import read_small
+from openknowledge_core.embedding_runs.tagging import TagDocuments, receipt_problems
 
 
 class InputCleanup:
@@ -61,48 +61,44 @@ class InputCleanup:
         return CleanupResult(deleted=deleted, kept_receipts=plan.shards)
 
     async def _tagged(self, command: CleanupInputs, tag_run: TagRunConfig, plan: ShardPlan) -> None:
-        """Refuse unless the tag run's full validation passed and its shards are unchanged."""
+        """Refuse unless the tag run's full validation passed and would still pass unchanged.
+
+        Every shard's receipts go through that validation's own checks again, and its status,
+        tags object and rows must be those the report recorded.
+        """
         tags = TagDocuments(self._store, TagCommand(bucket=command.bucket, run=tag_run.run))
         path = tags.paths.report(f"validation-{command.validation}.json")
-        report = await self._report(path)
-        if not _covers(report, tag_run.sha256, plan.shards):
+        try:
+            found = await read_document(self._store, path, TagValidationReport)
+        except ShardInvalid:  # damaged or edited, which another validation repairs
+            found = None
+        if found is None or not found[0].covers(tag_run, plan.shards):
             raise RunRefused(
-                f"tag run {tag_run.run} still reads this run's text: {path} is missing, "
-                f"failed or does not cover every shard; run okp embeddings tag-validate "
+                f"tag run {tag_run.run} still reads this run's text: {path} is missing, failed "
+                f"or damaged, or does not cover every shard; run okp embeddings tag-validate "
                 f"--run {tag_run.run} --shards all --name {command.validation} first"
             )
-        checked = _generations(report, "tags_generation")
+        checked = {
+            check.shard: (check.status, check.tags_generation, check.rows)
+            for check in found[0].checks
+        }
+        again = f"run okp embeddings tag-validate --run {tag_run.run} --shards all --name "
+        again += f"{command.validation} again"
         lock = await tags.lock()
         for state in await tags.states(range(plan.shards), lock):
-            generation = None if state.tags is None else state.tags.tags.generation
-            if state.status not in ("done", "empty") or checked.get(state.shard) != generation:
+            done = state.tags
+            seen = (state.status, done and done.tags.generation, done and done.rows)
+            if checked.get(state.shard) != seen:
                 raise RunRefused(
                     f"tag run {tag_run.run}'s shard {state.shard} is {state.status} and changed "
-                    f"since {path}; run okp embeddings tag-validate --run {tag_run.run} "
-                    f"--shards all --name {command.validation} again"
+                    f"since {path}; {again}"
                 )
-
-    async def _report(self, path: ObjectPath) -> dict[str, object]:
-        stored = await self._store.stat(path)
-        data = None if stored is None else await read_small(self._store, stored, DOCUMENT_LIMIT)
-        return cast(dict[str, object], json.loads(data)) if data else {}
-
-
-def _covers(report: dict[str, object], config_sha256: str, shards: int) -> bool:
-    """Whether a validation report passed, for that config, on every shard of the plan."""
-    return (
-        report.get("passed") is True
-        and report.get("config_sha256") == config_sha256
-        and sorted(cast(list[int], report.get("shards", []))) == list(range(shards))
-    )
-
-
-def _generations(report: dict[str, object], key: str) -> dict[int, object]:
-    """Each shard's object generation as a validation report recorded it; None if empty."""
-    return {
-        cast(int, check["shard"]): check.get(key)
-        for check in cast(list[dict[str, object]], report.get("checks", []))
-    }
+            problems = receipt_problems(tag_run, state)
+            if problems:
+                raise RunRefused(
+                    f"tag run {tag_run.run}'s receipts no longer pass the checks of {path}: "
+                    f"{'; '.join(problems)}; {again}"
+                )
 
 
 __all__ = ["InputCleanup"]

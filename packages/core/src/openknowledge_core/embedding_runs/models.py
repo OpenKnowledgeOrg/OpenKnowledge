@@ -150,6 +150,11 @@ class RunPaths(BaseModel):
     def lock(self) -> ObjectPath:
         return self._at("run.json")
 
+    @property
+    def claim(self) -> ObjectPath:
+        """Held by a tag run's one submission in progress."""
+        return self._at("submission.json")
+
     def input(self, shard: int) -> ObjectPath:
         return self._at("inputs", f"{shard_name(shard)}.parquet")
 
@@ -682,6 +687,14 @@ class TagRunLock(TagDocument):
     locked_at: AwareDatetime
 
 
+class TagClaim(TagDocument):
+    """Exists while one ``tag`` command checks and submits, so that no second one does."""
+
+    claim_id: UUID = Field(default_factory=uuid4)
+    shards: str
+    claimed_at: AwareDatetime
+
+
 class ClassifierUse(BaseModel):
     """What one classifier did in a shard."""
 
@@ -710,6 +723,11 @@ class TagCheck(BaseModel):
     """Papers decided non_research by argmax, which then carry no other tag."""
 
 
+class TagMetrics(ShardMetrics):
+    host_memory_max_mib: NonNegativeFloat | None = None
+    """The task process's peak resident memory, to hold against the task's memory limit."""
+
+
 class TagReceipt(TagDocument):
     """Written once, last, for a shard's tags; a shard without one counts as not done."""
 
@@ -726,9 +744,58 @@ class TagReceipt(TagDocument):
     rows: NonNegativeInt
     rows_by_text_source: dict[TextSource, NonNegativeInt]
     check: TagCheck
-    metrics: ShardMetrics
+    metrics: TagMetrics
     producer: Producer
     completed_at: AwareDatetime
+
+
+class TagValidationCheck(BaseModel):
+    """What a tag validation found of one shard; only ``done`` ones have tags."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    shard: NonNegativeInt
+    status: Literal["done", "empty"]
+    tags_generation: PositiveInt | None = None
+    rows: NonNegativeInt | None = None
+    unsure: NonNegativeInt | None = None
+    non_research: NonNegativeInt | None = None
+    probability_sum_error_max: NonNegativeFloat | None = None
+
+    @model_validator(mode="after")
+    def _matches_its_status(self) -> Self:
+        for value in (self.tags_generation, self.rows):
+            if (value is not None) != (self.status == "done"):
+                raise ValueError("a done shard has a generation and rows, an empty one neither")
+        return self
+
+
+class TagValidationReport(TagDocument):
+    """A tag run's ``reports/validation-<name>.json``, which the input run's cleanup relies on."""
+
+    corpus_release: str
+    shards: tuple[NonNegativeInt, ...]
+    passed: StrictBool
+    failures: tuple[str, ...]
+    checks: tuple[TagValidationCheck, ...]
+    """One per shard that is done or empty."""
+    written_at: AwareDatetime
+
+    @model_validator(mode="after")
+    def _passed_without_failures(self) -> Self:
+        if self.passed == bool(self.failures):
+            raise ValueError("a validation passed if and only if it has no failures")
+        return self
+
+    def covers(self, config: TagRunConfig, shards: int) -> bool:
+        """Whether it passed for every one of ``shards`` shards of ``config``'s run."""
+        every = list(range(shards))
+        return (
+            self.passed
+            and (self.run, self.config_sha256) == (config.run, config.sha256)
+            and sorted(self.shards) == every
+            and sorted(check.shard for check in self.checks) == every
+        )
 
 
 class TagJob(BaseModel):

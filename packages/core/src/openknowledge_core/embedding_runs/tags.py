@@ -245,6 +245,28 @@ def classifier_metadata(config: TagRunConfig) -> str:
     )
 
 
+def file_metadata(config: TagRunConfig, input_sha: str) -> dict[str, str]:
+    """What a tags file's metadata says of its run and input; only ``created_at`` comes on top."""
+    return {
+        "schema": TAG_SCHEMA,
+        "tag_run": config.run,
+        "config_sha256": config.sha256,
+        "corpus_release": config.corpus_release,
+        "input_run": config.input_run,
+        "input_sha": input_sha,
+        "classifiers": classifier_metadata(config),
+        "model_id": config.model_id,
+        "model_revision": config.model_revision,
+        "tags": ",".join(config.tags),
+        "classes": "none,minor,main",
+        "confidence_rule": config.confidence_rule,
+        "unsure_rule": (
+            f"input_kind in {list(config.unsure_input_kinds)} and confidence < "
+            f"{config.unsure_below}"
+        ),
+    }
+
+
 def tag_table(
     config: TagRunConfig,
     pairs: ShardPairs,
@@ -298,25 +320,7 @@ def tag_table(
         pa.array([created_at] * n, pa.timestamp("ms", tz="UTC")),
     ]
     schema = tag_schema(width).with_metadata(  # pyright: ignore[reportUnknownMemberType]
-        {
-            "schema": TAG_SCHEMA,
-            "tag_run": config.run,
-            "config_sha256": config.sha256,
-            "corpus_release": config.corpus_release,
-            "input_run": config.input_run,
-            "input_sha": input_sha,
-            "classifiers": classifier_metadata(config),
-            "model_id": config.model_id,
-            "model_revision": config.model_revision,
-            "tags": ",".join(config.tags),
-            "classes": "none,minor,main",
-            "confidence_rule": config.confidence_rule,
-            "unsure_rule": (
-                f"input_kind in {list(config.unsure_input_kinds)} and confidence < "
-                f"{config.unsure_below}"
-            ),
-            "created_at": created_at.isoformat(),
-        }
+        {**file_metadata(config, input_sha), "created_at": created_at.isoformat()}
     )
     return pa.Table.from_arrays(columns, schema=schema)
 
@@ -327,6 +331,9 @@ def write_tags(table: pa.Table, file: Path) -> None:
 
 def _matrix(column: pa.ChunkedArray[Any], width: int, dtype: type[np.generic]) -> npt.NDArray[Any]:
     flat = cast("pa.Array[Any]", column.combine_chunks().flatten())  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+    # As integers, nulls would turn into zeros, a value every decision may hold.
+    if column.null_count or flat.null_count:
+        raise ValueError("a list column holds nulls")
     return np.asarray(flat.to_numpy(zero_copy_only=False), dtype=dtype).reshape(-1, width)
 
 
@@ -354,16 +361,9 @@ def check_origin(file: Path, config: TagRunConfig, pairs: ShardPairs, input_sha:
     source in order, as the input gives them.
     """
     metadata = pq.read_schema(file).metadata or {}  # pyright: ignore[reportUnknownMemberType]
-    expected = {
-        "schema": TAG_SCHEMA,
-        "tag_run": config.run,
-        "config_sha256": config.sha256,
-        "input_run": config.input_run,
-        "input_sha": input_sha,
-    }
     problems = [
         f"metadata {key} is {metadata.get(key.encode(), b'').decode()!r}, not {value!r}"
-        for key, value in expected.items()
+        for key, value in file_metadata(config, input_sha).items()
         if metadata.get(key.encode()) != value.encode()
     ]
     rows = pq.read_table(file, columns=["corpusid", "text_source"])  # pyright: ignore[reportUnknownMemberType]
@@ -371,6 +371,40 @@ def check_origin(file: Path, config: TagRunConfig, pairs: ShardPairs, input_sha:
     if found != list(zip(pairs.corpusids, pairs.sources, strict=True)):
         problems.append("its corpus IDs and text sources are not the input's, row by row")
     return problems
+
+
+def check_decisions(
+    file: Path, config: TagRunConfig, calibrations: Mapping[InputKind, Calibration]
+) -> list[str]:
+    """For a tags file this attempt did not write: both decisions follow from its probabilities.
+
+    ``check_tags`` holds the decisions to the rules every decision obeys, which another valid
+    decision passes too; this recomputes them, ``tags_tuned`` with each paper's classifier's
+    thresholds.
+    """
+    width, non_research = len(config.tags), config.tags.index("non_research")
+    wrong = {"tags_argmax": 0, "tags_tuned": 0}
+    columns = ["input_kind", "probs", *wrong]
+    for batch in pq.ParquetFile(file).iter_batches(batch_size=20_000, columns=columns):  # pyright: ignore[reportUnknownMemberType]
+        table = pa.Table.from_batches([batch])
+        kinds = np.asarray(_column(table, "input_kind"))
+        probs = _matrix(table.column("probs"), width * 3, np.float32).reshape(-1, width, 3)
+        expected = {
+            "tags_argmax": decide(probs, non_research),
+            "tags_tuned": np.zeros((len(probs), width), dtype=np.int8),
+        }
+        for kind in np.unique(kinds):
+            rows = kinds == kind
+            chosen = calibrations[cast(InputKind, str(kind))]
+            expected["tags_tuned"][rows] = decide(probs[rows], non_research, chosen)
+        for name, values in expected.items():
+            found = _matrix(table.column(name), width, np.int8)
+            wrong[name] += int((found != values).any(axis=1).sum())
+    return [
+        f"{name} of {count} papers do not follow from their probabilities"
+        for name, count in wrong.items()
+        if count
+    ]
 
 
 def check_tags(
@@ -431,7 +465,8 @@ def check_tags(
             ):
                 problems.append(f"corpus ID {corpusid}: not tagged by {spec.classifier_id}")
                 continue
-            if not 0 <= tokens[row] <= spec.max_tokens or (
+            # Every tagged paper has a title, so at least one token.
+            if not 1 <= tokens[row] <= spec.max_tokens or (
                 truncated[row] and tokens[row] != spec.max_tokens
             ):
                 problems.append(f"corpus ID {corpusid}: n_tokens or truncated out of range")

@@ -4,6 +4,7 @@ from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import numpy.typing as npt
@@ -11,6 +12,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from openknowledge_contracts.manifests import ObjectPath
 from openknowledge_core.embedding_runs import (
     ARCHETYPE_V05_R1,
     GRANITE_R2_V1,
@@ -22,6 +24,7 @@ from openknowledge_core.embedding_runs import (
     JobSummary,
     ReportTags,
     RunRefused,
+    RunValidation,
     ShardInvalid,
     ShardTagging,
     TagJob,
@@ -30,11 +33,14 @@ from openknowledge_core.embedding_runs import (
     TagShards,
     TagSubmission,
     TagValidation,
+    ValidateRun,
     ValidateTags,
+    tagging,
 )
 from openknowledge_core.embedding_runs.errors import EncoderUnavailable
 from openknowledge_core.embedding_runs.models import (
     Calibration,
+    InputReceipt,
     RunPaths,
     TagReceipt,
     TagRunLock,
@@ -51,8 +57,17 @@ from openknowledge_core.embedding_runs.tags import (
     tag_table,
     write_tags,
 )
-from openknowledge_core.ingestion.errors import ArchiveConflict, ObjectChanged
+from openknowledge_core.ingestion.errors import (
+    ArchiveConflict,
+    BatchRejected,
+    BatchRequestRejected,
+    BatchUnavailable,
+    ObjectChanged,
+    StoreUnavailable,
+)
+from openknowledge_core.ingestion.models import StoredObject
 from tests.fakes import tag_runs
+from tests.fakes.embedding_run import put_vectors, raw_vectors
 from tests.fakes.ports import PRODUCER, clock
 from tests.fakes.tag_runs import (
     BUCKET,
@@ -64,6 +79,7 @@ from tests.fakes.tag_runs import (
     RunStore,
     bundle_config,
     calibration_meta,
+    input_paths,
     upload_bundles,
     write_input_run,
 )
@@ -169,14 +185,16 @@ def tag(
     )
 
 
-def worker(store: RunStore, image: str = IMAGE, attempt: int = 0) -> ShardTagging:
+def worker(
+    store: RunStore, image: str = IMAGE, attempt: int = 0, delays: Sequence[float] = ()
+) -> ShardTagging:
     return ShardTagging(
         store=store,
         classifier=open_classifier,
         producer=PRODUCER.model_copy(update={"image_digest": image}),
         clock=clock,
         attempt=attempt,
-        retry_delays=(),
+        retry_delays=delays,
     )
 
 
@@ -592,6 +610,253 @@ async def test_cleanup_of_the_input_run_waits_for_the_tag_runs_full_validation(
         await InputCleanup(store).cleanup(cleanup)
 
 
+class LiveJobs(Jobs):
+    """Batch as two commands see it: each call takes a moment, and a submitted job is active."""
+
+    async def active_tag_jobs(self, run: str) -> list[str]:
+        await asyncio.sleep(0)
+        return await super().active_tag_jobs(run)
+
+    async def submit_tag(self, job: TagJob) -> str:
+        await asyncio.sleep(0)
+        name = await super().submit_tag(job)
+        self.active.append(name)
+        return name
+
+
+@pytest.mark.parametrize("second", ["1-3", "2"])
+async def test_two_simultaneous_tag_commands_submit_one_job(second: str) -> None:
+    store, jobs = await ready(), LiveJobs()
+    # The run is locked already, so run.json no longer keeps the second command out.
+    await submission(store, jobs).tag(tag("1"))
+    await run_tasks(store, jobs.submitted[0])
+    jobs.active.clear()
+    results = await asyncio.gather(
+        submission(store, jobs).tag(tag("1-3", digest=None)),
+        submission(store, jobs).tag(tag(second, digest=None)),
+        return_exceptions=True,
+    )
+    assert [job.shards for job in jobs.submitted[1:]] == [(2, 3)]
+    (refused,) = [result for result in results if isinstance(result, BaseException)]
+    assert isinstance(refused, RunRefused) and "another tag command" in str(refused)
+    assert await store.stat(paths().claim) is None
+
+
+async def test_a_refused_tag_command_gives_its_claim_back() -> None:
+    store, jobs = await ready(), Jobs()
+    with pytest.raises(RunRefused, match="exceed --max-tasks"):
+        await submission(store, jobs).tag(tag("1-2", tasks=1))
+    assert await store.stat(paths().claim) is None
+    assert (await submission(store, jobs).tag(tag("1-2"))).job is not None
+
+
+@pytest.mark.parametrize(
+    ("error", "kept"),
+    [
+        (BatchUnavailable("unconfirmed"), True),
+        (BatchRejected("HTTP 501"), True),  # a server error: the job may exist
+        (BatchRequestRejected("HTTP 403"), False),
+    ],
+)
+async def test_only_a_refused_request_gives_the_claim_back(error: Exception, kept: bool) -> None:
+    class Failing(Jobs):
+        async def submit_tag(self, job: TagJob) -> str:
+            raise error
+
+    store, jobs = await ready(), Jobs()
+    with pytest.raises(type(error)):
+        await submission(store, Failing()).tag(tag("1"))
+    found = await store.stat(paths().claim)
+    assert (found is not None) == kept
+    if found is not None:
+        with pytest.raises(RunRefused, match=f"submission.json#{found.ref.generation}"):
+            await submission(store, jobs).tag(tag("1", digest=None))
+        assert not jobs.submitted
+        # The documented way out.
+        assert await store.delete(paths().claim, found.ref.generation)
+    assert (await submission(store, jobs).tag(tag("1", digest=None))).job is not None
+
+
+@pytest.mark.parametrize("damage", [b"{", b"", b'{"run": 1}', b"\xff"])
+async def test_a_damaged_claim_is_refused_with_the_way_to_clear_it(damage: bytes) -> None:
+    store, jobs = await ready(), Jobs()
+    held = store.put(paths().claim, damage)
+    with pytest.raises(RunRefused, match=f"gcloud storage rm .*submission.json#{held}"):
+        await submission(store, jobs).tag(tag("1"))
+    assert not jobs.submitted and store.generation(paths().claim) == held
+    assert await store.delete(paths().claim, held)
+    assert (await submission(store, jobs).tag(tag("1"))).job is not None
+
+
+async def test_a_claim_that_cannot_be_deleted_leaves_the_submission_standing() -> None:
+    class Sticky(RunStore):
+        failing = True
+
+        async def delete(self, path: ObjectPath, generation: int) -> bool:
+            if self.failing:
+                raise StoreUnavailable("HTTP 503")
+            return await super().delete(path, generation)
+
+    store, jobs = Sticky(), Jobs()
+    await write_input_run(store, 10, (1, 2))
+    upload_bundles(store, TAG_RUN, BUNDLES)
+    assert (await submission(store, jobs).tag(tag("1"))).job == "jobs/tag-1"
+    held = store.generation(paths().claim)
+    with pytest.raises(RunRefused, match=f"submission.json#{held}"):
+        await submission(store, jobs).tag(tag("2", digest=None))
+    store.failing = False
+    assert await store.delete(paths().claim, held)
+    assert (await submission(store, jobs).tag(tag("2", digest=None))).job == "jobs/tag-2"
+
+
+@pytest.mark.parametrize("during", ["active_tag_jobs", "submit_tag"])
+async def test_a_command_cancelled_while_it_submits_keeps_its_claim(during: str) -> None:
+    """Before the request no job can exist, so the claim goes; from then on it stays."""
+    reached = asyncio.Event()
+
+    class Hanging(Jobs):
+        async def active_tag_jobs(self, run: str) -> list[str]:
+            return await self._hang("active_tag_jobs") or []
+
+        async def submit_tag(self, job: TagJob) -> str:
+            await self._hang("submit_tag")
+            return await super().submit_tag(job)
+
+        async def _hang(self, call: str) -> None:
+            if call == during:
+                reached.set()
+                await asyncio.Event().wait()
+
+    store = await ready()
+    command = asyncio.create_task(submission(store, Hanging()).tag(tag("1")))
+    await reached.wait()
+    command.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await command
+    assert (await store.stat(paths().claim) is not None) == (during == "submit_tag")
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_a_later_job_is_refused_once_a_locked_bundle_file_is_gone(replaced: bool) -> None:
+    store, jobs = await ready(), Jobs()
+    await submission(store, jobs).tag(tag("1"))
+    await run_tasks(store, jobs.submitted[0])
+    weights = paths().model(TITLE_ID, "seed2.pt")
+    locked = store.generation(weights)
+    store.remove(weights)
+    if replaced:  # the same bytes again, but tasks read only the locked generation
+        upload_bundles(store, TAG_RUN, {TITLE_ID: {"seed2.pt": TITLE["seed2.pt"]}})
+    with pytest.raises(RunRefused, match=f"seed2.pt#{locked} is (missing|now generation)"):
+        await submission(store, jobs).tag(tag("1-2", digest=None))
+    assert len(jobs.submitted) == 1
+    # With nothing left to submit there is nothing to refuse.
+    assert (await submission(store, jobs).tag(tag("1", digest=None))).done == 1
+
+
+@pytest.mark.parametrize("column", ["tags_tuned", "tags_argmax"])
+async def test_a_leftover_whose_decisions_do_not_follow_is_not_adopted(column: str) -> None:
+    store, jobs = await ready(), Jobs()
+    await submission(store, jobs).tag(tag("1"))
+    await run_tasks(store, jobs.submitted[0])
+    table = read(store, 1)
+    receipt = json.loads(store.data(paths().tag_receipt(1)))
+    # Another decision that obeys every rule: one main, another tag than the paper's.
+    rows = table.to_pylist()
+    main = next(j for j in range(len(TAGS)) if j != NR and rows[0][column][j] != 2)
+    rows[0][column] = [2 if j == main else 0 for j in range(len(TAGS))]
+    if column == "tags_argmax":  # with every column that is derived from it
+        rows[0]["main_tags"], rows[0]["minor_tags"] = [TAGS[main]], []
+        rows[0]["confidence"] = rows[0]["probs"][3 * main + 2]
+    changed = pa.Table.from_pylist(rows, schema=table.schema)
+    sink = pa.BufferOutputStream()
+    pq.write_table(changed, sink)  # pyright: ignore[reportUnknownMemberType]
+    store.remove(paths().tag_receipt(1))
+    left = store.put(paths().tags(1), sink.getvalue().to_pybytes())
+    with pytest.raises(ShardInvalid, match=f"{column} of 1 papers do not follow.*#{left}"):
+        await run_tasks(store, jobs.submitted[0], attempt=1)
+    assert await store.stat(paths().tag_receipt(1)) is None
+    # The same file with its own decisions is adopted, so the probabilities survive the file.
+    sink = pa.BufferOutputStream()
+    pq.write_table(table, sink)  # pyright: ignore[reportUnknownMemberType]
+    left = store.put(paths().tags(1), sink.getvalue().to_pybytes())
+    await run_tasks(store, jobs.submitted[0], attempt=1)
+    found = json.loads(store.data(paths().tag_receipt(1)))
+    assert found["tags"]["generation"] == left and found["check"] == receipt["check"]
+
+
+def _another_release(receipt: dict[str, Any]) -> None:
+    receipt["corpus_release"] = "ok-corpus-2026-01-01"
+
+
+def _another_calibration(receipt: dict[str, Any]) -> None:
+    receipt["check"]["classifiers"][TITLE_ID]["calibration_sha256"] = "f" * 64
+
+
+def _other_classifier_rows(receipt: dict[str, Any]) -> None:
+    receipt["check"]["classifiers"][TA_ID]["rows"] += 1
+
+
+def _other_sources(receipt: dict[str, Any]) -> None:
+    receipt["rows_by_text_source"]["s2_abstract"] -= 1
+    receipt["rows_by_text_source"]["title_only"] += 1
+
+
+def _other_rows(receipt: dict[str, Any]) -> None:
+    receipt["rows"] += 1
+
+
+def _another_shard(receipt: dict[str, Any]) -> None:
+    receipt["shard"] = 0
+
+
+def _other_input_releases(receipt: dict[str, Any]) -> None:
+    receipt["input_releases"]["papers"] = "2026-12-15"
+
+
+def _probabilities_off(receipt: dict[str, Any]) -> None:
+    receipt["check"]["probability_sum_error_max"] = 0.5
+
+
+def _an_unknown_classifier(receipt: dict[str, Any]) -> None:
+    uses = receipt["check"]["classifiers"]
+    uses["another_classifier"] = uses[TA_ID]
+
+
+@pytest.mark.parametrize(
+    ("edit", "problem"),
+    [
+        (_another_release, "corpus release ok-corpus-2026-01-01"),
+        (_another_calibration, f"{TITLE_ID} differs"),
+        (_other_classifier_rows, f"{TA_ID} rows disagree"),
+        (_other_sources, "rows by text source disagree"),
+        (_other_rows, "shard 1 is done and changed"),
+        (_another_shard, "its tag receipt is shard 0's"),
+        (_other_input_releases, "input releases disagree"),
+        (_probabilities_off, "probabilities sum to 1 within 5.00e-01"),
+        (_an_unknown_classifier, "tagged by another_classifier too"),
+    ],
+)
+async def test_cleanup_repeats_the_receipt_checks_before_it_deletes(
+    monkeypatch: pytest.MonkeyPatch, edit: Callable[[dict[str, Any]], None], problem: str
+) -> None:
+    monkeypatch.delitem(TAG_RUNS, ARCHETYPE_V05_R1.run)
+    store, jobs = RunStore(), Jobs()
+    await write_input_run(store, 3, (0, 1, 2), empty=(2,))
+    upload_bundles(store, TAG_RUN, BUNDLES)
+    await submission(store, jobs).tag(tag("all"))
+    await run_tasks(store, jobs.submitted[0])
+    command = ValidateTags(bucket=BUCKET, run=TAG_RUN, shards="all", name="all")
+    assert (await TagValidation(store, clock).validate(command)).passed
+    # The receipt is edited after the validation; it still names the same input and tags object.
+    receipt = json.loads(store.data(paths().tag_receipt(1)))
+    edit(receipt)
+    store.put(paths().tag_receipt(1), json.dumps(receipt).encode())
+    cleanup = CleanupInputs(bucket=BUCKET, run=GRANITE_R2_V1.run)
+    with pytest.raises(RunRefused, match=f"{problem}.*tag-validate --run {TAG_RUN}"):
+        await InputCleanup(store).cleanup(cleanup)
+    assert not (await TagValidation(store, clock).validate(command)).passed
+
+
 async def test_a_task_refuses_a_bundle_file_that_changed() -> None:
     store, jobs = await ready(), Jobs()
     await submission(store, jobs).tag(tag("1"))
@@ -668,6 +933,198 @@ async def test_a_task_on_another_image_or_without_lock_refuses() -> None:
         await other.tag_shard(TagShard(bucket=BUCKET, run=TAG_RUN, shard=1))
 
 
+async def _both_runs_validated(monkeypatch: pytest.MonkeyPatch) -> RunStore:
+    """An embedding run and the one tag run that reads it, both finished and validated."""
+    monkeypatch.delitem(TAG_RUNS, ARCHETYPE_V05_R1.run)
+    store, jobs = RunStore(), Jobs()
+    await write_input_run(store, 3, (0, 1, 2), empty=(2,))
+    upload_bundles(store, TAG_RUN, BUNDLES)
+    await submission(store, jobs).tag(tag("all"))
+    await run_tasks(store, jobs.submitted[0])
+    inputs = input_paths()
+    for shard in (0, 1):
+        source = InputReceipt.model_validate_json(store.data(inputs.input_receipt(shard)))
+        ids = [int(row["corpusid"]) for row in read(store, shard).to_pylist()]
+        await put_vectors(store, inputs, source, dict(zip(ids, raw_vectors(len(ids)), strict=True)))
+    tagged = ValidateTags(bucket=BUCKET, run=TAG_RUN, shards="all", name="all")
+    assert (await TagValidation(store, clock).validate(tagged)).passed
+    embedded = ValidateRun(bucket=BUCKET, run=GRANITE_R2_V1.run, shards="all", name="all")
+    assert (await RunValidation(store, clock).validate(embedded)).passed
+    return store
+
+
+async def _inputs_left(store: RunStore) -> int:
+    return sum([await store.stat(input_paths().input(shard)) is not None for shard in range(3)])
+
+
+CLEANUP = CleanupInputs(bucket=BUCKET, run=GRANITE_R2_V1.run)
+
+
+async def test_cleanup_deletes_the_text_once_both_runs_are_validated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = await _both_runs_validated(monkeypatch)
+    before = set(store.objects)
+    assert await _inputs_left(store) == 3
+    assert (await InputCleanup(store).cleanup(CLEANUP)).deleted == 3
+    # The exported text goes, and nothing else.
+    assert before - set(store.objects) == {str(input_paths().input(shard)) for shard in range(3)}
+    # Both runs still validate from their receipts, and a second cleanup finds nothing to delete.
+    tagged = ValidateTags(bucket=BUCKET, run=TAG_RUN, shards="all", name="all")
+    assert (await TagValidation(store, clock).validate(tagged)).passed
+    assert (await InputCleanup(store).cleanup(CLEANUP)).deleted == 0
+
+
+async def test_cleanup_refuses_tags_whose_run_lock_is_gone(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = await _both_runs_validated(monkeypatch)
+    # Without run.json nothing holds the receipts to one image and one set of model objects.
+    receipt = json.loads(store.data(paths().tag_receipt(1)))
+    receipt["image_digest"] = "sha256:" + "c" * 64
+    store.put(paths().tag_receipt(1), json.dumps(receipt).encode())
+    store.remove(paths().lock)
+    with pytest.raises(RunRefused, match="has tags, but .*run.json is missing"):
+        await InputCleanup(store).cleanup(CLEANUP)
+    assert await _inputs_left(store) == 3
+    with pytest.raises(RunRefused, match="run.json is missing"):
+        await TagValidation(store, clock).validate(
+            ValidateTags(bucket=BUCKET, run=TAG_RUN, shards="1", name="t")
+        )
+
+
+def _become(data: bytes) -> Callable[[bytes], bytes]:
+    return lambda _: data
+
+
+def _cut_short(data: bytes) -> bytes:
+    return data[:-40]
+
+
+def _edited(**change: object) -> Callable[[bytes], bytes]:
+    return lambda data: json.dumps(json.loads(data) | change).encode()
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        _become(b"{"),
+        _become(b"[]"),
+        _become(b"\xff"),
+        _cut_short,
+        _edited(shards=None),
+        _edited(shards=[0, 1, "x"]),
+        _edited(checks=["shard 0"]),
+        _edited(checks=None),
+        _edited(passed="true"),
+        _edited(failures=["shard 1: ready"]),
+        _edited(checks=[]),
+    ],
+)
+async def test_cleanup_refuses_a_damaged_tag_validation(
+    monkeypatch: pytest.MonkeyPatch, damage: Callable[[bytes], bytes]
+) -> None:
+    store = await _both_runs_validated(monkeypatch)
+    path = paths().report("validation-all.json")
+    store.put(path, damage(store.data(path)))
+    with pytest.raises(RunRefused, match="missing, failed or damaged.*tag-validate"):
+        await InputCleanup(store).cleanup(CLEANUP)
+    assert await _inputs_left(store) == 3
+
+
+@pytest.mark.parametrize("shard", [1, 2])
+async def test_validation_holds_the_input_receipts_rows_to_its_counts(shard: int) -> None:
+    store, jobs = RunStore(), Jobs()
+    await write_input_run(store, 3, (0, 1, 2), empty=(2,))
+    upload_bundles(store, TAG_RUN, BUNDLES)
+    await submission(store, jobs).tag(tag("all"))
+    await run_tasks(store, jobs.submitted[0])
+    source = json.loads(store.data(input_paths().input_receipt(shard)))
+    source["rows"] += 7
+    store.put(input_paths().input_receipt(shard), json.dumps(source).encode())
+    found = await TagValidation(store, clock).validate(
+        ValidateTags(bucket=BUCKET, run=TAG_RUN, shards="all", name="t")
+    )
+    assert found.failures == (f"shard {shard}: input receipt rows disagree with its counts",)
+
+
+async def _with_a_leftover(change: Callable[[pa.Table], pa.Table]) -> tuple[RunStore, TagJob, int]:
+    """Shard 1 tagged but without its receipt, and its tags file changed."""
+    store, jobs = await ready(), Jobs()
+    await submission(store, jobs).tag(tag("1"))
+    await run_tasks(store, jobs.submitted[0])
+    sink = pa.BufferOutputStream()
+    pq.write_table(change(read(store, 1)), sink)  # pyright: ignore[reportUnknownMemberType]
+    store.remove(paths().tag_receipt(1))
+    return store, jobs.submitted[0], store.put(paths().tags(1), sink.getvalue().to_pybytes())
+
+
+@pytest.mark.parametrize("column", ["tags_argmax", "tags_tuned"])
+async def test_a_leftover_with_nulls_in_its_decisions_is_not_adopted(column: str) -> None:
+    def nulls(table: pa.Table) -> pa.Table:
+        rows = table.to_pylist()
+        rows[0][column] = [value or None for value in rows[0][column]]  # read as 0 if let through
+        return pa.Table.from_pylist(rows, schema=table.schema)
+
+    store, job, left = await _with_a_leftover(nulls)
+    with pytest.raises(ShardInvalid, match=f"holds nulls.*delete that generation .*#{left}"):
+        await run_tasks(store, job, attempt=1)
+    assert await store.stat(paths().tag_receipt(1)) is None
+
+
+@pytest.mark.parametrize("key", ["corpus_release", "classifiers", "model_revision", "unsure_rule"])
+async def test_a_leftover_with_other_metadata_is_not_adopted(key: str) -> None:
+    def edited(table: pa.Table) -> pa.Table:
+        metadata = dict(table.schema.metadata or {})
+        return table.replace_schema_metadata(metadata | {key.encode(): b"other"})
+
+    store, job, left = await _with_a_leftover(edited)
+    with pytest.raises(ShardInvalid, match=f"metadata {key} is 'other'.*#{left}"):
+        await run_tasks(store, job, attempt=1)
+    assert await store.stat(paths().tag_receipt(1)) is None
+
+
+async def test_a_leftover_pyarrow_cannot_read_is_named_with_its_repair(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unsupported(*_: object) -> list[str]:
+        raise pa.ArrowNotImplementedError("unsupported encoding")
+
+    store, job, left = await _with_a_leftover(lambda table: table)
+    monkeypatch.setattr(tagging, "check_origin", unsupported)
+    with pytest.raises(ShardInvalid, match=f"unsupported encoding.*delete that .*#{left}"):
+        await run_tasks(store, job, attempt=1)
+
+
+async def test_a_lost_reply_and_a_failed_read_still_find_the_own_receipt() -> None:
+    receipt = str(paths().tag_receipt(1))
+
+    class Flaky(RunStore):
+        lost_replies, failed_reads = 1, 1
+
+        async def create(
+            self, path: ObjectPath, data: bytes, *, content_type: str
+        ) -> StoredObject | None:
+            stored = await super().create(path, data, content_type=content_type)
+            if str(path) == receipt and self.lost_replies:
+                self.lost_replies = 0
+                raise StoreUnavailable("the reply was lost")
+            return stored
+
+        async def stat(self, path: ObjectPath) -> StoredObject | None:
+            if str(path) == receipt and not self.lost_replies and self.failed_reads:
+                self.failed_reads = 0
+                raise StoreUnavailable("HTTP 503")
+            return await super().stat(path)
+
+    store, jobs = Flaky(), Jobs()
+    await write_input_run(store, 10, (1,))
+    upload_bundles(store, TAG_RUN, BUNDLES)
+    await submission(store, jobs).tag(tag("1"))
+    result = await worker(store, delays=(0, 0)).tag_shard(
+        TagShard(bucket=BUCKET, run=TAG_RUN, shard=1)
+    )
+    assert (result.rows, result.skipped, store.failed_reads) == (4, False, 0)
+
+
 async def test_report_and_validation_from_receipts() -> None:
     store, jobs = await ready(exported=(1, 2, 3)), Jobs()
     await submission(store, jobs).tag(tag("1-2"))
@@ -688,6 +1145,15 @@ async def test_report_and_validation_from_receipts() -> None:
     assert summary["corpus_release"] == "ok-corpus-2026-12-08"
     assert summary["classifiers"][TITLE_ID]["papers"] == 4
     assert summary["classifiers"][TA_ID]["papers"] == 4
+    # What a pilot has to record before the full run: the largest task's memory and time.
+    receipts = [
+        TagReceipt.model_validate_json(store.data(paths().tag_receipt(shard))) for shard in (1, 2)
+    ]
+    memory = [receipt.metrics.host_memory_max_mib or 0 for receipt in receipts]
+    assert min(memory) > 10 and summary["host_memory_max_mib"] == max(memory)
+    assert summary["wall_seconds_max"] == max(r.metrics.wall_seconds for r in receipts)
+    assert summary["gpu_memory_max_mib"] is None
+    assert "- host_memory_max_mib: " in store.data(report.markdown_path).decode()
 
 
 def test_gpu_readings_of_two_classifiers_merge() -> None:
@@ -753,7 +1219,8 @@ def test_the_check_finds_broken_rules(tmp_path: Path) -> None:
     assert written() == []
     nan = replaced("confidence", [float("nan"), float("nan")])
     assert any("confidence is not finite" in problem for problem in written(nan))
-    assert any("n_tokens" in problem for problem in written(replaced("n_tokens", [600, 2])))
+    for tokens in ([600, 2], [3, 0]):  # above the limit; none, though every paper has a title
+        assert any("n_tokens" in problem for problem in written(replaced("n_tokens", [*tokens])))
     truncated = replaced("truncated", [True, False])
     assert any("truncated" in problem for problem in written(truncated))
 

@@ -122,7 +122,8 @@ Its sha256 is in every document the run writes, and a changed config needs a new
   keeps the receipts; reports and validation read only those. It refuses while a tag run in the
   code reads this run's text and its own `tag-validate --shards all` of the same name has not
   passed, or any of its shards is no longer as that validation found it (`done` with the same tags
-  object, or `empty`): `export` skips finished shards, so deleted text would not come back.
+  object and rows, or `empty`). It repeats that validation's receipt checks on every shard before
+  it deletes anything: `export` skips finished shards, so deleted text would not come back.
 
 ## Output: `ok-emb-v1`
 
@@ -399,14 +400,23 @@ document the run writes.
 - **Two attempts on one shard** (overlapping, or one preempted between its upload and its
   receipt): the second finds the first's tags object, checks it as it checks its own, and
   writes the receipt for it, or finds the receipt already naming it. It also checks that the
-  object comes from this run and exactly this input: its metadata's `schema`, `tag_run`,
-  `config_sha256`, `input_run` and `input_sha`, and every row's corpus ID and text source in
-  the input's order. Either way the shard is
-  `done` with one tags object.
+  object comes from this run and exactly this input: all of its metadata, and every row's corpus
+  ID and text source in the input's order. And it recomputes `tags_argmax` and `tags_tuned` from
+  the object's probabilities and the classifiers' thresholds. Either way the shard is `done` with
+  one tags object.
 - **A leftover tags object that fails that check** (written by hand, say) is kept, and the
   task stops with its path and generation. Delete that generation
   (`gcloud storage rm gs://…/tags/shard-NNNNNN.parquet#<generation>`) and run the shard again;
   no receipt names it, so nothing else changes.
+- **One `tag` command at a time:** it holds `embeddings/<tag run>/submission.json`, created only
+  if there is none, while it checks and submits, so two commands cannot submit the same shards.
+  - It deletes the claim when it ends, refused or not.
+  - The claim stays if the command was killed while it submitted, or if Batch gave no answer or a
+    server error, as the job may then exist. The next `tag` refuses and prints the command that
+    deletes the claim, also for a damaged one: first check that Batch lists no job of the run that
+    it may have created.
+- **The run lock must stay:** once a selected shard has tags, every command refuses if `run.json`
+  is missing, as nothing else says which image and model objects the run is held to.
 - A changed classifier, calibration or rule is a new tag run with a new id, such as
   `archetype-v05-r2`, beside the old one.
 
@@ -415,9 +425,9 @@ document the run writes.
   config. The shards, the pilot and `--shards` are the input run's.
   - Every input receipt must name only the frozen corpus's releases (`input_releases` in the
     config), or the shard is refused before any GPU time.
-  - The input run's `cleanup-inputs` refuses until `tag-validate --shards all --name all` has
-    passed here: a shard whose text is gone cannot be tagged, and `export` would not bring it
-    back.
+  - The input run's `cleanup-inputs --validation <name>` (default `all`) refuses until
+    `tag-validate --shards all --name <name>` has passed here under the same name: a shard whose
+    text is gone cannot be tagged, and `export` would not bring it back.
 - **Bundles:** one per classifier (`ok-archetype-model-v1`), under
   `embeddings/<run>/model/<classifier id>/`, uploaded once by hand. Each holds:
   - `meta.json`, the temperatures and thresholds;
@@ -426,7 +436,8 @@ document the run writes.
 
   The config pins each file's sha256 and size and each calibration's sha256. The first `tag`
   job reads every file, checks its size and sha256, and only then records each file's
-  generation in `run.json`, so a wrong upload is refused before anything is locked to it. A
+  generation in `run.json`, so a wrong upload is refused before anything is locked to it. Every
+  later `tag` first checks that each file is still at its locked generation. A
   task reads exactly those generations and checks their sha256 again, and loads one classifier at a time, only for a shard that has
   papers of its kind.
 - **Text:** the input's cleaned title and abstract as a tokenizer pair, the abstract
@@ -442,7 +453,7 @@ document the run writes.
   - **Probabilities:** in [0, 1] and summing to 1 per tag.
   - **Decisions:** both rules give 0 to 2, at least one main and `non_research` alone (as
     main; never as minor).
-  - **Tokens:** `n_tokens` within the classifier's limit, and `truncated` only at it.
+  - **Tokens:** `n_tokens` from 1 to the classifier's limit, and `truncated` only at it.
   - **Derived columns:** `main_tags`, `minor_tags`, `confidence` and `unsure` as derived from
     the probabilities.
   - **Counts:** those of the input receipt.
@@ -454,7 +465,9 @@ document the run writes.
   - `created_at`;
   - per classifier: rows, unsure rows, and main tags by both rules;
   - timings with the bundle downloads and model loads, papers per second per text source, GPU
-    use and the retry attempt.
+    use and the retry attempt;
+  - the task process's peak host memory (`host_memory_max_mib`). `tag-report` gives the highest of
+    the selected shards, with the highest GPU memory and the slowest task.
 
 ## Output: `ok-arch-v2`
 
@@ -509,15 +522,46 @@ Prerequisites outside the code:
 - **Task time limit:** the caps below assume a limit of 1,200 s per task, the Granite
   ledger's, so pass `-e OKP_EMBED_BATCH_MAX_RUN_SECONDS=1200` to `docker compose exec` with
   each `tag`. The worst case of a task is 3 attempts × (limit + 0.1 h): 1.3 VM-hours at
-  1,200 s. With the default of 2,700 s it is 2.55 VM-hours, so `tag` refuses both commands
-  (2.55 above 1.3, about 842 above 430); nothing is submitted.
+  1,200 s. With the default of 2,700 s it is 2.55 VM-hours, so `tag` refuses all three commands
+  (2.55 above 1.3, 30.6 above 16, about 842 above 430); nothing is submitted.
 
 ```sh
 # Each as: sudo docker compose -f /opt/openknowledge/control/compose.yaml exec -T \
 #   -e OKP_EMBED_BATCH_MAX_RUN_SECONDS=1200 pipelines okp embeddings …
+# 1. One task: the GPU path, the bundles and the write grant.
 okp embeddings tag --run archetype-v05-r1 --shards 15 --image-digest sha256:<pipelines-gpu> --max-tasks 1 --max-vm-hours 1.3
 okp embeddings tag-report --run archetype-v05-r1 --shards 15 --name l4-test --job <job name>
 okp embeddings tag-validate --run archetype-v05-r1 --shards 15 --name l4-test
+# 2. The pilot, with the full run's settings: the other 12 pilot shards, 8 tasks at once.
+okp embeddings tag --run archetype-v05-r1 --shards pilot --parallelism 8 --max-tasks 12 --max-vm-hours 16
+okp embeddings tag-report --run archetype-v05-r1 --shards pilot --name pilot --job <job name>
+okp embeddings tag-validate --run archetype-v05-r1 --shards pilot --name pilot
+# 3. The rest, one range after another. Check the first one's placement before the next.
 okp embeddings tag --run archetype-v05-r1 --shards <range> --parallelism 8 --max-tasks 330 --max-vm-hours 430
 okp embeddings tag-validate --run archetype-v05-r1 --shards all --name all
 ```
+
+**After the pilot,** before the first range:
+
+- **Same settings:** the pilot must run with the full run's `--parallelism`, machine type and
+  `OKP_EMBED_BATCH_*` settings. One task alone shows no effect of tasks running side by side.
+- **Host memory:** each task may use 10 GiB (`memoryMib` 10240), and what a tag task needs has not
+  been measured yet. Compare `host_memory_max_mib` in the pilot's report with that limit. It is
+  the task process's resident peak, so the container's own total may be higher. A task killed for
+  memory (exit code 137) writes no receipt and is not retried, so also check the report's job
+  table for failed tasks.
+- **Time limit:** at least 1.5 times the slowest task (`wall_seconds_max`), so with 1,200 s no
+  task may take more than 800 s.
+- **GPU memory:** `gpu_memory_max_mib`, against the L4's 24 GB.
+
+**Placement,** in the pilot and again in the first range, read-only and while tasks are running:
+
+```sh
+gcloud batch jobs describe <job name>  # taskCountPerNode 1, computeResource 3000 / 10240, parallelism 8
+gcloud batch tasks list --job <job name> --filter="status.state=RUNNING"
+gcloud compute instances list --filter="labels.okp-run=archetype-v05-r1 AND status=RUNNING"
+```
+
+- `parallelism` counts tasks, not VMs. At one task per VM there must be at least as many running
+  VMs as running tasks, so up to 8 of each. Fewer VMs than tasks means that tasks share a VM.
+- If anything differs from the plan, submit no further range until it is explained.

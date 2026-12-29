@@ -17,8 +17,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
+import resource
 import time
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, aclosing
 from dataclasses import dataclass
 from datetime import datetime
@@ -29,7 +31,9 @@ from typing import Literal, cast
 
 import numpy as np
 import numpy.typing as npt
+import pyarrow as pa
 import pyarrow.parquet as pq
+from pydantic import ValidationError
 
 from openknowledge_contracts.manifests import ImageDigest, ObjectPath, ObjectRef, Producer
 from openknowledge_core.embedding_runs.commands import (
@@ -46,23 +50,29 @@ from openknowledge_core.embedding_runs.commands import (
 from openknowledge_core.embedding_runs.errors import EncoderUnavailable, RunRefused, ShardInvalid
 from openknowledge_core.embedding_runs.models import (
     TEXT_SOURCES,
+    Calibration,
     ClassifierSpec,
     GpuStats,
+    InputKind,
     InputReceipt,
     ObjectBinding,
-    ShardMetrics,
     ShardPlan,
     SourceMetrics,
     TagCheck,
+    TagClaim,
     TagJob,
+    TagMetrics,
     TagReceipt,
     TagRunConfig,
     TagRunLock,
+    TagValidationCheck,
+    TagValidationReport,
     TextSource,
     select_shards,
 )
 from openknowledge_core.embedding_runs.ports import ArchetypeClassifier, RunStore, TagJobs
 from openknowledge_core.embedding_runs.service import (
+    DOCUMENT_LIMIT,
     JSON,
     MARKDOWN,
     PARQUET,
@@ -74,8 +84,10 @@ from openknowledge_core.embedding_runs.service import (
 )
 from openknowledge_core.embedding_runs.shards import batches
 from openknowledge_core.embedding_runs.tags import (
+    MAX_SUM_ERROR,
     ShardPairs,
     calibration,
+    check_decisions,
     check_origin,
     check_tags,
     decide,
@@ -84,14 +96,20 @@ from openknowledge_core.embedding_runs.tags import (
     tag_table,
     write_tags,
 )
-from openknowledge_core.ingestion.errors import ArchiveConflict
+from openknowledge_core.ingestion.errors import (
+    ArchiveConflict,
+    BatchRequestRejected,
+    IngestionError,
+)
 from openknowledge_core.ingestion.exports import retried
 from openknowledge_core.ingestion.models import CheckedStream, StoredObject
+from openknowledge_core.ingestion.service import read_small
 
 type OpenClassifier = Callable[[Path, int], AbstractAsyncContextManager[ArchetypeClassifier]]
 """A classifier from a downloaded, checked bundle directory and its token limit."""
 type TagStatus = Literal["done", "empty", "ready", "missing", "stale"]
 UPLOAD_CHUNK = 8 << 20
+log = logging.getLogger(__name__)
 
 
 def _binding(stored: StoredObject) -> ObjectBinding:
@@ -180,7 +198,13 @@ class TagDocuments:
         tags = await self._read(self.paths.tag_receipt(shard), TagReceipt)
         if tags is None:
             return TagState(shard, source, None, present)
-        if lock is not None and (
+        if lock is None:
+            raise RunRefused(
+                f"shard {shard} has tags, but {self.paths.lock} is missing, so nothing says which "
+                "image and model objects the run is locked to; restore that object or start a new "
+                "tag run"
+            )
+        if (
             tags.image_digest != lock.image_digest
             or tags.model_generations != lock.model_generations
         ):
@@ -215,6 +239,15 @@ def _listed(shards: Sequence[int]) -> str:
     return ", ".join(map(str, shards[:20])) + (" …" if len(shards) > 20 else "")
 
 
+@dataclass
+class _Claim:
+    """This command's ``submission.json``; kept if a job may exist that Batch did not confirm."""
+
+    path: ObjectPath
+    generation: int
+    keep: bool = False
+
+
 class TagSubmission:
     def __init__(
         self, store: RunStore, jobs: TagJobs, limits: JobLimits, clock: Callable[[], datetime]
@@ -229,7 +262,56 @@ class TagSubmission:
 
         The first job locks the image and every bundle file's generation in ``run.json``, once
         each file is there with its pinned size and sha256; tasks then read exactly those objects.
+
+        One command at a time: it holds ``submission.json``, created only if there is none, from
+        before it looks for active jobs until its own job is submitted. Two commands could
+        otherwise both find no active job and submit the same shards.
         """
+        claim = await self._claim(command)
+        try:
+            return await self._submit(command, claim)
+        finally:
+            if not claim.keep:
+                await self._release(claim)
+
+    async def _claim(self, command: TagShards) -> _Claim:
+        path = command.paths.claim
+        claim = TagClaim(
+            run=command.config.run,
+            config_sha256=command.config.sha256,
+            shards=command.shards,
+            claimed_at=self._clock(),
+        )
+        data = claim.model_dump_json(indent=2).encode()
+        stored = await self._store.create(path, data, content_type=JSON)
+        if stored is not None:
+            return _Claim(path, stored.ref.generation)
+        held = await self._store.stat(path)
+        if held is None:
+            raise RunRefused("another tag command of this run just ended; run tag again")
+        data = await read_small(self._store, held, DOCUMENT_LIMIT)
+        try:
+            other = TagClaim.model_validate_json(data or b"")
+            whose = (
+                f"another tag command of this run (--shards {other.shards}) has been submitting "
+                f"since {other.claimed_at.isoformat()}"
+            )
+        except ValidationError:
+            whose = f"another tag command of this run may be submitting, but {path} is damaged"
+        raise RunRefused(
+            f"{whose}; wait for it. If it stopped without finishing, make sure Batch lists no job "
+            f"of {claim.run} that it may have created, then delete its claim: "
+            f"gcloud storage rm {path}#{held.ref.generation}"
+        )
+
+    async def _release(self, claim: _Claim) -> None:
+        try:
+            await self._store.delete(claim.path, claim.generation)
+        except IngestionError as exc:
+            # The next tag refuses and says how to clear it; this one's outcome stands.
+            log.warning("could not delete %s: %s", claim.path, exc)
+
+    async def _submit(self, command: TagShards, claim: _Claim) -> TagResult:
         documents = TagDocuments(self._store, command)
         config = command.config
         plan = await documents.plan()
@@ -266,6 +348,8 @@ class TagSubmission:
         if todo:
             if lock is None:
                 await self._lock(command, image)
+            else:
+                await self._still_locked(command, lock)
             pilot = set(plan.pilot)
             job = TagJob(
                 run=config.run,
@@ -274,7 +358,13 @@ class TagSubmission:
                 image_digest=image,
                 phase="pilot" if all(shard in pilot for shard in todo) else "rest",
             )
-            name = await self._jobs.submit_tag(job)
+            claim.keep = True  # until Batch's answer says whether the job exists
+            try:
+                name = await self._jobs.submit_tag(job)
+            except BatchRequestRejected:  # a client error: only then is there surely no job
+                claim.keep = False
+                raise
+            claim.keep = False
         return TagResult(
             job=name,
             submitted=tuple(todo),
@@ -282,6 +372,24 @@ class TagSubmission:
             empty=sum(state.status == "empty" for state in states),
             worst_vm_hours=round(worst, 2),
         )
+
+    async def _still_locked(self, command: TagShards, lock: TagRunLock) -> None:
+        """Refuse if a task could not read a bundle file at the generation the run locked."""
+        gone: list[str] = []
+        for spec in command.config.classifiers:
+            for item in spec.files:
+                path = command.paths.model(spec.classifier_id, item.name)
+                locked = lock.model_generations.get(lock_key(spec, item.name))
+                stored = await self._store.stat(path)
+                if stored is None or stored.ref.generation != locked:
+                    now = "missing" if stored is None else f"now generation {stored.ref.generation}"
+                    gone.append(f"{path}#{locked} is {now}")
+        if gone:
+            raise RunRefused(
+                f"the tag run is locked to bundle files that are gone: {'; '.join(gone)}. "
+                "Every task would fail on its GPU VM; an upload gets a new generation, so this "
+                "needs a new tag run"
+            )
 
     @staticmethod
     def _image(lock: TagRunLock | None, command: TagShards) -> ImageDigest:
@@ -433,6 +541,7 @@ class ShardTagging:
             count = 0
             device, versions = "none", {}
             gpu: list[GpuStats] = []
+            calibrations: dict[InputKind, Calibration] = {}
             for spec in config.classifiers:
                 rows = [i for i, kind in enumerate(kinds) if kind == spec.input_kind]
                 if not rows:
@@ -441,6 +550,7 @@ class ShardTagging:
                 bundle = Path(scratch) / "model" / spec.classifier_id
                 await self._bundle(command, lock, spec, bundle)
                 chosen = calibration((bundle / "meta.json").read_bytes(), spec, config)
+                calibrations[spec.input_kind] = chosen
                 async with self._classifier(bundle, spec.max_tokens) as classifier:
                     loaded = time.monotonic()
                     device, versions = await classifier.device()
@@ -488,8 +598,10 @@ class ShardTagging:
             upload = partial(_create_file, self._store, paths.tags(command.shard), out)
             stored = await retried(upload, self._delays)
             if stored is None:
-                stored, check, created = await self._adopt(command, source, pairs, Path(scratch))
-        metrics = ShardMetrics(
+                stored, check, created = await self._adopt(
+                    command, source, pairs, calibrations, Path(scratch)
+                )
+        metrics = TagMetrics(
             attempt=self._attempt,
             device=device,
             versions=versions,
@@ -503,6 +615,7 @@ class ShardTagging:
             batches=count,
             by_text_source=by_source,
             gpu=merge_gpu(gpu),
+            host_memory_max_mib=_host_memory_max_mib(),
         )
         receipt = TagReceipt(
             run=config.run,
@@ -530,7 +643,9 @@ class ShardTagging:
             # A retry after a lost reply finds its own receipt, and an overlapping attempt one
             # that differs only in its timings, producer and times; anything else is kept as
             # it is.
-            found = await read_document(self._store, paths.tag_receipt(command.shard), TagReceipt)
+            path = paths.tag_receipt(command.shard)
+            read = partial(read_document, self._store, path, TagReceipt)
+            found = await retried(read, self._delays)
             other = None if found is None else found[0]
             if other is None or _invariant(other) != _invariant(receipt):
                 raise ArchiveConflict(
@@ -548,12 +663,18 @@ class ShardTagging:
         )
 
     async def _adopt(
-        self, command: TagShard, source: InputReceipt, pairs: ShardPairs, scratch: Path
+        self,
+        command: TagShard,
+        source: InputReceipt,
+        pairs: ShardPairs,
+        calibrations: Mapping[InputKind, Calibration],
+        scratch: Path,
     ) -> tuple[StoredObject, TagCheck, datetime]:
         """The tags object another attempt created, checked as this attempt checks its own.
 
         It must also come from this run and exactly this input: its metadata names the run,
-        config, input run and input object, and its rows are the input's papers in order.
+        config, input run and input object, and its rows are the input's papers in order. Both
+        decisions are recomputed from its probabilities.
         """
         path = command.paths.tags(command.shard)
         current = await retried(partial(self._store.stat, path), self._delays)
@@ -576,7 +697,10 @@ class ShardTagging:
                 check_tags, file, config, source.id_start, source.id_stop, pairs.counts(), created
             )
             problems += found
-        except (KeyError, ValueError, TypeError, OSError) as exc:  # unreadable: as if it failed
+            if not problems:
+                problems = await asyncio.to_thread(check_decisions, file, config, calibrations)
+        # Unreadable: as if it failed its check.
+        except (KeyError, ValueError, TypeError, OSError, pa.ArrowException) as exc:
             raise ShardInvalid(f"{path} is not a tags file of this run: {exc}{repair}") from None
         if problems:
             raise ShardInvalid(f"{path} fails its check: {'; '.join(problems[:5])}{repair}")
@@ -646,6 +770,11 @@ async def _create_file(store: RunStore, path: ObjectPath, file: Path) -> StoredO
 
     body = CheckedStream(size=size, chunks=chunks())
     return await store.create_from_stream(path, body, content_type=PARQUET)
+
+
+def _host_memory_max_mib() -> float:
+    """This process's peak resident memory so far; Linux counts it in KiB."""
+    return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
 
 
 def _created_at(file: Path) -> datetime:
@@ -798,6 +927,11 @@ def summarise_tags(
             },
         }
     per_paper = wall / papers if papers else None
+    memory = [
+        receipt.metrics.host_memory_max_mib
+        for receipt in receipts
+        if receipt.metrics.host_memory_max_mib is not None
+    ]
     return {
         "run": config.run,
         "config_sha256": config.sha256,
@@ -810,6 +944,11 @@ def summarise_tags(
         "wall_seconds": round(wall, 1),
         "load_seconds": round(sum(receipt.metrics.load_seconds for receipt in receipts), 1),
         "papers_per_second": round(papers / wall, 1) if wall else None,
+        "wall_seconds_max": max((r.metrics.wall_seconds for r in receipts), default=None),
+        "host_memory_max_mib": max(memory, default=None),
+        "gpu_memory_max_mib": max(
+            (r.metrics.gpu.memory_max_mib for r in receipts if r.metrics.gpu), default=None
+        ),
         "by_text_source": sources,
         "classifiers": classifiers,
         "attempts_after_preemption": sum(receipt.metrics.attempt for receipt in receipts),
@@ -838,6 +977,9 @@ def tag_markdown(name: str, summary: dict[str, object]) -> str:
         "wall_seconds",
         "load_seconds",
         "papers_per_second",
+        "wall_seconds_max",
+        "host_memory_max_mib",
+        "gpu_memory_max_mib",
         "attempts_after_preemption",
         "plan_papers",
         "projected_task_hours_for_plan",
@@ -865,6 +1007,53 @@ def tag_markdown(name: str, summary: dict[str, object]) -> str:
     return "\n".join(lines)
 
 
+def receipt_problems(config: TagRunConfig, state: TagState) -> list[str]:
+    """What a validation finds wrong with one shard, from its input and tag receipts alone."""
+    shard, done, source = f"shard {state.shard}", state.tags, state.input
+    if source is None:
+        return [f"{shard}: {state.status}, no current tags"]
+    problems: list[str] = []
+    if source.shard != state.shard:
+        problems.append(f"{shard}: its input receipt is shard {source.shard}'s")
+    if source.rows != source.empty_titles + sum(source.rows_by_text_source.values()):
+        problems.append(f"{shard}: input receipt rows disagree with its counts")
+    if state.status == "empty":
+        return problems
+    if state.status != "done" or done is None:
+        return [*problems, f"{shard}: {state.status}, no current tags"]
+    if done.shard != state.shard:
+        problems.append(f"{shard}: its tag receipt is shard {done.shard}'s")
+    if done.input_releases != source.releases:
+        problems.append(f"{shard}: input releases disagree")
+    if done.rows_by_text_source != source.rows_by_text_source:
+        problems.append(f"{shard}: rows by text source disagree")
+    if done.rows != sum(source.rows_by_text_source.values()):
+        problems.append(f"{shard}: {done.rows} rows, inputs say otherwise")
+    if done.corpus_release != config.corpus_release:
+        problems.append(f"{shard}: corpus release {done.corpus_release}")
+    kinds = {
+        "title_abstract": done.rows_by_text_source.get("s2_abstract", 0)
+        + done.rows_by_text_source.get("openalex_abstract", 0),
+        "title_only": done.rows_by_text_source.get("title_only", 0),
+    }
+    if done.check.probability_sum_error_max > MAX_SUM_ERROR:
+        worst = done.check.probability_sum_error_max
+        problems.append(f"{shard}: probabilities sum to 1 within {worst:.2e}")
+    unknown = set(done.check.classifiers) - {spec.classifier_id for spec in config.classifiers}
+    if unknown:
+        problems.append(f"{shard}: tagged by {', '.join(sorted(unknown))} too")
+    for spec in config.classifiers:
+        use = done.check.classifiers.get(spec.classifier_id)
+        if use is None or (use.weights_sha256, use.calibration_sha256) != (
+            spec.weights_sha256,
+            spec.calibration_sha256,
+        ):
+            problems.append(f"{shard}: {spec.classifier_id} differs")
+        if use is not None and use.rows != kinds[spec.input_kind]:
+            problems.append(f"{shard}: {spec.classifier_id} rows disagree")
+    return problems
+
+
 class TagValidation:
     def __init__(self, store: RunStore, clock: Callable[[], datetime]) -> None:
         self._store = store
@@ -879,61 +1068,40 @@ class TagValidation:
         selected = _selected(command.shards, plan)
         states = await documents.states(selected, lock)
         failures: list[str] = []
-        checks: list[dict[str, object]] = []
+        checks: list[TagValidationCheck] = []
         for state in states:
-            if state.status == "empty":
-                checks.append({"shard": state.shard, "status": "empty"})
+            problems = receipt_problems(config, state)
+            failures += problems
+            if state.status == "empty" and not problems:
+                checks.append(TagValidationCheck(shard=state.shard, status="empty"))
+            done = state.tags
+            if state.status != "done" or done is None:
                 continue
-            done, source = state.tags, state.input
-            if state.status != "done" or done is None or source is None:
-                failures.append(f"shard {state.shard}: {state.status}, no current tags")
-                continue
-            if done.rows_by_text_source != source.rows_by_text_source:
-                failures.append(f"shard {state.shard}: rows by text source disagree")
-            if done.rows != sum(source.rows_by_text_source.values()):
-                failures.append(f"shard {state.shard}: {done.rows} rows, inputs say otherwise")
-            if done.corpus_release != config.corpus_release:
-                failures.append(f"shard {state.shard}: corpus release {done.corpus_release}")
-            for spec in config.classifiers:
-                use = done.check.classifiers.get(spec.classifier_id)
-                if use is None or (use.weights_sha256, use.calibration_sha256) != (
-                    spec.weights_sha256,
-                    spec.calibration_sha256,
-                ):
-                    failures.append(f"shard {state.shard}: {spec.classifier_id} differs")
-            kinds = {
-                "title_abstract": done.rows_by_text_source.get("s2_abstract", 0)
-                + done.rows_by_text_source.get("openalex_abstract", 0),
-                "title_only": done.rows_by_text_source.get("title_only", 0),
-            }
-            for spec in config.classifiers:
-                use = done.check.classifiers.get(spec.classifier_id)
-                if use is not None and use.rows != kinds[spec.input_kind]:
-                    failures.append(f"shard {state.shard}: {spec.classifier_id} rows disagree")
             checks.append(
-                {
-                    "shard": state.shard,
-                    "status": "done",
-                    "tags_generation": done.tags.generation,
-                    "rows": done.rows,
-                    "unsure": sum(use.unsure for use in done.check.classifiers.values()),
-                    "non_research": done.check.non_research,
-                    "probability_sum_error_max": done.check.probability_sum_error_max,
-                }
+                TagValidationCheck(
+                    shard=state.shard,
+                    status="done",
+                    tags_generation=done.tags.generation,
+                    rows=done.rows,
+                    unsure=sum(use.unsure for use in done.check.classifiers.values()),
+                    non_research=done.check.non_research,
+                    probability_sum_error_max=done.check.probability_sum_error_max,
+                )
             )
         passed = not failures
-        report = {
-            "run": config.run,
-            "config_sha256": config.sha256,
-            "corpus_release": config.corpus_release,
-            "shards": list(selected),
-            "passed": passed,
-            "failures": failures,
-            "checks": checks,
-            "written_at": self._clock().isoformat(),
-        }
+        report = TagValidationReport(
+            run=config.run,
+            config_sha256=config.sha256,
+            corpus_release=config.corpus_release,
+            shards=selected,
+            passed=passed,
+            failures=tuple(failures),
+            checks=tuple(checks),
+            written_at=self._clock(),
+        )
         path = command.paths.report(f"validation-{command.name}.json")
-        await self._store.replace(path, json.dumps(report, indent=2).encode(), content_type=JSON)
+        data = report.model_dump_json(indent=2).encode()
+        await self._store.replace(path, data, content_type=JSON)
         return ValidateResult(
             report=path, shards=len(selected), passed=passed, failures=tuple(failures[:50])
         )
@@ -948,4 +1116,5 @@ __all__ = [
     "TagValidation",
     "lock_key",
     "merge_gpu",
+    "receipt_problems",
 ]

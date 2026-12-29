@@ -102,8 +102,18 @@ async def put_shard(
         completed_at=clock(),
     )
     await _write(store, paths.input_receipt(shard), source.model_dump_json())
-    if not papers:
-        return
+    if papers:
+        await put_vectors(store, paths, source, papers)
+
+
+async def put_vectors(
+    store: RunStore,
+    paths: RunPaths,
+    source: InputReceipt,
+    papers: Mapping[int, npt.NDArray[np.float32]],
+) -> None:
+    """The vectors of ``source``'s shard and their receipt."""
+    shard = source.shard
     with TemporaryDirectory() as scratch:
         file = Path(scratch) / "shard.parquet"
         write_shard(file, list(papers), np.stack(list(papers.values())))
@@ -129,7 +139,7 @@ async def put_shard(
         vectors=binding(await store.stat(paths.vectors(shard))),
         image_digest=IMAGE,
         rows=len(papers),
-        rows_by_text_source=counts,
+        rows_by_text_source=source.rows_by_text_source,
         check=VectorCheck(int8_cosine_min=1.0, norms={}),
         metrics=metrics,
         producer=PRODUCER,
