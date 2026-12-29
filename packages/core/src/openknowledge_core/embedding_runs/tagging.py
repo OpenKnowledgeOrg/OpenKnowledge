@@ -63,6 +63,8 @@ from openknowledge_core.embedding_runs.models import (
     TagReceipt,
     TagRunConfig,
     TagRunLock,
+    TagValidationCheck,
+    TagValidationReport,
     TextSource,
     select_shards,
 )
@@ -80,6 +82,7 @@ from openknowledge_core.embedding_runs.service import (
 )
 from openknowledge_core.embedding_runs.shards import batches
 from openknowledge_core.embedding_runs.tags import (
+    MAX_SUM_ERROR,
     ShardPairs,
     calibration,
     check_decisions,
@@ -193,7 +196,13 @@ class TagDocuments:
         tags = await self._read(self.paths.tag_receipt(shard), TagReceipt)
         if tags is None:
             return TagState(shard, source, None, present)
-        if lock is not None and (
+        if lock is None:
+            raise RunRefused(
+                f"shard {shard} has tags, but {self.paths.lock} is missing, so nothing says which "
+                "image and model objects the run is locked to; restore that object or start a new "
+                "tag run"
+            )
+        if (
             tags.image_digest != lock.image_digest
             or tags.model_generations != lock.model_generations
         ):
@@ -977,11 +986,21 @@ def tag_markdown(name: str, summary: dict[str, object]) -> str:
 def receipt_problems(config: TagRunConfig, state: TagState) -> list[str]:
     """What a validation finds wrong with one shard, from its input and tag receipts alone."""
     shard, done, source = f"shard {state.shard}", state.tags, state.input
-    if state.status == "empty":
-        return []
-    if state.status != "done" or done is None or source is None:
+    if source is None:
         return [f"{shard}: {state.status}, no current tags"]
     problems: list[str] = []
+    if source.shard != state.shard:
+        problems.append(f"{shard}: its input receipt is shard {source.shard}'s")
+    if source.rows != source.empty_titles + sum(source.rows_by_text_source.values()):
+        problems.append(f"{shard}: input receipt rows disagree with its counts")
+    if state.status == "empty":
+        return problems
+    if state.status != "done" or done is None:
+        return [*problems, f"{shard}: {state.status}, no current tags"]
+    if done.shard != state.shard:
+        problems.append(f"{shard}: its tag receipt is shard {done.shard}'s")
+    if done.input_releases != source.releases:
+        problems.append(f"{shard}: input releases disagree")
     if done.rows_by_text_source != source.rows_by_text_source:
         problems.append(f"{shard}: rows by text source disagree")
     if done.rows != sum(source.rows_by_text_source.values()):
@@ -993,6 +1012,12 @@ def receipt_problems(config: TagRunConfig, state: TagState) -> list[str]:
         + done.rows_by_text_source.get("openalex_abstract", 0),
         "title_only": done.rows_by_text_source.get("title_only", 0),
     }
+    if done.check.probability_sum_error_max > MAX_SUM_ERROR:
+        worst = done.check.probability_sum_error_max
+        problems.append(f"{shard}: probabilities sum to 1 within {worst:.2e}")
+    unknown = set(done.check.classifiers) - {spec.classifier_id for spec in config.classifiers}
+    if unknown:
+        problems.append(f"{shard}: tagged by {', '.join(sorted(unknown))} too")
     for spec in config.classifiers:
         use = done.check.classifiers.get(spec.classifier_id)
         if use is None or (use.weights_sha256, use.calibration_sha256) != (
@@ -1019,39 +1044,40 @@ class TagValidation:
         selected = _selected(command.shards, plan)
         states = await documents.states(selected, lock)
         failures: list[str] = []
-        checks: list[dict[str, object]] = []
+        checks: list[TagValidationCheck] = []
         for state in states:
             problems = receipt_problems(config, state)
             failures += problems
             if state.status == "empty" and not problems:
-                checks.append({"shard": state.shard, "status": "empty"})
+                checks.append(TagValidationCheck(shard=state.shard, status="empty"))
             done = state.tags
             if state.status != "done" or done is None:
                 continue
             checks.append(
-                {
-                    "shard": state.shard,
-                    "status": "done",
-                    "tags_generation": done.tags.generation,
-                    "rows": done.rows,
-                    "unsure": sum(use.unsure for use in done.check.classifiers.values()),
-                    "non_research": done.check.non_research,
-                    "probability_sum_error_max": done.check.probability_sum_error_max,
-                }
+                TagValidationCheck(
+                    shard=state.shard,
+                    status="done",
+                    tags_generation=done.tags.generation,
+                    rows=done.rows,
+                    unsure=sum(use.unsure for use in done.check.classifiers.values()),
+                    non_research=done.check.non_research,
+                    probability_sum_error_max=done.check.probability_sum_error_max,
+                )
             )
         passed = not failures
-        report = {
-            "run": config.run,
-            "config_sha256": config.sha256,
-            "corpus_release": config.corpus_release,
-            "shards": list(selected),
-            "passed": passed,
-            "failures": failures,
-            "checks": checks,
-            "written_at": self._clock().isoformat(),
-        }
+        report = TagValidationReport(
+            run=config.run,
+            config_sha256=config.sha256,
+            corpus_release=config.corpus_release,
+            shards=selected,
+            passed=passed,
+            failures=tuple(failures),
+            checks=tuple(checks),
+            written_at=self._clock(),
+        )
         path = command.paths.report(f"validation-{command.name}.json")
-        await self._store.replace(path, json.dumps(report, indent=2).encode(), content_type=JSON)
+        data = report.model_dump_json(indent=2).encode()
+        await self._store.replace(path, data, content_type=JSON)
         return ValidateResult(
             report=path, shards=len(selected), passed=passed, failures=tuple(failures[:50])
         )

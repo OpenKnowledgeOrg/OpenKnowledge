@@ -24,6 +24,7 @@ from openknowledge_core.embedding_runs import (
     JobSummary,
     ReportTags,
     RunRefused,
+    RunValidation,
     ShardInvalid,
     ShardTagging,
     TagJob,
@@ -32,11 +33,13 @@ from openknowledge_core.embedding_runs import (
     TagShards,
     TagSubmission,
     TagValidation,
+    ValidateRun,
     ValidateTags,
 )
 from openknowledge_core.embedding_runs.errors import EncoderUnavailable
 from openknowledge_core.embedding_runs.models import (
     Calibration,
+    InputReceipt,
     RunPaths,
     TagReceipt,
     TagRunLock,
@@ -62,6 +65,7 @@ from openknowledge_core.ingestion.errors import (
     StoreUnavailable,
 )
 from tests.fakes import tag_runs
+from tests.fakes.embedding_run import put_vectors, raw_vectors
 from tests.fakes.ports import PRODUCER, clock
 from tests.fakes.tag_runs import (
     BUCKET,
@@ -73,6 +77,7 @@ from tests.fakes.tag_runs import (
     RunStore,
     bundle_config,
     calibration_meta,
+    input_paths,
     upload_bundles,
     write_input_run,
 )
@@ -796,6 +801,23 @@ def _other_rows(receipt: dict[str, Any]) -> None:
     receipt["rows"] += 1
 
 
+def _another_shard(receipt: dict[str, Any]) -> None:
+    receipt["shard"] = 0
+
+
+def _other_input_releases(receipt: dict[str, Any]) -> None:
+    receipt["input_releases"]["papers"] = "2026-12-15"
+
+
+def _probabilities_off(receipt: dict[str, Any]) -> None:
+    receipt["check"]["probability_sum_error_max"] = 0.5
+
+
+def _an_unknown_classifier(receipt: dict[str, Any]) -> None:
+    uses = receipt["check"]["classifiers"]
+    uses["another_classifier"] = uses[TA_ID]
+
+
 @pytest.mark.parametrize(
     ("edit", "problem"),
     [
@@ -804,6 +826,10 @@ def _other_rows(receipt: dict[str, Any]) -> None:
         (_other_classifier_rows, f"{TA_ID} rows disagree"),
         (_other_sources, "rows by text source disagree"),
         (_other_rows, "shard 1 is done and changed"),
+        (_another_shard, "its tag receipt is shard 0's"),
+        (_other_input_releases, "input releases disagree"),
+        (_probabilities_off, "probabilities sum to 1 within 5.00e-01"),
+        (_an_unknown_classifier, "tagged by another_classifier too"),
     ],
 )
 async def test_cleanup_repeats_the_receipt_checks_before_it_deletes(
@@ -901,6 +927,119 @@ async def test_a_task_on_another_image_or_without_lock_refuses() -> None:
     await submission(store, jobs).tag(tag("1"))
     with pytest.raises(RunRefused, match="locked to"):
         await other.tag_shard(TagShard(bucket=BUCKET, run=TAG_RUN, shard=1))
+
+
+async def _both_runs_validated(monkeypatch: pytest.MonkeyPatch) -> RunStore:
+    """An embedding run and the one tag run that reads it, both finished and validated."""
+    monkeypatch.delitem(TAG_RUNS, ARCHETYPE_V05_R1.run)
+    store, jobs = RunStore(), Jobs()
+    await write_input_run(store, 3, (0, 1, 2), empty=(2,))
+    upload_bundles(store, TAG_RUN, BUNDLES)
+    await submission(store, jobs).tag(tag("all"))
+    await run_tasks(store, jobs.submitted[0])
+    inputs = input_paths()
+    for shard in (0, 1):
+        source = InputReceipt.model_validate_json(store.data(inputs.input_receipt(shard)))
+        ids = [int(row["corpusid"]) for row in read(store, shard).to_pylist()]
+        await put_vectors(store, inputs, source, dict(zip(ids, raw_vectors(len(ids)), strict=True)))
+    tagged = ValidateTags(bucket=BUCKET, run=TAG_RUN, shards="all", name="all")
+    assert (await TagValidation(store, clock).validate(tagged)).passed
+    embedded = ValidateRun(bucket=BUCKET, run=GRANITE_R2_V1.run, shards="all", name="all")
+    assert (await RunValidation(store, clock).validate(embedded)).passed
+    return store
+
+
+async def _inputs_left(store: RunStore) -> int:
+    return sum([await store.stat(input_paths().input(shard)) is not None for shard in range(3)])
+
+
+CLEANUP = CleanupInputs(bucket=BUCKET, run=GRANITE_R2_V1.run)
+
+
+async def test_cleanup_deletes_the_text_once_both_runs_are_validated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = await _both_runs_validated(monkeypatch)
+    before = set(store.objects)
+    assert await _inputs_left(store) == 3
+    assert (await InputCleanup(store).cleanup(CLEANUP)).deleted == 3
+    # The exported text goes, and nothing else.
+    assert before - set(store.objects) == {str(input_paths().input(shard)) for shard in range(3)}
+    # Both runs still validate from their receipts, and a second cleanup finds nothing to delete.
+    tagged = ValidateTags(bucket=BUCKET, run=TAG_RUN, shards="all", name="all")
+    assert (await TagValidation(store, clock).validate(tagged)).passed
+    assert (await InputCleanup(store).cleanup(CLEANUP)).deleted == 0
+
+
+async def test_cleanup_refuses_tags_whose_run_lock_is_gone(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = await _both_runs_validated(monkeypatch)
+    # Without run.json nothing holds the receipts to one image and one set of model objects.
+    receipt = json.loads(store.data(paths().tag_receipt(1)))
+    receipt["image_digest"] = "sha256:" + "c" * 64
+    store.put(paths().tag_receipt(1), json.dumps(receipt).encode())
+    store.remove(paths().lock)
+    with pytest.raises(RunRefused, match="has tags, but .*run.json is missing"):
+        await InputCleanup(store).cleanup(CLEANUP)
+    assert await _inputs_left(store) == 3
+    with pytest.raises(RunRefused, match="run.json is missing"):
+        await TagValidation(store, clock).validate(
+            ValidateTags(bucket=BUCKET, run=TAG_RUN, shards="1", name="t")
+        )
+
+
+def _become(data: bytes) -> Callable[[bytes], bytes]:
+    return lambda _: data
+
+
+def _cut_short(data: bytes) -> bytes:
+    return data[:-40]
+
+
+def _edited(**change: object) -> Callable[[bytes], bytes]:
+    return lambda data: json.dumps(json.loads(data) | change).encode()
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        _become(b"{"),
+        _become(b"[]"),
+        _become(b"\xff"),
+        _cut_short,
+        _edited(shards=None),
+        _edited(shards=[0, 1, "x"]),
+        _edited(checks=["shard 0"]),
+        _edited(checks=None),
+        _edited(passed="true"),
+        _edited(failures=["shard 1: ready"]),
+        _edited(checks=[]),
+    ],
+)
+async def test_cleanup_refuses_a_damaged_tag_validation(
+    monkeypatch: pytest.MonkeyPatch, damage: Callable[[bytes], bytes]
+) -> None:
+    store = await _both_runs_validated(monkeypatch)
+    path = paths().report("validation-all.json")
+    store.put(path, damage(store.data(path)))
+    with pytest.raises(RunRefused, match="missing, failed or damaged.*tag-validate"):
+        await InputCleanup(store).cleanup(CLEANUP)
+    assert await _inputs_left(store) == 3
+
+
+@pytest.mark.parametrize("shard", [1, 2])
+async def test_validation_holds_the_input_receipts_rows_to_its_counts(shard: int) -> None:
+    store, jobs = RunStore(), Jobs()
+    await write_input_run(store, 3, (0, 1, 2), empty=(2,))
+    upload_bundles(store, TAG_RUN, BUNDLES)
+    await submission(store, jobs).tag(tag("all"))
+    await run_tasks(store, jobs.submitted[0])
+    source = json.loads(store.data(input_paths().input_receipt(shard)))
+    source["rows"] += 7
+    store.put(input_paths().input_receipt(shard), json.dumps(source).encode())
+    found = await TagValidation(store, clock).validate(
+        ValidateTags(bucket=BUCKET, run=TAG_RUN, shards="all", name="t")
+    )
+    assert found.failures == (f"shard {shard}: input receipt rows disagree with its counts",)
 
 
 async def test_report_and_validation_from_receipts() -> None:
