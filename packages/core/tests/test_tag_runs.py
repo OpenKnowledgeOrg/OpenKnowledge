@@ -1145,6 +1145,15 @@ async def test_report_and_validation_from_receipts() -> None:
     assert summary["corpus_release"] == "ok-corpus-2026-12-08"
     assert summary["classifiers"][TITLE_ID]["papers"] == 4
     assert summary["classifiers"][TA_ID]["papers"] == 4
+    # What a pilot has to record before the full run: the largest task's memory and time.
+    receipts = [
+        TagReceipt.model_validate_json(store.data(paths().tag_receipt(shard))) for shard in (1, 2)
+    ]
+    memory = [receipt.metrics.host_memory_max_mib or 0 for receipt in receipts]
+    assert min(memory) > 10 and summary["host_memory_max_mib"] == max(memory)
+    assert summary["wall_seconds_max"] == max(r.metrics.wall_seconds for r in receipts)
+    assert summary["gpu_memory_max_mib"] is None
+    assert "- host_memory_max_mib: " in store.data(report.markdown_path).decode()
 
 
 def test_gpu_readings_of_two_classifiers_merge() -> None:

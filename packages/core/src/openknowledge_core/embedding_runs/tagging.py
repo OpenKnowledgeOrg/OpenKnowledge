@@ -18,6 +18,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import resource
 import time
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, aclosing
@@ -55,12 +56,12 @@ from openknowledge_core.embedding_runs.models import (
     InputKind,
     InputReceipt,
     ObjectBinding,
-    ShardMetrics,
     ShardPlan,
     SourceMetrics,
     TagCheck,
     TagClaim,
     TagJob,
+    TagMetrics,
     TagReceipt,
     TagRunConfig,
     TagRunLock,
@@ -600,7 +601,7 @@ class ShardTagging:
                 stored, check, created = await self._adopt(
                     command, source, pairs, calibrations, Path(scratch)
                 )
-        metrics = ShardMetrics(
+        metrics = TagMetrics(
             attempt=self._attempt,
             device=device,
             versions=versions,
@@ -614,6 +615,7 @@ class ShardTagging:
             batches=count,
             by_text_source=by_source,
             gpu=merge_gpu(gpu),
+            host_memory_max_mib=_host_memory_max_mib(),
         )
         receipt = TagReceipt(
             run=config.run,
@@ -770,6 +772,11 @@ async def _create_file(store: RunStore, path: ObjectPath, file: Path) -> StoredO
     return await store.create_from_stream(path, body, content_type=PARQUET)
 
 
+def _host_memory_max_mib() -> float:
+    """This process's peak resident memory so far; Linux counts it in KiB."""
+    return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
+
+
 def _created_at(file: Path) -> datetime:
     """The created time a tags file's metadata records, which its every row repeats."""
     metadata = pq.read_schema(file).metadata or {}  # pyright: ignore[reportUnknownMemberType]
@@ -920,6 +927,11 @@ def summarise_tags(
             },
         }
     per_paper = wall / papers if papers else None
+    memory = [
+        receipt.metrics.host_memory_max_mib
+        for receipt in receipts
+        if receipt.metrics.host_memory_max_mib is not None
+    ]
     return {
         "run": config.run,
         "config_sha256": config.sha256,
@@ -932,6 +944,11 @@ def summarise_tags(
         "wall_seconds": round(wall, 1),
         "load_seconds": round(sum(receipt.metrics.load_seconds for receipt in receipts), 1),
         "papers_per_second": round(papers / wall, 1) if wall else None,
+        "wall_seconds_max": max((r.metrics.wall_seconds for r in receipts), default=None),
+        "host_memory_max_mib": max(memory, default=None),
+        "gpu_memory_max_mib": max(
+            (r.metrics.gpu.memory_max_mib for r in receipts if r.metrics.gpu), default=None
+        ),
         "by_text_source": sources,
         "classifiers": classifiers,
         "attempts_after_preemption": sum(receipt.metrics.attempt for receipt in receipts),
@@ -960,6 +977,9 @@ def tag_markdown(name: str, summary: dict[str, object]) -> str:
         "wall_seconds",
         "load_seconds",
         "papers_per_second",
+        "wall_seconds_max",
+        "host_memory_max_mib",
+        "gpu_memory_max_mib",
         "attempts_after_preemption",
         "plan_papers",
         "projected_task_hours_for_plan",

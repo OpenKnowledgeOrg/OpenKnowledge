@@ -723,6 +723,11 @@ class TagCheck(BaseModel):
     """Papers decided non_research by argmax, which then carry no other tag."""
 
 
+class TagMetrics(ShardMetrics):
+    host_memory_max_mib: NonNegativeFloat | None = None
+    """The task process's peak resident memory, to hold against the task's memory limit."""
+
+
 class TagReceipt(TagDocument):
     """Written once, last, for a shard's tags; a shard without one counts as not done."""
 
@@ -739,7 +744,7 @@ class TagReceipt(TagDocument):
     rows: NonNegativeInt
     rows_by_text_source: dict[TextSource, NonNegativeInt]
     check: TagCheck
-    metrics: ShardMetrics
+    metrics: TagMetrics
     producer: Producer
     completed_at: AwareDatetime
 
