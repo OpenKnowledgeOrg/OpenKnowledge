@@ -30,6 +30,7 @@ from typing import Literal, cast
 
 import numpy as np
 import numpy.typing as npt
+import pyarrow as pa
 import pyarrow.parquet as pq
 from pydantic import ValidationError
 
@@ -640,7 +641,9 @@ class ShardTagging:
             # A retry after a lost reply finds its own receipt, and an overlapping attempt one
             # that differs only in its timings, producer and times; anything else is kept as
             # it is.
-            found = await read_document(self._store, paths.tag_receipt(command.shard), TagReceipt)
+            path = paths.tag_receipt(command.shard)
+            read = partial(read_document, self._store, path, TagReceipt)
+            found = await retried(read, self._delays)
             other = None if found is None else found[0]
             if other is None or _invariant(other) != _invariant(receipt):
                 raise ArchiveConflict(
@@ -694,7 +697,8 @@ class ShardTagging:
             problems += found
             if not problems:
                 problems = await asyncio.to_thread(check_decisions, file, config, calibrations)
-        except (KeyError, ValueError, TypeError, OSError) as exc:  # unreadable: as if it failed
+        # Unreadable: as if it failed its check.
+        except (KeyError, ValueError, TypeError, OSError, pa.ArrowException) as exc:
             raise ShardInvalid(f"{path} is not a tags file of this run: {exc}{repair}") from None
         if problems:
             raise ShardInvalid(f"{path} fails its check: {'; '.join(problems[:5])}{repair}")

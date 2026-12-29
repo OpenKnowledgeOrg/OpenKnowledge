@@ -35,6 +35,7 @@ from openknowledge_core.embedding_runs import (
     TagValidation,
     ValidateRun,
     ValidateTags,
+    tagging,
 )
 from openknowledge_core.embedding_runs.errors import EncoderUnavailable
 from openknowledge_core.embedding_runs.models import (
@@ -64,6 +65,7 @@ from openknowledge_core.ingestion.errors import (
     ObjectChanged,
     StoreUnavailable,
 )
+from openknowledge_core.ingestion.models import StoredObject
 from tests.fakes import tag_runs
 from tests.fakes.embedding_run import put_vectors, raw_vectors
 from tests.fakes.ports import PRODUCER, clock
@@ -183,14 +185,16 @@ def tag(
     )
 
 
-def worker(store: RunStore, image: str = IMAGE, attempt: int = 0) -> ShardTagging:
+def worker(
+    store: RunStore, image: str = IMAGE, attempt: int = 0, delays: Sequence[float] = ()
+) -> ShardTagging:
     return ShardTagging(
         store=store,
         classifier=open_classifier,
         producer=PRODUCER.model_copy(update={"image_digest": image}),
         clock=clock,
         attempt=attempt,
-        retry_delays=(),
+        retry_delays=delays,
     )
 
 
@@ -1042,6 +1046,85 @@ async def test_validation_holds_the_input_receipts_rows_to_its_counts(shard: int
     assert found.failures == (f"shard {shard}: input receipt rows disagree with its counts",)
 
 
+async def _with_a_leftover(change: Callable[[pa.Table], pa.Table]) -> tuple[RunStore, TagJob, int]:
+    """Shard 1 tagged but without its receipt, and its tags file changed."""
+    store, jobs = await ready(), Jobs()
+    await submission(store, jobs).tag(tag("1"))
+    await run_tasks(store, jobs.submitted[0])
+    sink = pa.BufferOutputStream()
+    pq.write_table(change(read(store, 1)), sink)  # pyright: ignore[reportUnknownMemberType]
+    store.remove(paths().tag_receipt(1))
+    return store, jobs.submitted[0], store.put(paths().tags(1), sink.getvalue().to_pybytes())
+
+
+@pytest.mark.parametrize("column", ["tags_argmax", "tags_tuned"])
+async def test_a_leftover_with_nulls_in_its_decisions_is_not_adopted(column: str) -> None:
+    def nulls(table: pa.Table) -> pa.Table:
+        rows = table.to_pylist()
+        rows[0][column] = [value or None for value in rows[0][column]]  # read as 0 if let through
+        return pa.Table.from_pylist(rows, schema=table.schema)
+
+    store, job, left = await _with_a_leftover(nulls)
+    with pytest.raises(ShardInvalid, match=f"holds nulls.*delete that generation .*#{left}"):
+        await run_tasks(store, job, attempt=1)
+    assert await store.stat(paths().tag_receipt(1)) is None
+
+
+@pytest.mark.parametrize("key", ["corpus_release", "classifiers", "model_revision", "unsure_rule"])
+async def test_a_leftover_with_other_metadata_is_not_adopted(key: str) -> None:
+    def edited(table: pa.Table) -> pa.Table:
+        metadata = dict(table.schema.metadata or {})
+        return table.replace_schema_metadata(metadata | {key.encode(): b"other"})
+
+    store, job, left = await _with_a_leftover(edited)
+    with pytest.raises(ShardInvalid, match=f"metadata {key} is 'other'.*#{left}"):
+        await run_tasks(store, job, attempt=1)
+    assert await store.stat(paths().tag_receipt(1)) is None
+
+
+async def test_a_leftover_pyarrow_cannot_read_is_named_with_its_repair(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unsupported(*_: object) -> list[str]:
+        raise pa.ArrowNotImplementedError("unsupported encoding")
+
+    store, job, left = await _with_a_leftover(lambda table: table)
+    monkeypatch.setattr(tagging, "check_origin", unsupported)
+    with pytest.raises(ShardInvalid, match=f"unsupported encoding.*delete that .*#{left}"):
+        await run_tasks(store, job, attempt=1)
+
+
+async def test_a_lost_reply_and_a_failed_read_still_find_the_own_receipt() -> None:
+    receipt = str(paths().tag_receipt(1))
+
+    class Flaky(RunStore):
+        lost_replies, failed_reads = 1, 1
+
+        async def create(
+            self, path: ObjectPath, data: bytes, *, content_type: str
+        ) -> StoredObject | None:
+            stored = await super().create(path, data, content_type=content_type)
+            if str(path) == receipt and self.lost_replies:
+                self.lost_replies = 0
+                raise StoreUnavailable("the reply was lost")
+            return stored
+
+        async def stat(self, path: ObjectPath) -> StoredObject | None:
+            if str(path) == receipt and not self.lost_replies and self.failed_reads:
+                self.failed_reads = 0
+                raise StoreUnavailable("HTTP 503")
+            return await super().stat(path)
+
+    store, jobs = Flaky(), Jobs()
+    await write_input_run(store, 10, (1,))
+    upload_bundles(store, TAG_RUN, BUNDLES)
+    await submission(store, jobs).tag(tag("1"))
+    result = await worker(store, delays=(0, 0)).tag_shard(
+        TagShard(bucket=BUCKET, run=TAG_RUN, shard=1)
+    )
+    assert (result.rows, result.skipped, store.failed_reads) == (4, False, 0)
+
+
 async def test_report_and_validation_from_receipts() -> None:
     store, jobs = await ready(exported=(1, 2, 3)), Jobs()
     await submission(store, jobs).tag(tag("1-2"))
@@ -1127,7 +1210,8 @@ def test_the_check_finds_broken_rules(tmp_path: Path) -> None:
     assert written() == []
     nan = replaced("confidence", [float("nan"), float("nan")])
     assert any("confidence is not finite" in problem for problem in written(nan))
-    assert any("n_tokens" in problem for problem in written(replaced("n_tokens", [600, 2])))
+    for tokens in ([600, 2], [3, 0]):  # above the limit; none, though every paper has a title
+        assert any("n_tokens" in problem for problem in written(replaced("n_tokens", [*tokens])))
     truncated = replaced("truncated", [True, False])
     assert any("truncated" in problem for problem in written(truncated))
 
