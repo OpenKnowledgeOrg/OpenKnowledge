@@ -32,6 +32,7 @@ from openknowledge_core.embedding_runs import (
     EmbedShard,
     EmbedShards,
     ExportInputs,
+    LoadVectors,
     PlanRun,
     ReportRun,
     ReportTags,
@@ -41,6 +42,7 @@ from openknowledge_core.embedding_runs import (
     ValidateTags,
     expand,
 )
+from openknowledge_core.embedding_runs.commands import MAX_DISK_SHARE
 from openknowledge_core.embeddings import (
     VECTOR_DIM,
     ConvertEmbeddings,
@@ -79,6 +81,7 @@ from openknowledge_pipelines.settings import (
     OpenAlexSettings,
     PipelineSettings,
     SearchSettings,
+    VectorLoadSettings,
     WatchdogSettings,
 )
 
@@ -677,8 +680,13 @@ def load_diff(from_release: str, release: str, dataset: str, bucket: str, prefix
 )
 @click.option("--bucket", required=True, help="Bucket holding the join's output.")
 @click.option("--prefix", required=True, help="Folder of the join that holds its success.json.")
-@click.option("--expect-mentions", type=click.IntRange(min=1), help="Refuse any other total.")
-def load_s2orc_contexts(bucket: str, prefix: str, expect_mentions: int | None) -> None:
+@click.option(
+    "--expect-mentions",
+    required=True,
+    type=click.IntRange(min=1),
+    help="Mentions the whole join brings; any other total is refused.",
+)
+def load_s2orc_contexts(bucket: str, prefix: str, expect_mentions: int) -> None:
     rules = {**OPTION_RULES, "prefix": "--prefix must be a folder with no empty, '.' or '..' part"}
     command = _command(
         LoadS2orcContexts, rules, bucket=bucket, prefix=prefix, expect_mentions=expect_mentions
@@ -1007,6 +1015,50 @@ def validate_run(run_id: str, bucket: str, shards: str, name: str) -> None:
             return await service.validate(command)
 
     _run(run)
+
+
+@embeddings.command(
+    "load-vectors",
+    help=(
+        "Load the selected shards' int8 vectors into ClickHouse for lookups by corpus ID. "
+        "Rerun it to resume."
+    ),
+)
+@_run_options
+@click.option("--shards", required=True, help=SHARDS_HELP)
+@click.option(
+    "--validation",
+    default="all",
+    show_default=True,
+    help="The name of a validation of every shard, which must have passed.",
+)
+@click.option(
+    "--max-disk-share",
+    type=click.FloatRange(0, MAX_DISK_SHARE, min_open=True),
+    default=MAX_DISK_SHARE,
+    show_default=True,
+    help="Refuse to fill ClickHouse's disk beyond this share.",
+)
+@click.option(
+    "--dry-run", is_flag=True, help="Report what would be loaded or refused; write nothing."
+)
+def load_vectors(run_id: str, bucket: str, dry_run: bool, **options: object) -> None:
+    command = _command(
+        LoadVectors, RUN_RULES, run=run_id, bucket=bucket, dry_run=dry_run, **options
+    )
+    settings = _settings(VectorLoadSettings)
+    # A full load takes hours and can wait half an hour for disk space; show that on stderr.
+    logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    logging.getLogger("openknowledge_core.embedding_runs").setLevel(logging.INFO)
+
+    async def run() -> BaseModel:
+        async with bootstrap.open_vector_load(settings, command.run) as service:
+            return await service.load(command)
+
+    if dry_run:
+        _run(run, admission_required=False)
+    else:
+        _run_load(run)
 
 
 @embeddings.command(

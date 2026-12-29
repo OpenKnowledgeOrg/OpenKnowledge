@@ -21,7 +21,7 @@ class CookieTooLarge(Exception):
     pass
 
 
-def _read(request: Request, name: str) -> str:
+def read_cookie(request: Request, name: str) -> str:
     """Return the one cookie of exactly this name.
 
     Starlette strips more characters around a name than browsers do, so it takes other names for
@@ -44,22 +44,26 @@ class Cookies:
         # The prefix makes browsers refuse a cookie planted by another subdomain or over HTTP.
         self.session = "__Host-ok_session" if secure else "ok_dev_session"
 
-    def _open[T: BaseModel](self, request: Request, name: str, model: type[T]) -> T | None:
+    def opened[T: BaseModel](self, request: Request, name: str, model: type[T]) -> T | None:
         try:
-            return model.model_validate(unseal_data(_read(request, name), self._key))
+            return model.model_validate(unseal_data(read_cookie(request, name), self._key))
         except (InvalidToken, ValueError):
             return None
 
     def grant(self, request: Request) -> Grant | None:
-        return self._open(request, self.session, Grant)
+        return self.opened(request, self.session, Grant)
 
     def attempt(self, request: Request) -> Attempt | None:
-        return self._open(request, LOGIN_COOKIE, Attempt)
+        return self.opened(request, LOGIN_COOKIE, Attempt)
+
+    def seal(self, response: Response, name: str, data: BaseModel, seconds: int) -> None:
+        value = seal_data(data.model_dump(mode="json"), self._key)
+        if len(name) + len(value) > _MAX_BYTES:
+            raise CookieTooLarge
+        self._set(response, name, value, seconds)
 
     def begin(self, response: Response, attempt: Attempt) -> None:
-        self._set(
-            response, LOGIN_COOKIE, seal_data(attempt.model_dump(), self._key), ATTEMPT_SECONDS
-        )
+        self.seal(response, LOGIN_COOKIE, attempt, ATTEMPT_SECONDS)
 
     def keep(self, request: Request, grant: Grant) -> None:
         """Send this session with the answer, whatever the answer will be."""

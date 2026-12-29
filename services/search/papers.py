@@ -157,9 +157,14 @@ def routes(config: Settings) -> APIRouter:
         *,
         detail: bool = False,
         fixes: dict[str, str] | None = None,
+        empty_retry: bool = False,
     ) -> tuple[Reply, SearchResponse]:
         interpretation, body = build_query(
-            query, detail=detail, fixes=fixes, authors=config.ok_cited_authors
+            query,
+            detail=detail,
+            fixes=fixes,
+            empty_retry=empty_retry,
+            authors=config.ok_cited_authors,
         )
         reply = await send(body, auth, deadline)
         try:
@@ -192,10 +197,15 @@ def routes(config: Settings) -> APIRouter:
                 and not page.meta.total
                 and not is_title(query.q)
             )
-            if not fixes and not nothing:
+            sorted_empty = (
+                query.sort != "relevance"
+                and not page.meta.total
+                and (nothing or page.meta.interpretation == "topic")
+            )
+            if not fixes and not nothing and not sorted_empty:
                 return first
             if not page.data:
-                return await ask(query, auth, deadline, fixes=fixes)
+                return await ask(query, auth, deadline, fixes=fixes, empty_retry=sorted_empty)
             try:
                 return await ask(query, auth, deadline - _FALLBACK_SECONDS, fixes=fixes)
             except Problem:

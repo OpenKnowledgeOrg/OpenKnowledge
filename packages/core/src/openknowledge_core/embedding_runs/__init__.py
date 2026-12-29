@@ -7,6 +7,8 @@ from openknowledge_core.embedding_runs.commands import (
     EmbedShard,
     EmbedShards,
     ExportInputs,
+    LoadVectors,
+    LoadVectorsResult,
     PlanRun,
     ReportRun,
     ReportTags,
@@ -15,7 +17,12 @@ from openknowledge_core.embedding_runs.commands import (
     ValidateRun,
     ValidateTags,
 )
-from openknowledge_core.embedding_runs.errors import EncoderUnavailable, RunRefused, ShardInvalid
+from openknowledge_core.embedding_runs.errors import (
+    EncoderUnavailable,
+    RunRefused,
+    ShardInvalid,
+    VectorStoreInvalid,
+)
 from openknowledge_core.embedding_runs.models import (
     ARCHETYPE_V05_R1,
     FAMILY,
@@ -23,6 +30,7 @@ from openknowledge_core.embedding_runs.models import (
     RUNS,
     TAG_RUNS,
     ClassifierSpec,
+    DiskSpace,
     EmbeddingBatch,
     EmbedJob,
     GpuStats,
@@ -39,8 +47,10 @@ from openknowledge_core.embedding_runs.models import (
 )
 from openknowledge_core.embedding_runs.ports import (
     ArchetypeClassifier,
+    ClickHouseVectorRows,
     EmbedJobs,
     InputSource,
+    PaperVectorTable,
     RunStore,
     ShardByteSource,
     ShardCache,
@@ -70,7 +80,9 @@ from openknowledge_core.embedding_runs.tagging import (
     TagSubmission,
     TagValidation,
 )
+from openknowledge_core.embedding_runs.vector_load import VectorLoad
 from openknowledge_core.embedding_runs.vector_store import (
+    ClickHouseVectorLookup,
     CompositeVectorStore,
     InMemoryVectorStore,
     mmr_select,
@@ -86,7 +98,10 @@ __all__ = [
     "ArchetypeClassifier",
     "ClassifierSpec",
     "CleanupInputs",
+    "ClickHouseVectorLookup",
+    "ClickHouseVectorRows",
     "CompositeVectorStore",
+    "DiskSpace",
     "EmbedJob",
     "EmbedJobs",
     "EmbedShard",
@@ -105,9 +120,12 @@ __all__ = [
     "JobLimits",
     "JobSummary",
     "LocalDirShardCache",
+    "LoadVectors",
+    "LoadVectorsResult",
     "LocalFileShardByteSource",
     "NullEmbeddingProvider",
     "PaperMetadataPayload",
+    "PaperVectorTable",
     "PlanRun",
     "ReportRun",
     "RunConfig",
@@ -136,9 +154,11 @@ __all__ = [
     "TagValidation",
     "ValidateTags",
     "VectorFilter",
+    "VectorLoad",
     "VectorLookup",
     "VectorSearch",
     "VectorStore",
+    "VectorStoreInvalid",
     "compact",
     "expand",
     "mmr_select",

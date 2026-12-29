@@ -26,6 +26,8 @@ from openknowledge_core.embedding_runs.models import (
 )
 
 Selector = Annotated[str, StringConstraints(min_length=1, max_length=4096)]
+MAX_DISK_SHARE = 0.8
+"""How full a load may make ClickHouse's disk, which other tables and their merges share."""
 ReportName = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")]
 
 
@@ -159,6 +161,16 @@ class TagShardResult(BaseModel):
     skipped: bool
 
 
+class LoadVectors(RunCommand):
+    """Load the selected shards' int8 vectors into the table that lookups read."""
+
+    shards: Selector
+    validation: ReportName = "all"
+    """A validation of every shard of the run, which must have passed."""
+    max_disk_share: float = Field(MAX_DISK_SHARE, gt=0, le=MAX_DISK_SHARE)
+    dry_run: bool = False
+
+
 class PlanResult(BaseModel):
     plan: ObjectPath
     shards: int
@@ -212,3 +224,19 @@ class ValidateResult(BaseModel):
 class CleanupResult(BaseModel):
     deleted: int
     kept_receipts: int
+
+
+class LoadVectorsResult(BaseModel):
+    dry_run: bool
+    selected: int
+    already_loaded: int
+    to_load: int
+    """Shards this load inserted, or would insert if it is a dry run."""
+    to_load_rows: int
+    missing: str
+    """Selected shards without current vectors, as ranges."""
+    disk_share_before: float
+    disk_share_at_most: float
+    """With the rows to load and the most their merges take meanwhile."""
+    refusals: tuple[str, ...]
+    """Why a real run would stop before its first insert."""

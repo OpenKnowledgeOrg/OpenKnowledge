@@ -2,15 +2,17 @@
 
 import asyncio
 import ssl
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager, suppress
 from secrets import compare_digest
 from typing import Annotated
 
+import anyio
 import httpx
 from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from pydantic import AfterValidator, BaseModel, HttpUrl, SecretStr, ValidationError
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect
 from starlette.types import Lifespan
@@ -20,6 +22,8 @@ from services.problem import Problem, RateLimited
 
 # Longest wait for a whole request body.
 BODY_SECONDS = 3
+# Default limit for an uncompressed upstream response body.
+DEFAULT_MAX_BYTES = 2 * 1024 * 1024
 
 
 def _origin(url: HttpUrl) -> HttpUrl:
@@ -65,7 +69,7 @@ def api(name: str, lifespan: Lifespan[FastAPI] | None = None) -> FastAPI:
     @app.exception_handler(HTTPException)
     async def error(request: Request, exc: Exception) -> Response:
         if isinstance(exc, Problem):
-            response = failure(request, exc.status, exc.code)
+            response = failure(request, exc.status, exc.code, connection=exc.connection)
             if exc.retry_after is not None:
                 response.headers["Retry-After"] = str(exc.retry_after)
             return response
@@ -85,6 +89,14 @@ async def read_json[T: BaseModel](request: Request, model: type[T], *, limit: in
         != "application/json"
     ):
         raise Problem(400, "invalid_parameter")
+    body = await read_body(request, limit=limit)
+    try:
+        return model.model_validate_json(body)
+    except ValidationError:
+        raise Problem(400, "invalid_parameter") from None
+
+
+async def read_body(request: Request, *, limit: int) -> bytearray:
     body = bytearray()
     try:
         async with asyncio.timeout(BODY_SECONDS):
@@ -92,13 +104,11 @@ async def read_json[T: BaseModel](request: Request, model: type[T], *, limit: in
                 if len(body) + len(chunk) > limit:
                     raise Problem(413, "payload_too_large")
                 body.extend(chunk)
-        return model.model_validate_json(body)
+        return body
     except ClientDisconnect:
         raise Problem(400, "client_disconnected") from None
     except TimeoutError:
         raise Problem(408, "request_timeout") from None
-    except ValidationError:
-        raise Problem(400, "invalid_parameter") from None
 
 
 @asynccontextmanager
@@ -126,6 +136,37 @@ async def connected(request: Request) -> AsyncGenerator[None]:
         raise Problem(400, "client_disconnected") from None
 
 
+async def run_blocking[**P, T](work: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+    """Run CPU-bound work off the event loop and wait for it even if cancelled.
+
+    Worker threads cannot be killed mid-flight, so waiting under a shielded cancel scope ensures
+    caller concurrency slots stay held until the thread actually exits.
+    """
+    running = asyncio.ensure_future(run_in_threadpool(work, *args, **kwargs))
+    try:
+        return await asyncio.shield(running)
+    except asyncio.CancelledError:
+        with anyio.CancelScope(shield=True):
+            while not running.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait([running])
+        if not running.cancelled():
+            running.exception()
+        raise
+
+
+def _retry_after(header: str | None) -> int:
+    value = (header or "").strip()
+    if value.isascii() and value.isdigit():
+        trimmed = value.lstrip("0")
+        if not trimmed:
+            return 1
+        if len(trimmed) > 4:
+            return 3600
+        return min(int(trimmed), 3600)
+    return 1
+
+
 async def fetch(
     request: httpx.Request,
     *,
@@ -133,8 +174,11 @@ async def fetch(
     internal: bool = False,
     auth: httpx.Auth | None = None,
     tls: ssl.SSLContext | None = None,
+    max_bytes: int = DEFAULT_MAX_BYTES,
 ) -> bytes:
     """One attempt with a wall-clock deadline and bounded, uncompressed input."""
+    if max_bytes < 1:
+        raise ValueError("max_bytes must be positive")
     try:
         async with (
             asyncio.timeout(seconds),
@@ -143,7 +187,7 @@ async def fetch(
             request.headers["Accept-Encoding"] = "identity"
             response = await client.send(request, stream=True, auth=auth)
             if internal and response.status_code == 429:
-                raise RateLimited()
+                raise RateLimited(_retry_after(response.headers.get("retry-after")))
             if internal and response.status_code in (400, 504):
                 code = {400: "invalid_identifier", 504: "upstream_timeout"}
                 raise Problem(response.status_code, code[response.status_code])
@@ -154,7 +198,7 @@ async def fetch(
                 raise Problem(503, "upstream_unavailable")
             content = bytearray()
             async for chunk in response.aiter_raw():
-                if len(content) + len(chunk) > 2 * 1024 * 1024:
+                if len(content) + len(chunk) > max_bytes:
                     raise Problem(503, "upstream_unavailable")
                 content.extend(chunk)
             return bytes(content)

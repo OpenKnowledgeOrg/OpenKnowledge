@@ -19,6 +19,7 @@ from openknowledge_core.embedding_runs.service import (
     RunDocuments,
     ShardState,
     bounded,
+    require_validated,
 )
 from openknowledge_core.embedding_runs.tagging import TagDocuments
 from openknowledge_core.ingestion.service import read_small
@@ -41,21 +42,12 @@ class InputCleanup:
         for tag_run in sorted(TAG_RUNS.values(), key=lambda config: config.run):
             if tag_run.input_run == command.run:
                 await self._tagged(command, tag_run, plan)
-        path = command.paths.report(f"validation-{command.validation}.json")
-        report = await self._report(path)
-        if not _covers(report, command.config.sha256, plan.shards):
-            raise RunRefused(
-                f"{path} is missing, failed or does not cover every shard; run "
-                f"okp embeddings validate --shards all --name {command.validation} first"
-            )
         lock = await documents.lock()
         image = None if lock is None else lock.image_digest
-        checked = _generations(report, "vectors_generation")
         states = await documents.states(range(plan.shards), image)
-        for state in states:
-            generation = None if state.vectors is None else state.vectors.vectors.generation
-            if state.status not in ("done", "empty") or checked.get(state.shard) != generation:
-                raise RunRefused(f"shard {state.shard} changed since {path}; validate again")
+        await require_validated(
+            self._store, command, command.validation, plan.shards, states, require_inputs=True
+        )
 
         async def delete(state: ShardState) -> bool:
             source = state.input

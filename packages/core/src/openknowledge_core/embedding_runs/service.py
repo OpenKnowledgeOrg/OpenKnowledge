@@ -52,7 +52,10 @@ from openknowledge_core.embedding_runs.models import (
     ShardPlan,
     SourceMetrics,
     TextSource,
+    ValidationCheck,
+    ValidationReport,
     VectorReceipt,
+    compact,
     pilot_shards,
     select_shards,
 )
@@ -138,6 +141,22 @@ async def bounded[T, R](
 
 def _binding(stored: StoredObject) -> ObjectBinding:
     return ObjectBinding(generation=stored.ref.generation, size=stored.size, crc32c=stored.crc32c)
+
+
+async def download(store: RunStore, path: ObjectPath, binding: ObjectBinding, file: Path) -> None:
+    """The object at its receipt's generation; a retry starts the file over.
+
+    ``open_read`` checks the CRC32C, so a damaged transfer never becomes a file of the right size.
+    """
+    stream = await store.open_read(ObjectRef(path=path, generation=binding.generation))
+    size = 0
+    with file.open("wb") as sink:
+        async with aclosing(stream.chunks) as chunks:
+            async for chunk in chunks:
+                size += len(chunk)
+                sink.write(chunk)
+    if size != binding.size:
+        raise ShardInvalid(f"{path} has {size} bytes, its receipt {binding.size}")
 
 
 def _same(stored: StoredObject | None, binding: ObjectBinding) -> bool:
@@ -514,7 +533,8 @@ class ShardEmbedding:
             raw = Path(scratch) / "input.parquet"
             out = Path(scratch) / "vectors.parquet"
             await retried(
-                partial(self._download, paths.input(command.shard), source, raw), self._delays
+                partial(download, self._store, paths.input(command.shard), source.input, raw),
+                self._delays,
             )
             text = await asyncio.to_thread(read_text, raw, config, source.id_start, source.id_stop)
             if text.counts() != source.rows_by_text_source or (
@@ -573,20 +593,6 @@ class ShardEmbedding:
             rows=table.num_rows,
             skipped=False,
         )
-
-    async def _download(self, path: ObjectPath, source: InputReceipt, file: Path) -> None:
-        """The input at its receipt's generation; a retry starts the file over."""
-        stream = await self._store.open_read(
-            ObjectRef(path=path, generation=source.input.generation)
-        )
-        size = 0
-        with file.open("wb") as sink:
-            async with aclosing(stream.chunks) as chunks:
-                async for chunk in chunks:
-                    size += len(chunk)
-                    sink.write(chunk)
-        if size != source.input.size:
-            raise ShardInvalid(f"{path} has {size} bytes, its receipt {source.input.size}")
 
 
 async def _encode(
@@ -797,44 +803,122 @@ class RunValidation:
         selected = select_shards(command.shards, plan.shards, plan.pilot)
         states = await documents.states(selected, None if lock is None else lock.image_digest)
         failures: list[str] = []
-        checks: list[dict[str, object]] = []
+        checks: list[ValidationCheck] = []
         for state in states:
+            problem = _receipt_problem(state)
+            if problem is not None:
+                failures.append(problem)
+                continue
+            source = state.input
+            assert source is not None
             if state.status == "empty":
-                checks.append({"shard": state.shard, "status": "empty"})
+                checks.append(
+                    ValidationCheck(
+                        shard=state.shard,
+                        status="empty",
+                        input_generation=source.input.generation,
+                    )
+                )
                 continue
-            done, source = state.vectors, state.input
-            if state.status != "done" or done is None or source is None:
-                failures.append(f"shard {state.shard}: {state.status}, no current vectors")
-                continue
-            if done.rows_by_text_source != source.rows_by_text_source:
-                failures.append(f"shard {state.shard}: rows by text source disagree")
-            if done.rows != sum(source.rows_by_text_source.values()):
-                failures.append(f"shard {state.shard}: {done.rows} rows, inputs say otherwise")
+            done = state.vectors
+            assert done is not None
             checks.append(
-                {
-                    "shard": state.shard,
-                    "status": "done",
-                    "vectors_generation": done.vectors.generation,
-                    "rows": done.rows,
-                    "int8_cosine_min": done.check.int8_cosine_min,
-                    "norms": done.check.norms,
-                }
+                ValidationCheck(
+                    shard=state.shard,
+                    status="done",
+                    input_generation=source.input.generation,
+                    vectors_generation=done.vectors.generation,
+                    rows=done.rows,
+                    int8_cosine_min=done.check.int8_cosine_min,
+                    norms=done.check.norms,
+                )
             )
         passed = not failures
-        report = {
-            "run": config.run,
-            "config_sha256": config.sha256,
-            "shards": list(selected),
-            "passed": passed,
-            "failures": failures,
-            "checks": checks,
-            "written_at": self._clock().isoformat(),
-        }
+        report = ValidationReport(
+            run=config.run,
+            config_sha256=config.sha256,
+            shards=tuple(selected),
+            passed=passed,
+            failures=tuple(failures),
+            checks=tuple(checks),
+            written_at=self._clock(),
+        )
         path = command.paths.report(f"validation-{command.name}.json")
-        await self._store.replace(path, json.dumps(report, indent=2).encode(), content_type=JSON)
+        data = report.model_dump_json(indent=2, exclude_unset=True).encode()
+        await self._store.replace(path, data, content_type=JSON)
         return ValidateResult(
             report=path, shards=len(selected), passed=passed, failures=tuple(failures[:50])
         )
+
+
+def _receipt_problem(state: ShardState) -> str | None:
+    source = state.input
+    if source is None:
+        return f"shard {state.shard}: {state.status}, no current vectors"
+    if source.rows != source.empty_titles + sum(source.rows_by_text_source.values()):
+        return f"shard {state.shard}: input receipt rows disagree with its counts"
+    if state.status == "empty":
+        return None
+    done = state.vectors
+    if state.status != "done" or done is None:
+        return f"shard {state.shard}: {state.status}, no current vectors"
+    if done.rows_by_text_source != source.rows_by_text_source:
+        return f"shard {state.shard}: rows by text source disagree"
+    if done.rows != sum(source.rows_by_text_source.values()):
+        return f"shard {state.shard}: {done.rows} rows, inputs say otherwise"
+    return None
+
+
+async def require_validated(
+    store: RunStore,
+    command: RunCommand,
+    name: str,
+    shards: int,
+    states: Sequence[ShardState],
+    *,
+    require_inputs: bool = False,
+) -> None:
+    """Refuse unless validation ``name`` passed for all ``shards`` and ``states`` are as it saw."""
+    path = command.paths.report(f"validation-{name}.json")
+    try:
+        found = await read_document(store, path, ValidationReport)
+    except ShardInvalid:  # damaged or edited, which another validation repairs
+        found = None
+    if found is None or not found[0].covers(command.config, shards):
+        raise RunRefused(
+            f"{path} is missing, failed or damaged, or does not cover every shard; run "
+            f"okp embeddings validate --shards all --name {name} first"
+        )
+    by_shard = {check.shard: check for check in found[0].checks}
+    if require_inputs and any(by_shard[state.shard].input_generation is None for state in states):
+        raise RunRefused(
+            f"{path} does not record input generations; run "
+            f"okp embeddings validate --shards all --name {name} again before cleanup"
+        )
+    changed = tuple(
+        state.shard for state in states if not _matches_check(state, by_shard[state.shard])
+    )
+    if changed:
+        raise RunRefused(f"shards {compact(changed)} changed since {path}; validate again")
+
+
+def _matches_check(state: ShardState, check: ValidationCheck) -> bool:
+    if _receipt_problem(state) is not None:
+        return False
+    expected = (check.status, check.vectors_generation, check.rows)
+    if _seen(state) != expected:
+        return False
+    if check.input_generation is not None:
+        if state.input is None or state.input.input.generation != check.input_generation:
+            return False
+    return True
+
+
+def _seen(state: ShardState) -> tuple[Status, int | None, int | None]:
+    """What a validation records of the shard, down to the rows its receipt claims."""
+    if state.vectors is None:
+        return state.status, None, None
+    return state.status, state.vectors.vectors.generation, state.vectors.rows
 
 
 __all__ = [
@@ -848,4 +932,6 @@ __all__ = [
     "ShardEmbedding",
     "ShardState",
     "bounded",
+    "download",
+    "require_validated",
 ]
