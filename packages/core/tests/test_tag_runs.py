@@ -4,6 +4,7 @@ from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import numpy.typing as npt
@@ -590,6 +591,58 @@ async def test_cleanup_of_the_input_run_waits_for_the_tag_runs_full_validation(
     # The tag run no longer holds the text back; the input run's own validation still does.
     with pytest.raises(RunRefused, match="okp embeddings validate --shards all"):
         await InputCleanup(store).cleanup(cleanup)
+
+
+def _another_release(receipt: dict[str, Any]) -> None:
+    receipt["corpus_release"] = "ok-corpus-2026-01-01"
+
+
+def _another_calibration(receipt: dict[str, Any]) -> None:
+    receipt["check"]["classifiers"][TITLE_ID]["calibration_sha256"] = "f" * 64
+
+
+def _other_classifier_rows(receipt: dict[str, Any]) -> None:
+    receipt["check"]["classifiers"][TA_ID]["rows"] += 1
+
+
+def _other_sources(receipt: dict[str, Any]) -> None:
+    receipt["rows_by_text_source"]["s2_abstract"] -= 1
+    receipt["rows_by_text_source"]["title_only"] += 1
+
+
+def _other_rows(receipt: dict[str, Any]) -> None:
+    receipt["rows"] += 1
+
+
+@pytest.mark.parametrize(
+    ("edit", "problem"),
+    [
+        (_another_release, "corpus release ok-corpus-2026-01-01"),
+        (_another_calibration, f"{TITLE_ID} differs"),
+        (_other_classifier_rows, f"{TA_ID} rows disagree"),
+        (_other_sources, "rows by text source disagree"),
+        (_other_rows, "shard 1 is done and changed"),
+    ],
+)
+async def test_cleanup_repeats_the_receipt_checks_before_it_deletes(
+    monkeypatch: pytest.MonkeyPatch, edit: Callable[[dict[str, Any]], None], problem: str
+) -> None:
+    monkeypatch.delitem(TAG_RUNS, ARCHETYPE_V05_R1.run)
+    store, jobs = RunStore(), Jobs()
+    await write_input_run(store, 3, (0, 1, 2), empty=(2,))
+    upload_bundles(store, TAG_RUN, BUNDLES)
+    await submission(store, jobs).tag(tag("all"))
+    await run_tasks(store, jobs.submitted[0])
+    command = ValidateTags(bucket=BUCKET, run=TAG_RUN, shards="all", name="all")
+    assert (await TagValidation(store, clock).validate(command)).passed
+    # The receipt is edited after the validation; it still names the same input and tags object.
+    receipt = json.loads(store.data(paths().tag_receipt(1)))
+    edit(receipt)
+    store.put(paths().tag_receipt(1), json.dumps(receipt).encode())
+    cleanup = CleanupInputs(bucket=BUCKET, run=GRANITE_R2_V1.run)
+    with pytest.raises(RunRefused, match=f"{problem}.*tag-validate --run {TAG_RUN}"):
+        await InputCleanup(store).cleanup(cleanup)
+    assert not (await TagValidation(store, clock).validate(command)).passed
 
 
 async def test_a_task_refuses_a_bundle_file_that_changed() -> None:

@@ -865,6 +865,37 @@ def tag_markdown(name: str, summary: dict[str, object]) -> str:
     return "\n".join(lines)
 
 
+def receipt_problems(config: TagRunConfig, state: TagState) -> list[str]:
+    """What a validation finds wrong with one shard, from its input and tag receipts alone."""
+    shard, done, source = f"shard {state.shard}", state.tags, state.input
+    if state.status == "empty":
+        return []
+    if state.status != "done" or done is None or source is None:
+        return [f"{shard}: {state.status}, no current tags"]
+    problems: list[str] = []
+    if done.rows_by_text_source != source.rows_by_text_source:
+        problems.append(f"{shard}: rows by text source disagree")
+    if done.rows != sum(source.rows_by_text_source.values()):
+        problems.append(f"{shard}: {done.rows} rows, inputs say otherwise")
+    if done.corpus_release != config.corpus_release:
+        problems.append(f"{shard}: corpus release {done.corpus_release}")
+    kinds = {
+        "title_abstract": done.rows_by_text_source.get("s2_abstract", 0)
+        + done.rows_by_text_source.get("openalex_abstract", 0),
+        "title_only": done.rows_by_text_source.get("title_only", 0),
+    }
+    for spec in config.classifiers:
+        use = done.check.classifiers.get(spec.classifier_id)
+        if use is None or (use.weights_sha256, use.calibration_sha256) != (
+            spec.weights_sha256,
+            spec.calibration_sha256,
+        ):
+            problems.append(f"{shard}: {spec.classifier_id} differs")
+        if use is not None and use.rows != kinds[spec.input_kind]:
+            problems.append(f"{shard}: {spec.classifier_id} rows disagree")
+    return problems
+
+
 class TagValidation:
     def __init__(self, store: RunStore, clock: Callable[[], datetime]) -> None:
         self._store = store
@@ -881,35 +912,13 @@ class TagValidation:
         failures: list[str] = []
         checks: list[dict[str, object]] = []
         for state in states:
-            if state.status == "empty":
+            problems = receipt_problems(config, state)
+            failures += problems
+            if state.status == "empty" and not problems:
                 checks.append({"shard": state.shard, "status": "empty"})
+            done = state.tags
+            if state.status != "done" or done is None:
                 continue
-            done, source = state.tags, state.input
-            if state.status != "done" or done is None or source is None:
-                failures.append(f"shard {state.shard}: {state.status}, no current tags")
-                continue
-            if done.rows_by_text_source != source.rows_by_text_source:
-                failures.append(f"shard {state.shard}: rows by text source disagree")
-            if done.rows != sum(source.rows_by_text_source.values()):
-                failures.append(f"shard {state.shard}: {done.rows} rows, inputs say otherwise")
-            if done.corpus_release != config.corpus_release:
-                failures.append(f"shard {state.shard}: corpus release {done.corpus_release}")
-            for spec in config.classifiers:
-                use = done.check.classifiers.get(spec.classifier_id)
-                if use is None or (use.weights_sha256, use.calibration_sha256) != (
-                    spec.weights_sha256,
-                    spec.calibration_sha256,
-                ):
-                    failures.append(f"shard {state.shard}: {spec.classifier_id} differs")
-            kinds = {
-                "title_abstract": done.rows_by_text_source.get("s2_abstract", 0)
-                + done.rows_by_text_source.get("openalex_abstract", 0),
-                "title_only": done.rows_by_text_source.get("title_only", 0),
-            }
-            for spec in config.classifiers:
-                use = done.check.classifiers.get(spec.classifier_id)
-                if use is not None and use.rows != kinds[spec.input_kind]:
-                    failures.append(f"shard {state.shard}: {spec.classifier_id} rows disagree")
             checks.append(
                 {
                     "shard": state.shard,
@@ -948,4 +957,5 @@ __all__ = [
     "TagValidation",
     "lock_key",
     "merge_gpu",
+    "receipt_problems",
 ]

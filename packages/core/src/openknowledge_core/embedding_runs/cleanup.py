@@ -21,7 +21,7 @@ from openknowledge_core.embedding_runs.service import (
     bounded,
     require_validated,
 )
-from openknowledge_core.embedding_runs.tagging import TagDocuments
+from openknowledge_core.embedding_runs.tagging import TagDocuments, receipt_problems
 from openknowledge_core.ingestion.service import read_small
 
 
@@ -61,7 +61,11 @@ class InputCleanup:
         return CleanupResult(deleted=deleted, kept_receipts=plan.shards)
 
     async def _tagged(self, command: CleanupInputs, tag_run: TagRunConfig, plan: ShardPlan) -> None:
-        """Refuse unless the tag run's full validation passed and its shards are unchanged."""
+        """Refuse unless the tag run's full validation passed and would still pass unchanged.
+
+        Every shard's receipts go through that validation's own checks again, and its status,
+        tags object and rows must be those the report recorded.
+        """
         tags = TagDocuments(self._store, TagCommand(bucket=command.bucket, run=tag_run.run))
         path = tags.paths.report(f"validation-{command.validation}.json")
         report = await self._report(path)
@@ -71,15 +75,23 @@ class InputCleanup:
                 f"failed or does not cover every shard; run okp embeddings tag-validate "
                 f"--run {tag_run.run} --shards all --name {command.validation} first"
             )
-        checked = _generations(report, "tags_generation")
+        checked = _recorded(report)
+        again = f"run okp embeddings tag-validate --run {tag_run.run} --shards all --name "
+        again += f"{command.validation} again"
         lock = await tags.lock()
         for state in await tags.states(range(plan.shards), lock):
-            generation = None if state.tags is None else state.tags.tags.generation
-            if state.status not in ("done", "empty") or checked.get(state.shard) != generation:
+            done = state.tags
+            seen = (state.status, done and done.tags.generation, done and done.rows)
+            if checked.get(state.shard) != seen:
                 raise RunRefused(
                     f"tag run {tag_run.run}'s shard {state.shard} is {state.status} and changed "
-                    f"since {path}; run okp embeddings tag-validate --run {tag_run.run} "
-                    f"--shards all --name {command.validation} again"
+                    f"since {path}; {again}"
+                )
+            problems = receipt_problems(tag_run, state)
+            if problems:
+                raise RunRefused(
+                    f"tag run {tag_run.run}'s receipts no longer pass the checks of {path}: "
+                    f"{'; '.join(problems)}; {again}"
                 )
 
     async def _report(self, path: ObjectPath) -> dict[str, object]:
@@ -97,10 +109,14 @@ def _covers(report: dict[str, object], config_sha256: str, shards: int) -> bool:
     )
 
 
-def _generations(report: dict[str, object], key: str) -> dict[int, object]:
-    """Each shard's object generation as a validation report recorded it; None if empty."""
+def _recorded(report: dict[str, object]) -> dict[int, tuple[object, object, object]]:
+    """Each shard's status, tags generation and rows in a tag validation report."""
     return {
-        cast(int, check["shard"]): check.get(key)
+        cast(int, check["shard"]): (
+            check.get("status"),
+            check.get("tags_generation"),
+            check.get("rows"),
+        )
         for check in cast(list[dict[str, object]], report.get("checks", []))
     }
 
