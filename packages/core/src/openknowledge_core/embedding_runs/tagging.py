@@ -56,12 +56,14 @@ from openknowledge_core.embedding_runs.models import (
     InputKind,
     InputReceipt,
     ObjectBinding,
+    RunPaths,
     ShardPlan,
     SourceMetrics,
     TagCheck,
     TagClaim,
     TagJob,
     TagMetrics,
+    TagReader,
     TagReceipt,
     TagRunConfig,
     TagRunLock,
@@ -109,6 +111,8 @@ type OpenClassifier = Callable[[Path, int], AbstractAsyncContextManager[Archetyp
 """A classifier from a downloaded, checked bundle directory and its token limit."""
 type TagStatus = Literal["done", "empty", "ready", "missing", "stale"]
 UPLOAD_CHUNK = 8 << 20
+READER_SLOTS = 32
+"""Tag runs that can read one embedding run's text."""
 log = logging.getLogger(__name__)
 
 
@@ -227,6 +231,39 @@ class TagDocuments:
         )
 
 
+async def tag_readers(store: RunStore, inputs: RunPaths) -> list[tuple[TagReader, StoredObject]]:
+    """The tag runs registered as reading the embedding run's text, and each one's object.
+
+    The accounts may read under ``embeddings/`` by name but not list it, so every slot is read.
+    """
+
+    async def read(slot: int) -> tuple[TagReader, StoredObject] | None:
+        return await read_document(store, inputs.reader(slot), TagReader)
+
+    return [found for found in await bounded(range(READER_SLOTS), read) if found is not None]
+
+
+async def register_reader(store: RunStore, command: TagCommand, now: datetime) -> None:
+    """Name the tag run under its input run, once, so that no image's cleanup overlooks it."""
+    config, inputs = command.config, command.inputs.paths
+    if any(reader.run == config.run for reader, _ in await tag_readers(store, inputs)):
+        return
+    data = (
+        TagReader(
+            run=config.run,
+            config_sha256=config.sha256,
+            input_run=config.input_run,
+            registered_at=now,
+        )
+        .model_dump_json(indent=2)
+        .encode()
+    )
+    for slot in range(READER_SLOTS):  # created only if free, so no other run's entry is lost
+        if await store.create(inputs.reader(slot), data, content_type=JSON) is not None:
+            return
+    raise RunRefused(f"all {READER_SLOTS} slots at {inputs.reader(0)} and after it are taken")
+
+
 def _selected(selector: str, plan: ShardPlan) -> tuple[int, ...]:
     """The shards ``--shards`` names in the input run's plan, refused like any other input."""
     try:
@@ -321,6 +358,8 @@ class TagSubmission:
             raise RunRefused(f"{', '.join(active)} of this tag run is still active; wait for it")
         lock = await documents.lock()
         image = self._image(lock, command)
+        # Before the inputs are looked up: a cleanup from now on sees that this run reads them.
+        await register_reader(self._store, command, self._clock())
         states = await documents.states(selected, lock)
         stale = [state.shard for state in states if state.status == "stale"]
         if stale:
@@ -1066,6 +1105,7 @@ class TagValidation:
         plan = await documents.plan()
         lock = await documents.lock()
         selected = _selected(command.shards, plan)
+        await register_reader(self._store, command, self._clock())  # for a run tagged before this
         states = await documents.states(selected, lock)
         failures: list[str] = []
         checks: list[TagValidationCheck] = []

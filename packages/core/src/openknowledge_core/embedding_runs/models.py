@@ -155,6 +155,10 @@ class RunPaths(BaseModel):
         """Held by a tag run's one submission in progress."""
         return self._at("submission.json")
 
+    def reader(self, slot: int) -> ObjectPath:
+        """Names a tag run that reads this embedding run's exported text."""
+        return self._at("readers", f"{slot:02d}.json")
+
     def input(self, shard: int) -> ObjectPath:
         return self._at("inputs", f"{shard_name(shard)}.parquet")
 
@@ -693,6 +697,13 @@ class TagClaim(TagDocument):
     claim_id: UUID = Field(default_factory=uuid4)
     shards: str
     claimed_at: AwareDatetime
+
+
+class TagReader(TagDocument):
+    """Kept under the embedding run whose text ``run`` reads, for a cleanup by another image."""
+
+    input_run: RunId
+    registered_at: AwareDatetime
 
 
 class ClassifierUse(BaseModel):
