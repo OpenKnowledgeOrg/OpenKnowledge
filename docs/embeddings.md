@@ -124,6 +124,16 @@ Its sha256 is in every document the run writes, and a changed config needs a new
   passed, or any of its shards is no longer as that validation found it (`done` with the same tags
   object and rows, or `empty`). It repeats that validation's receipt checks on every shard before
   it deletes anything: `export` skips finished shards, so deleted text would not come back.
+  - **While it runs:** it checks each shard's tags once more right before it deletes that shard's
+    text. If they changed, it keeps the text, stops and names the shard. Only a change in the
+    moment between that check and the delete goes unseen, so change nothing under a tag run
+    during a cleanup.
+  - **Tag runs this image does not know:** each tag run is named in
+    `embeddings/<input run>/readers/NN.json`, written once by its first `tag`, or by `tag-validate`
+    for a run tagged before these entries existed. The cleanup refuses if an entry names a run that
+    is not in this image's code, as in an older image or after the run was removed. Run it from an
+    image that knows the run or, if nothing needs that run any more, delete the entry with the
+    command it prints. Images from before these entries do not look for them.
 
 ## Output: `ok-emb-v1`
 

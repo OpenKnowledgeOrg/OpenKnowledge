@@ -999,6 +999,83 @@ def _cut_short(data: bytes) -> bytes:
     return data[:-40]
 
 
+@pytest.mark.parametrize("change", ["receipt removed", "tags removed", "tags replaced"])
+async def test_cleanup_keeps_the_text_of_a_shard_whose_tags_change_while_it_runs(
+    monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    store = await _both_runs_validated(monkeypatch)
+    embedding_report = str(input_paths().report("validation-all.json"))
+    stat = store.stat
+
+    async def stat_and_change(path: ObjectPath) -> StoredObject | None:
+        # The embedding run's validation is read last, after every shard's tags were checked.
+        if str(path) == embedding_report:
+            if change == "receipt removed":
+                store.remove(paths().tag_receipt(1))
+            elif change == "tags removed":
+                store.remove(paths().tags(1))
+            else:
+                store.put(paths().tags(1), store.data(paths().tags(1)))
+        return await stat(path)
+
+    monkeypatch.setattr(store, "stat", stat_and_change)
+    with pytest.raises(RunRefused, match="shard 1 is (ready|stale) and changed.*text is kept"):
+        await InputCleanup(store).cleanup(CLEANUP)
+    assert await stat(input_paths().input(1)) is not None
+
+
+async def test_cleanup_refuses_a_tag_run_this_image_does_not_know(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = await _both_runs_validated(monkeypatch)
+    # An image from before the tag run, or from after it left the registry.
+    config = TAG_RUNS[TAG_RUN]
+    monkeypatch.delitem(TAG_RUNS, TAG_RUN)
+    with pytest.raises(RunRefused, match=f"tag run {TAG_RUN} reads this run's text.*rm .*00.json#"):
+        await InputCleanup(store).cleanup(CLEANUP)
+    assert await _inputs_left(store) == 3
+    # An image that knows it checks it instead.
+    monkeypatch.setitem(TAG_RUNS, TAG_RUN, config)
+    assert (await InputCleanup(store).cleanup(CLEANUP)).deleted == 3
+
+
+async def test_cleanup_goes_on_once_an_abandoned_tag_runs_entry_is_deleted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = await _both_runs_validated(monkeypatch)
+    monkeypatch.delitem(TAG_RUNS, TAG_RUN)
+    entry = input_paths().reader(0)
+    assert await store.delete(entry, store.generation(entry))
+    assert (await InputCleanup(store).cleanup(CLEANUP)).deleted == 3
+
+
+async def test_every_tag_run_is_registered_once_under_its_input_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    other = "archetype-other"
+    monkeypatch.setitem(TAG_RUNS, other, bundle_config(TA, TITLE, other))
+    store, jobs = await ready(), Jobs()
+    for shards in ("1", "2"):
+        await submission(store, jobs).tag(tag(shards))
+        await run_tasks(store, jobs.submitted[-1])
+    # A run tagged before entries existed gets its own from its next validation.
+    await TagValidation(store, clock).validate(
+        ValidateTags(bucket=BUCKET, run=other, shards="1", name="t")
+    )
+    found = [reader for reader, _ in await tagging.tag_readers(store, input_paths())]
+    assert [(reader.run, reader.input_run) for reader in found] == [
+        (TAG_RUN, GRANITE_R2_V1.run),
+        (other, GRANITE_R2_V1.run),
+    ]
+    # A free slot in between hides no entry, and a damaged entry stops a cleanup.
+    store.remove(input_paths().reader(0))
+    found = [reader.run for reader, _ in await tagging.tag_readers(store, input_paths())]
+    assert found == [other]
+    store.put(input_paths().reader(5), b"{")
+    with pytest.raises(ShardInvalid, match="05.json is not a valid TagReader"):
+        await tagging.tag_readers(store, input_paths())
+
+
 def _edited(**change: object) -> Callable[[bytes], bytes]:
     return lambda data: json.dumps(json.loads(data) | change).encode()
 
