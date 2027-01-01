@@ -122,6 +122,8 @@ async def submit_vector_generation(
             collection=plan.collection,
             contract=contract.to_dict(),
             papers_uuid=plan.papers_uuid,
+            papers_release=plan.papers_release,
+            papers_block=plan.papers_block,
             vector_manifest=state.vector_manifest,
             vector_manifest_sha256=plan.vector_manifest_sha256,
             metadata_prefix=meta_prefix,
@@ -302,6 +304,8 @@ async def reconcile_vector_generation(
         or pinned_manifest != start.manifest
         or gen_manifest.vector_manifest_sha256 != plan.vector_manifest_sha256
         or gen_manifest.papers_uuid != plan.papers_uuid
+        or gen_manifest.papers_release != plan.papers_release
+        or gen_manifest.papers_block != plan.papers_block
     ):
         raise VectorRejected("GCS manifest differs from started generation")
     derived_expected = 0
@@ -369,5 +373,7 @@ async def _verify_source(progress: VectorIndexedProgress, plan: VectorGeneration
     state = await progress.state(plan.embedding_run)
     if state.papers_uuid != plan.papers_uuid or state.run_config_sha256 != plan.run_config_sha256:
         raise VectorRejected("papers table UUID or embedding configuration changed during indexing")
+    if state.papers_release != plan.papers_release or state.papers_block != plan.papers_block:
+        raise VectorRejected("papers release or block changed during indexing")
     if manifest_digest(state.vector_manifest) != plan.vector_manifest_sha256:
         raise VectorRejected("paper_vectors manifest drifted during vector indexing")

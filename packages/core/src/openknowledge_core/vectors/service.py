@@ -6,7 +6,6 @@ from collections.abc import Sequence
 from contextlib import aclosing
 from datetime import UTC, datetime
 from typing import Any, cast
-from uuid import UUID
 
 import numpy as np
 import numpy.typing as npt
@@ -30,6 +29,7 @@ from openknowledge_core.vectors.models import (
     ABSTRACT_TEXT_SOURCES,
     CollectionName,
     GenerationInspection,
+    VectorGenerationManifest,
     VectorPoint,
     VectorRow,
     VectorShardReceipt,
@@ -99,9 +99,9 @@ def row_to_point(
 
 
 def _parse_metadata_parquet(
-    raw_bytes: bytes, *, expected_papers_uuid: UUID, shard: int, width: int
+    raw_bytes: bytes, *, expected: VectorGenerationManifest, shard: int, width: int
 ) -> dict[int, dict[str, Any]]:
-    """Verify the metadata shard’s source UUID and corpus ID bounds."""
+    """Verify the metadata shard’s source identity and corpus ID bounds."""
     try:
         table = pq.read_table(pa.BufferReader(raw_bytes))  # pyright: ignore[reportUnknownMemberType]
     except (OSError, ValueError, pa.ArrowException) as exc:
@@ -116,8 +116,13 @@ def _parse_metadata_parquet(
         or tags.get(b"high") != str((shard + 1) * width - 1).encode()
     ):
         raise VectorRejected(f"metadata Parquet range does not match shard {shard}")
-    if tags.get(b"papers_uuid") != str(expected_papers_uuid).encode():
-        raise VectorRejected(f"metadata Parquet papers_uuid does not match {expected_papers_uuid}")
+    for key, value in (
+        ("papers_uuid", expected.papers_uuid),
+        ("papers_release", expected.papers_release),
+        ("papers_block", expected.papers_block),
+    ):
+        if tags.get(key.encode()) != str(value).encode():
+            raise VectorRejected(f"metadata Parquet {key} does not match {value}")
     meta_by_id: dict[int, dict[str, Any]] = {}
     for row in table.to_pylist():
         meta_by_id[int(row["corpusid"])] = row
@@ -258,7 +263,7 @@ class VectorIndexService:
         )
         meta_by_id = _parse_metadata_parquet(
             meta_bytes,
-            expected_papers_uuid=manifest.papers_uuid,
+            expected=manifest,
             shard=command.shard,
             width=config.shard_width,
         )

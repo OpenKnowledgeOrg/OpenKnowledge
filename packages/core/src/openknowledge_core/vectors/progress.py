@@ -1,7 +1,7 @@
 """Plan immutable vector generation builds bound to embedding_runs shard generations.
 
 Builds are watermarked by the validated embedding run's exact ``{shard: {source_generation: rows}}``
-manifest plus semantic and physical contract fingerprints — never by S2 release dates. On the
+manifest, the papers metadata snapshot and semantic and physical contract fingerprints. On the
 frozen corpus, every build is an immutable, resumable base generation with explicit disk
 preflight and verification before alias publication.
 """
@@ -67,6 +67,8 @@ def compute_generation_id(
     *,
     vector_manifest_sha256: str,
     papers_uuid: UUID,
+    papers_release: ReleaseId,
+    papers_block: int,
     run_config_sha256: str | None = None,
 ) -> str:
     """Unique deterministic generation ID binding semantic + physical + source identities."""
@@ -75,6 +77,8 @@ def compute_generation_id(
         extra={
             "vector_manifest_sha256": vector_manifest_sha256,
             "papers_uuid": str(papers_uuid),
+            "papers_release": papers_release,
+            "papers_block": papers_block,
             "run_config_sha256": run_config_sha256,
         },
     )
@@ -100,6 +104,8 @@ def verify_generation_manifest(
             contract,
             vector_manifest_sha256=digest,
             papers_uuid=manifest.papers_uuid,
+            papers_release=manifest.papers_release,
+            papers_block=manifest.papers_block,
             run_config_sha256=run_config_sha256,
         )
         != generation_id
@@ -123,7 +129,7 @@ class VectorState(BaseModel):
     shard_width: PositiveInt = 100_000
     papers_uuid: UUID | None = None
     papers_release: ReleaseId | None = None
-    """Informational corpus release lineage; never used as the vector build watermark."""
+    papers_block: NonNegativeInt | None = None
     target_free_bytes: NonNegativeInt | None = None
     """Optional target-host free space check for disk capacity preflight."""
 
@@ -145,7 +151,8 @@ class VectorGenerationPass(BaseModel):
     semantic_fingerprint: str
     physical_fingerprint: str
     papers_uuid: UUID
-    papers_release: ReleaseId | None = None
+    papers_release: ReleaseId
+    papers_block: NonNegativeInt
     vector_manifest_sha256: str
     expected_vectors: PositiveInt
     shard_width: PositiveInt = 100_000
@@ -191,6 +198,8 @@ def plan_vector_generation(
     """Plan or resume an immutable generation base build, or report ``current``."""
     if state.papers_uuid is None:
         return VectorPlan(reason="papers table UUID is missing")
+    if state.papers_release is None or state.papers_block is None:
+        return VectorPlan(reason="papers release or block is missing")
     if state.embedding_run != contract.embedding_run:
         return VectorPlan(
             reason=f"observed embedding run {state.embedding_run!r} does not match "
@@ -245,6 +254,8 @@ def plan_vector_generation(
         contract,
         vector_manifest_sha256=digest,
         papers_uuid=state.papers_uuid,
+        papers_release=state.papers_release,
+        papers_block=state.papers_block,
         run_config_sha256=run_config_sha,
     )
 
@@ -293,6 +304,7 @@ def plan_vector_generation(
             physical_fingerprint=physical_fingerprint(contract),
             papers_uuid=state.papers_uuid,
             papers_release=state.papers_release,
+            papers_block=state.papers_block,
             vector_manifest_sha256=digest,
             expected_vectors=total_rows,
             shard_width=state.shard_width,

@@ -1029,12 +1029,15 @@ async def submit_vector_index(
         async def export_metadata(manifest: VectorGenerationManifest, shard: int) -> None:
             with TemporaryDirectory() as tmp:
                 file = Path(tmp) / "metadata.parquet"
-                async with one_clickhouse_reader(), admission.execution(release_on_exception=True):
+                async with (
+                    one_clickhouse_reader(),
+                    admission.execution(release_on_exception=True, release_on_cancel=True),
+                ):
                     await exporter.export_metadata(
                         low=shard * run.shard_width,
                         high=(shard + 1) * run.shard_width - 1,
                         file=file,
-                        expected_papers_uuid=manifest.papers_uuid,
+                        expected=manifest,
                         include_live_abstract=service.contract.has_abstract_source
                         == "live_paper_abstract_best",
                     )

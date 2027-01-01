@@ -22,6 +22,7 @@ from pydantic import (
     model_validator,
 )
 
+from openknowledge_contracts.datasets import ReleaseId
 from openknowledge_contracts.vectors import TransformMode
 from openknowledge_core.embedding_runs.models import (
     DiskSpace,
@@ -152,6 +153,8 @@ class VectorGenerationManifest(BaseModel):
     collection: CollectionName
     contract: dict[str, Any]
     papers_uuid: UUID
+    papers_release: ReleaseId
+    papers_block: NonNegativeInt
     vector_manifest: dict[int, dict[int, int]]
     vector_manifest_sha256: str
     metadata_prefix: str

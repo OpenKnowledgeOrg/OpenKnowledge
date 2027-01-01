@@ -49,6 +49,7 @@ class VectorMetadataExporter(Protocol):
         high: int,
         file: Path,
         include_live_abstract: bool = False,
+        expected: VectorGenerationManifest | None = None,
     ) -> None:
         """Write live papers metadata in ``[low, high]`` to ``file`` as Parquet."""
         ...

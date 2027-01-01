@@ -8,7 +8,6 @@ from contextlib import aclosing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Literal
-from uuid import UUID
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -19,8 +18,9 @@ from openknowledge_adapters.clickhouse.export import (
     ExportLimits,
     export_settings,
 )
+from openknowledge_adapters.clickhouse.vector_indexed import applied_papers_release
 from openknowledge_core.vectors.errors import VectorRejected
-from openknowledge_core.vectors.models import VectorRow
+from openknowledge_core.vectors.models import VectorGenerationManifest, VectorRow
 
 _RANGE = "corpusid BETWEEN {low:UInt64} AND {high:UInt64}"
 _UNSHARED = (
@@ -123,7 +123,7 @@ class ClickHouseVectorSource:
         high: int,
         file: Path,
         include_live_abstract: bool = False,
-        expected_papers_uuid: UUID | None = None,
+        expected: VectorGenerationManifest | None = None,
     ) -> None:
         """Stream bounded paper payload metadata directly from ClickHouse to a Parquet file."""
         query = (
@@ -140,8 +140,17 @@ class ClickHouseVectorSource:
         before = await guard.live_tables()
         if set(before) != set(tables):
             raise VectorRejected("missing live tables for vector metadata export")
-        if expected_papers_uuid is not None and before["papers"].uuid != expected_papers_uuid:
-            raise VectorRejected("papers UUID differs from planned metadata source")
+        papers = before["papers"]
+        release = await applied_papers_release(self._client, papers.uuid)
+        if release is None or (
+            expected is not None
+            and (
+                papers.uuid != expected.papers_uuid
+                or papers.block != expected.papers_block
+                or release != expected.papers_release
+            )
+        ):
+            raise VectorRejected("papers snapshot differs from planned metadata source")
         with TemporaryDirectory(dir=file.parent) as tmp:
             raw = Path(tmp) / "download.parquet"
             await self._client.download(
@@ -152,14 +161,19 @@ class ClickHouseVectorSource:
                 low=str(low),
                 high=str(high),
             )
-            if await guard.live_tables() != before:
+            if (
+                await guard.live_tables() != before
+                or await applied_papers_release(self._client, papers.uuid) != release
+            ):
                 raise VectorRejected("source tables changed during vector metadata export")
             stamped = Path(tmp) / "metadata.parquet"
             try:
                 table = pq.ParquetFile(raw).read()
                 tags = {
                     **(table.schema.metadata or {}),
-                    b"papers_uuid": str(before["papers"].uuid).encode(),
+                    b"papers_uuid": str(papers.uuid).encode(),
+                    b"papers_release": release.encode(),
+                    b"papers_block": str(papers.block).encode(),
                     b"low": str(low).encode(),
                     b"high": str(high).encode(),
                 }

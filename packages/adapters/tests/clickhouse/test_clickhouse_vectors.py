@@ -42,6 +42,10 @@ async def test_clickhouse_vector_source_bounds_export_and_stream(tmp_path: Path)
             raw = BytesIO()
             pq.write_table(pa.table({"corpusid": [42]}), raw)  # pyright: ignore[reportUnknownMemberType]
             return httpx.Response(200, content=raw.getvalue())
+        if "FROM applied a INNER JOIN system.tables" in sql:
+            return httpx.Response(
+                200, json={"release": "2026-12-08", "target_uuid": str(UUID(int=1))}
+            )
         if "system.tables" in sql:
             return httpx.Response(
                 200, json={"name": "papers", "uuid": str(UUID(int=next(uuids))), "block": 1}
@@ -67,6 +71,8 @@ async def test_clickhouse_vector_source_bounds_export_and_stream(tmp_path: Path)
         assert (pq.ParquetFile(out).schema_arrow.metadata or {})[b"papers_uuid"] == str(
             UUID(int=1)
         ).encode()
+        tags = pq.ParquetFile(out).schema_arrow.metadata or {}
+        assert tags[b"papers_release"] == b"2026-12-08" and tags[b"papers_block"] == b"1"
         with pytest.raises(VectorRejected, match="changed"):
             await ch.vectors.export_metadata(low=0, high=99999, file=out)
 
@@ -89,6 +95,10 @@ async def test_clickhouse_vector_indexed_uses_vector_indexed_table_only() -> Non
             return httpx.Response(
                 200,
                 text=json.dumps({"release": "2026-12-08", "target_uuid": str(papers_uuid)}) + "\n",
+            )
+        if "system.tables" in sql:
+            return httpx.Response(
+                200, json={"name": "papers", "uuid": str(papers_uuid), "block": 1}
             )
         if "FROM paper_vectors FINAL" in sql:
             return httpx.Response(
@@ -122,6 +132,8 @@ async def test_clickhouse_vector_indexed_uses_vector_indexed_table_only() -> Non
             semantic_fingerprint="a" * 12,
             physical_fingerprint="b" * 12,
             papers_uuid=papers_uuid,
+            papers_release="2026-12-08",
+            papers_block=1,
             vector_manifest_sha256="c" * 64,
             expected_vectors=950,
             parts=2,

@@ -213,7 +213,13 @@ def _make_fp16_shard_bytes(
 def _make_metadata_parquet_bytes(rows: list[dict[str, object]], *, papers_uuid: UUID) -> bytes:
     table = pa.Table.from_pylist(rows)  # pyright: ignore[reportUnknownMemberType]
     table = table.replace_schema_metadata(
-        {"papers_uuid": str(papers_uuid), "low": "0", "high": "99999"}
+        {
+            "papers_uuid": str(papers_uuid),
+            "papers_release": "2026-12-08",
+            "papers_block": "1",
+            "low": "0",
+            "high": "99999",
+        }
     )
     buf = BytesIO()
     pq.write_table(table, buf)  # pyright: ignore[reportUnknownMemberType]
@@ -309,6 +315,7 @@ def test_plan_vector_generation_watermarks_on_shard_generations_and_preflight_fa
         vector_manifest=manifest,
         papers_uuid=papers_uuid,
         papers_release="2026-12-08",
+        papers_block=1,
         target_free_bytes=400 * 10**9,
     )
 
@@ -356,8 +363,10 @@ def test_plan_vector_generation_watermarks_on_shard_generations_and_preflight_fa
     receipts.append(
         VectorIndexed(plan=planned.plan, kind="complete", manifest=manifest, recorded_at=now)
     )
-    new_release_same_vectors = state.model_copy(update={"papers_release": "2026-12-15"})
-    assert plan_vector_generation(new_release_same_vectors, receipts, parts=2).reason == "current"
+    assert plan_vector_generation(state, receipts, parts=2).reason == "current"
+    for change in ({"papers_release": "2026-12-15"}, {"papers_block": 2}):
+        updated = plan_vector_generation(state.model_copy(update=change), receipts, parts=2)
+        assert updated.plan and updated.plan.generation_id != planned.plan.generation_id
 
     reloaded = state.model_copy(update={"vector_manifest": {0: {101: 500}, 1: {203: 400}}})
     rebuilt = plan_vector_generation(reloaded, receipts, parts=2)
@@ -438,6 +447,8 @@ async def test_load_shard_recovers_centered_contract_and_corpus_mean_from_manife
         submitted_contract,
         vector_manifest_sha256=manifest_digest({0: {777: 4}}),
         papers_uuid=papers_uuid,
+        papers_release="2026-12-08",
+        papers_block=1,
         run_config_sha256=cfg.sha256,
     )
     gen_manifest = VectorGenerationManifest(
@@ -445,6 +456,8 @@ async def test_load_shard_recovers_centered_contract_and_corpus_mean_from_manife
         collection=collection_name(submitted_contract, generation_id=generation_id),
         contract=submitted_contract.to_dict(),
         papers_uuid=papers_uuid,
+        papers_release="2026-12-08",
+        papers_block=1,
         vector_manifest={0: {777: 4}},
         vector_manifest_sha256=manifest_digest({0: {777: 4}}),
         metadata_prefix=f"vectors/generations/{generation_id}/metadata",

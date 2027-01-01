@@ -67,7 +67,13 @@ data (including human-verified topic judgments):
 
 ### Building a frozen generation
 
-Apply ClickHouse migration 00058 before enabling the manual Prefect flows. Set
+Apply ClickHouse migration 00059 before enabling the manual Prefect flows. Include
+00058 (paper archetypes, #199) in that rollout or an earlier one. If 00059 goes first,
+renumber the unapplied archetype migration above the applied maximum before rollout.
+Goose rejects missing lower versions. Keep paper ingestion paused during a build.
+A changed release or block requires a new generation and fresh metadata exports.
+
+Set `OKP_VECTOR_MIN_EXPECTED_PAPERS` to the full validated count for production and
 `OKP_VECTOR_VALIDATION_REPORT_KEY` to the passed run report in `OKP_VECTOR_CURATED_BUCKET`.
 Before each submission, set `OKP_VECTOR_TARGET_FREE_BYTES` from the Qdrant data volume and
 `OKP_VECTOR_REQUIRED_FREE_BYTES` for the remaining build and merges. Allow for any retained

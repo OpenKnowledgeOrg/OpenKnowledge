@@ -7,6 +7,7 @@ from typing import Any
 from uuid import UUID
 
 from openknowledge_adapters.clickhouse.client import ClickHouseClient
+from openknowledge_adapters.clickhouse.export import ClickHouseExportGuard
 from openknowledge_core.embedding_runs.models import RUNS
 from openknowledge_core.vectors.progress import VectorIndexed, VectorManifest, VectorState
 
@@ -25,6 +26,13 @@ _PAPERS_STATE_QUERY = (
 )
 
 
+async def applied_papers_release(client: ClickHouseClient, uuid: UUID) -> str | None:
+    rows = await client.rows(_PAPERS_STATE_QUERY)
+    if not rows or UUID(str(rows[0]["target_uuid"])) != uuid:
+        return None
+    return str(rows[0]["release"])
+
+
 class ClickHouseVectorIndexed:
     """Durable ``vector_indexed`` receipt store, strictly separate from search's ``indexed``."""
 
@@ -33,9 +41,9 @@ class ClickHouseVectorIndexed:
         self._shard_width = shard_width
 
     async def state(self, embedding_run: str) -> VectorState:
-        paper_rows = await self._client.rows(_PAPERS_STATE_QUERY)
-        papers_release = str(paper_rows[0]["release"]) if paper_rows else None
-        papers_uuid = UUID(str(paper_rows[0]["target_uuid"])) if paper_rows else None
+        guard = ClickHouseExportGuard(self._client, ("papers",), what="vector metadata")
+        papers = (await guard.live_tables()).get("papers")
+        release = await applied_papers_release(self._client, papers.uuid) if papers else None
 
         manifest: VectorManifest = {}
         manifest_rows = await self._client.rows(
@@ -53,8 +61,9 @@ class ClickHouseVectorIndexed:
             run_config_sha256=run_cfg.sha256 if run_cfg is not None else None,
             vector_manifest=manifest,
             shard_width=self._shard_width,
-            papers_uuid=papers_uuid,
-            papers_release=papers_release,
+            papers_uuid=papers.uuid if papers else None,
+            papers_release=release,
+            papers_block=papers.block if papers else None,
         )
 
     async def receipts(self) -> list[VectorIndexed]:

@@ -114,6 +114,7 @@ class _FakeSink:
 class _FakeProgress:
     def __init__(self, papers_uuid: UUID = _DEFAULT_PAPERS_UUID) -> None:
         self.papers_uuid = papers_uuid
+        self.release = "2026-12-08"
         self.rows: list[VectorIndexed] = []
         self.manifest = {0: {10: 2}, 1: {20: 1}}
 
@@ -122,7 +123,8 @@ class _FakeProgress:
             embedding_run=embedding_run,
             vector_manifest=dict(self.manifest),
             papers_uuid=self.papers_uuid,
-            papers_release="2026-12-08",
+            papers_release=self.release,
+            papers_block=1,
         )
 
     async def receipts(self) -> list[VectorIndexed]:
@@ -307,6 +309,10 @@ async def test_submit_and_reconcile_enforces_complete_shards_and_releases_admiss
         with pytest.raises(VectorRejected, match="receipt identity or row count"):
             await reconcile_flow()
     artifacts.receipts[gen, 0] = receipt
+    progress.release = "2026-12-15"
+    with pytest.raises(VectorRejected, match="papers release"):
+        await reconcile_flow()
+    progress.release = "2026-12-08"
     progress.manifest = {0: {10: 2}, 1: {21: 1}}
     with pytest.raises(VectorRejected, match="manifest drifted"):
         await reconcile_flow()
