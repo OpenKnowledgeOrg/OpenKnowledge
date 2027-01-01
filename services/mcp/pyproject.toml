@@ -1,0 +1,66 @@
+[project]
+name = "openknowledge-mcp"
+version = "0.1.0"
+description = "Independently locked FastAPI native MCP server for OpenKnowledge."
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "openknowledge-contracts",
+    "fastapi[mcp]>=0.169,<1",
+    "httpx>=0.28,<1",
+    "pydantic>=2.11,<3",
+    "pydantic-settings>=2,<3",
+    "pyjwt[crypto]>=2.15.1,<3",
+    "uvicorn>=0.30,<1",
+]
+
+[dependency-groups]
+dev = [
+    "fastmcp>=4.2.11,<5",
+    "pyright[nodejs]>=1.1.414,<1.2",
+    "pytest>=9.2.0,<10",
+    "pytest-asyncio>=1.5.0,<2",
+    "ruff>=0.17.7,<1",
+]
+
+[tool.uv.sources]
+openknowledge-contracts = { path = "../../packages/contracts", editable = true }
+
+[build-system]
+requires = ["uv_build>=0.14.0,<0.15"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "ok_mcp"
+module-root = "src"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ANN", "D", "ASYNC"]
+ignore = ["D1"]
+pydocstyle.convention = "google"
+
+[tool.ruff.lint.isort]
+known-first-party = ["openknowledge_contracts", "ok_mcp", "services"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D", "ANN401"]
+
+[tool.pyright]
+include = ["src", "tests"]
+extraPaths = ["src", "../.."]
+exclude = ["**/__pycache__", "**/.venv"]
+typeCheckingMode = "strict"
+pythonVersion = "3.12"
+venvPath = "."
+venv = ".venv"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["../.."]
+addopts = ["-ra"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

@@ -83,7 +83,8 @@ pydocstyle.convention = "google"
 
 [tool.pyright]
 include = ["packages", "pipelines", "services", "tests", "conftest.py"]
-exclude = ["**/__pycache__", "**/.venv"]
+# services/mcp is an independently locked FastAPI >=0.169 project checked with its own environment.
+exclude = ["**/__pycache__", "**/.venv", "services/mcp"]
 typeCheckingMode = "strict"
 pythonVersion = "3.12"
 venvPath = "."

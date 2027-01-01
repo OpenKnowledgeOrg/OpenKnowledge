@@ -1,0 +1,6 @@
+**
+!packages/contracts/pyproject.toml
+!packages/contracts/src/openknowledge_contracts/**/*.py
+!services/mcp/pyproject.toml
+!services/mcp/uv.lock
+!services/mcp/src/ok_mcp/*.py
