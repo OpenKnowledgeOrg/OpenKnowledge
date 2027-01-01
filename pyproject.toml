@@ -29,7 +29,11 @@ feedback-kit = { url = "https://github.com/flix-wg/feedback-kit/releases/downloa
 
 [dependency-groups]
 postgres = ["asyncpg>=0.32,<1", "sqlalchemy[asyncio]>=2.1.10,<3"]
-graph = [{ include-group = "postgres" }]
+graph = [
+    { include-group = "postgres" },
+    # From 1.3 on, it installs NumPy and SciPy, which the clustering does not use.
+    "graspologic-native>=1.2.5,<1.3",
+]
 app = [
     { include-group = "postgres" },
     "cloud-sql-python-connector[asyncpg]>=1.24.4,<2",
