@@ -11,15 +11,18 @@ from dataclasses import dataclass
 from hashlib import sha256
 from heapq import heapify, heappop
 from math import inf, log
-from typing import Annotated, Protocol
+from typing import Annotated, Literal, Protocol, Self
 
-from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator, model_validator
 
 from openknowledge_contracts.api import CorpusId
 from openknowledge_contracts.graph import MAX_LABEL, MAX_SUMMARY, LabelSource
 from services.http import run_blocking
 
 logger = logging.getLogger("openknowledge.graph")
+
+EvidenceTier = Literal["public_metadata", "restricted_internal"]
+NamingPreset = Literal["compact", "descriptive", "detailed"]
 
 _STOPWORDS = frozenset(
     """a about above after again against all also although am among an and any are as at be because
@@ -263,20 +266,174 @@ class ClusterLabel(_Frozen):
         return summary or None
 
 
+class PaperEvidence(_Frozen):
+    """Metadata for one paper used to select diverse cluster representatives."""
+
+    id: CorpusId
+    title: str
+    year: int | None = None
+    citation_count: int | None = None
+    abstract_excerpt: str | None = None
+
+
+def _norm_title(title: str) -> str:
+    return " ".join(_WORD.findall(title.lower()))
+
+
+def _title_tokens(title: str) -> frozenset[str]:
+    tokens: set[str] = set()
+    for match in _WORD.finditer(title):
+        content = _content(match.group())
+        if content is not None:
+            tokens.add(content[0])
+    return frozenset(tokens)
+
+
+def _jaccard(a: frozenset[str], b: frozenset[str]) -> float:
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+
+def select_diverse_papers(
+    papers: Sequence[PaperEvidence], *, limit: int = 8
+) -> tuple[PaperEvidence, ...]:
+    """Pick deduplicated representatives spanning central, distinct, and recent work.
+
+    Assumes ``papers`` is already ranked by cluster centrality/score (most central first).
+    """
+    if limit < 1 or not papers:
+        return ()
+
+    unique: list[PaperEvidence] = []
+    seen_titles: set[str] = set()
+    for paper in papers:
+        title = paper.title.strip()
+        if not title:
+            continue
+        norm = _norm_title(title)
+        if norm and norm in seen_titles:
+            continue
+        if norm:
+            seen_titles.add(norm)
+        unique.append(paper)
+
+    if len(unique) <= limit:
+        return tuple(unique)
+
+    central_quota = max(1, (limit + 2) // 3)
+    recent_quota = max(1, limit // 4) if limit >= 3 else 0
+    distinct_quota = max(0, limit - central_quota - recent_quota)
+
+    chosen: list[PaperEvidence] = unique[:central_quota]
+    chosen_ids: set[str] = {p.id for p in chosen}
+    chosen_tokens: list[frozenset[str]] = [_title_tokens(p.title) for p in chosen]
+    remaining = [(idx, p, _title_tokens(p.title)) for idx, p in enumerate(unique[central_quota:])]
+
+    # Pick lexically distinct papers that cover angles missing from the central papers.
+    for _ in range(distinct_quota):
+        if not remaining:
+            break
+        best_pos = min(
+            range(len(remaining)),
+            key=lambda pos: (
+                max((_jaccard(remaining[pos][2], tok) for tok in chosen_tokens), default=0.0),
+                remaining[pos][0],
+            ),
+        )
+        _, picked, picked_tok = remaining.pop(best_pos)
+        chosen.append(picked)
+        chosen_ids.add(picked.id)
+        chosen_tokens.append(picked_tok)
+
+    # Pick the most recent papers not already selected.
+    if recent_quota and remaining:
+        dated = [item for item in remaining if item[1].year is not None]
+        dated.sort(key=lambda item: (-(item[1].year or 0), item[0]))
+        for _, picked, _ in dated[:recent_quota]:
+            if picked.id not in chosen_ids and len(chosen) < limit:
+                chosen.append(picked)
+                chosen_ids.add(picked.id)
+
+    # Fill any leftover slots in original ranked order.
+    if len(chosen) < limit:
+        for paper in unique:
+            if paper.id not in chosen_ids:
+                chosen.append(paper)
+                chosen_ids.add(paper.id)
+                if len(chosen) == limit:
+                    break
+
+    return tuple(chosen)
+
+
+def _check_tier_boundary(
+    tier: EvidenceTier,
+    abstract_excerpts: tuple[str, ...],
+    intent_counts: tuple[tuple[str, int], ...],
+    papers: tuple[PaperEvidence, ...] = (),
+) -> None:
+    has_restricted = (
+        bool(abstract_excerpts)
+        or bool(intent_counts)
+        or any(paper.abstract_excerpt for paper in papers)
+    )
+    if tier == "public_metadata" and has_restricted:
+        raise ValueError("restricted evidence requires restricted_internal tier")
+
+
 class ClusterNamingInput(_Frozen):
-    """What a summarizer sees of a cluster."""
+    """What a summarizer sees of a cluster, explicitly scoped by evidence tier."""
 
     member_ids: tuple[CorpusId, ...]
     keyphrases: tuple[str, ...]
-    # Titles of the first members, so callers put the most important papers first.
+    # Diverse representative titles (central, distinct, recent).
     titles: tuple[str, ...]
+    evidence_tier: EvidenceTier = "public_metadata"
+    year_range: tuple[int, int] | None = None
+    citation_spread: tuple[int, int] | None = None
+    archetype_counts: tuple[tuple[str, int], ...] = ()
+    sibling_keyphrases: tuple[str, ...] = ()
+    child_keyphrases: tuple[str, ...] = ()
+    # Restricted / internal-only fields (never populated on public_metadata tier).
+    abstract_excerpts: tuple[str, ...] = ()
+    intent_counts: tuple[tuple[str, int], ...] = ()
+
+    @model_validator(mode="after")
+    def check_evidence(self) -> Self:
+        _check_tier_boundary(self.evidence_tier, self.abstract_excerpts, self.intent_counts)
+        if self.year_range is not None and self.year_range[0] > self.year_range[1]:
+            raise ValueError("inverted year_range")
+        if self.citation_spread is not None and (
+            self.citation_spread[0] < 0 or self.citation_spread[0] > self.citation_spread[1]
+        ):
+            raise ValueError("invalid citation_spread")
+        return self
 
 
 class ClusterDocuments(_Frozen):
-    """Names come from titles alone, because public search can hide abstracts and TLDRs."""
+    """Cluster inputs for keyphrase extraction and optional LLM naming."""
 
     member_ids: tuple[CorpusId, ...]
     titles: tuple[str, ...]
+    parent_id: int | None = None
+    evidence_tier: EvidenceTier = "public_metadata"
+    papers: tuple[PaperEvidence, ...] = ()
+    year_range: tuple[int, int] | None = None
+    citation_spread: tuple[int, int] | None = None
+    archetype_counts: tuple[tuple[str, int], ...] = ()
+    abstract_excerpts: tuple[str, ...] = ()
+    intent_counts: tuple[tuple[str, int], ...] = ()
+
+    @model_validator(mode="after")
+    def check_evidence(self) -> Self:
+        _check_tier_boundary(
+            self.evidence_tier,
+            self.abstract_excerpts,
+            self.intent_counts,
+            self.papers,
+        )
+        return self
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,9 +490,9 @@ class NullClusterSummarizer:
         return ClusterLabel(label=instant_label(cluster_input.keyphrases), label_source="ctfidf")
 
 
-# Part of every cache key. Raise it if what a summarizer sees changes, as in version 2, which no
-# longer reads abstracts.
-_INPUT_VERSION = 2
+# Part of every cache key. Raised to 3 for diverse representatives, evidence tiers, and
+# hierarchy/metadata contrast context.
+_INPUT_VERSION = 3
 
 
 def label_cache_key(cluster_input: ClusterNamingInput, prompt_version: str) -> str:
@@ -343,9 +500,17 @@ def label_cache_key(cluster_input: ClusterNamingInput, prompt_version: str) -> s
     content = [
         _INPUT_VERSION,
         prompt_version,
+        cluster_input.evidence_tier,
         sorted(cluster_input.member_ids),
         cluster_input.keyphrases,
         cluster_input.titles,
+        cluster_input.year_range,
+        cluster_input.citation_spread,
+        cluster_input.archetype_counts,
+        cluster_input.sibling_keyphrases,
+        cluster_input.child_keyphrases,
+        cluster_input.abstract_excerpts,
+        cluster_input.intent_counts,
     ]
     return sha256(json.dumps(content).encode()).hexdigest()
 
@@ -355,7 +520,8 @@ class CachedClusterNamer:
 
     ``budget`` limits the seconds that one call waits for all generated labels. A cluster whose
     label is late or fails keeps its keyphrases, so naming never fails a graph. ``max_calls`` limits
-    the calls to the summarizer per graph, failed ones included. Cached labels cost none.
+    the calls to the summarizer per graph, failed ones included. Cached labels cost none and are
+    still served when ``use_cache=True`` even if ``allow_llm=False`` (e.g. visitor rate-limited).
     """
 
     def __init__(
@@ -366,7 +532,7 @@ class CachedClusterNamer:
         prompt_version: str = "v1",
         budget: float = 5.0,
         concurrency: int = 8,
-        max_titles: int = 20,
+        max_titles: int = 8,
         max_calls: int = 20,
     ) -> None:
         if not 0 < budget < inf or min(concurrency, max_titles, max_calls) < 1:
@@ -380,6 +546,10 @@ class CachedClusterNamer:
         self._concurrency = concurrency
         self._max_titles = max_titles
         self._max_calls = max_calls
+        # Shared concurrency limit for upstream provider calls across all graphs on this worker.
+        self._provider_slots = asyncio.Semaphore(concurrency)
+        # Coalesces concurrent misses for the same cache key: key -> (task, [waiter_count]).
+        self._inflight: dict[str, tuple[asyncio.Task[ClusterLabel | None], list[int]]] = {}
 
     @property
     def model_id(self) -> str | None:
@@ -387,12 +557,32 @@ class CachedClusterNamer:
         return None if self._summarizer is None else self._summarizer.model_id
 
     async def name(
-        self, layers: Sequence[Mapping[int, ClusterDocuments]], *, allow_llm: bool = False
+        self,
+        layers: Sequence[Mapping[int, ClusterDocuments]],
+        *,
+        allow_llm: bool = False,
+        use_cache: bool = True,
+        budget: float | None = None,
     ) -> tuple[dict[int, NamedCluster], ...]:
         """Name every cluster, contrasting it with the others in its layer."""
-        inputs = await run_blocking(self._prepare_inputs, layers)
+        rich = self._summarizer is not None and (allow_llm or use_cache)
+        inputs = await run_blocking(self.prepare_inputs, layers, rich=rich)
+        return await self.name_prepared(
+            inputs, allow_llm=allow_llm, use_cache=use_cache, budget=budget
+        )
+
+    async def name_prepared(
+        self,
+        inputs: Sequence[Mapping[int, ClusterNamingInput]],
+        *,
+        allow_llm: bool = False,
+        use_cache: bool = True,
+        budget: float | None = None,
+    ) -> tuple[dict[int, NamedCluster], ...]:
+        """Resolve labels for pre-extracted naming inputs (pure async I/O, no CPU blocking)."""
         labels: dict[str, ClusterLabel] = {}
-        if allow_llm and self._summarizer is not None:
+        effective_budget = self._budget if budget is None else min(self._budget, budget)
+        if self._summarizer is not None and (allow_llm or use_cache) and effective_budget > 0:
             # Coarse layers first, in case the budget or the calls run out. One label serves a
             # cluster that a finer layer leaves whole, and a lone paper is not worth a model call.
             wanted = {
@@ -401,7 +591,14 @@ class CachedClusterNamer:
                 for cluster in layer.values()
                 if cluster.titles and len(cluster.member_ids) > 1
             }
-            await self._generate(self._summarizer, wanted, labels)
+            if wanted:
+                await self._resolve(
+                    self._summarizer,
+                    wanted,
+                    labels,
+                    allow_generate=allow_llm,
+                    budget=effective_budget,
+                )
         named: list[dict[int, NamedCluster]] = []
         for layer in inputs:
             names: dict[int, NamedCluster] = {}
@@ -413,24 +610,97 @@ class CachedClusterNamer:
             named.append(names)
         return tuple(named)
 
-    def _prepare_inputs(
-        self, layers: Sequence[Mapping[int, ClusterDocuments]]
+    def prepare_inputs(
+        self,
+        layers: Sequence[Mapping[int, ClusterDocuments]],
+        *,
+        rich: bool | None = None,
     ) -> list[dict[int, ClusterNamingInput]]:
+        """Extract c-TF-IDF keyphrases and, when rich naming is active, diverse evidence."""
+        build_rich = (self._summarizer is not None) if rich is None else rich
+        # c-TF-IDF and context both compare clusters. Never mix permissions in one graph.
+        if len({docs.evidence_tier for layer in layers for docs in layer.values()}) > 1:
+            raise ValueError("mixed evidence tiers")
         reader = _Reader()
-        return [self._inputs(layer, reader) for layer in layers]
+        layer_phrases: list[dict[int, tuple[str, ...]]] = [
+            _extract({key: docs.titles for key, docs in layer.items()}, TOP_K, reader)
+            for layer in layers
+        ]
+        if not build_rich:
+            return [
+                {
+                    cid: ClusterNamingInput(
+                        member_ids=docs.member_ids,
+                        keyphrases=layer_phrases[depth][cid],
+                        titles=docs.titles[: self._max_titles],
+                        evidence_tier=docs.evidence_tier,
+                    )
+                    for cid, docs in layer.items()
+                }
+                for depth, layer in enumerate(layers)
+            ]
 
-    def _inputs(
-        self, layer: Mapping[int, ClusterDocuments], reader: _Reader
-    ) -> dict[int, ClusterNamingInput]:
-        phrases = _extract({key: docs.titles for key, docs in layer.items()}, TOP_K, reader)
-        return {
-            key: ClusterNamingInput(
-                member_ids=docs.member_ids,
-                keyphrases=phrases[key],
-                titles=docs.titles[: self._max_titles],
-            )
-            for key, docs in layer.items()
-        }
+        layer_instant: list[dict[int, str]] = [
+            {cid: instant_label(phrases) for cid, phrases in phrases_by_id.items()}
+            for phrases_by_id in layer_phrases
+        ]
+
+        prepared: list[dict[int, ClusterNamingInput]] = []
+        for depth, layer in enumerate(layers):
+            phrases_by_id = layer_phrases[depth]
+            instant_by_id = layer_instant[depth]
+
+            # Derive context only from titles. Keep one extra peer to omit the cluster itself.
+            peers: dict[int | None, set[str]] = {}
+            for cid, docs in layer.items():
+                if label := instant_by_id[cid]:
+                    peers.setdefault(docs.parent_id, set()).add(label)
+            sibling_topics = {parent: sorted(labels)[:6] for parent, labels in peers.items()}
+            children: dict[int, list[str]] = {}
+            if depth + 1 < len(layers):
+                for child_id, child in layers[depth + 1].items():
+                    if child.parent_id is not None and (
+                        label := layer_instant[depth + 1][child_id]
+                    ):
+                        children.setdefault(child.parent_id, []).append(label)
+
+            layer_inputs: dict[int, ClusterNamingInput] = {}
+            for cid, docs in layer.items():
+                if docs.papers:
+                    selected = select_diverse_papers(docs.papers, limit=self._max_titles)
+                    titles = tuple(p.title for p in selected)
+                    excerpts = (
+                        docs.abstract_excerpts
+                        if docs.abstract_excerpts
+                        else tuple(p.abstract_excerpt for p in selected if p.abstract_excerpt)
+                    )
+                else:
+                    titles = docs.titles[: self._max_titles]
+                    excerpts = docs.abstract_excerpts
+
+                siblings = tuple(
+                    topic
+                    for topic in sibling_topics.get(docs.parent_id, ())
+                    if topic != instant_by_id[cid]
+                )[:5]
+                child_topics = children.get(cid, [])
+                layer_inputs[cid] = ClusterNamingInput(
+                    member_ids=docs.member_ids,
+                    keyphrases=phrases_by_id[cid],
+                    titles=titles,
+                    evidence_tier=docs.evidence_tier,
+                    year_range=docs.year_range,
+                    citation_spread=docs.citation_spread,
+                    archetype_counts=docs.archetype_counts,
+                    sibling_keyphrases=siblings,
+                    child_keyphrases=tuple(sorted(set(child_topics))[:5])
+                    if len(child_topics) > 1
+                    else (),
+                    abstract_excerpts=excerpts,
+                    intent_counts=docs.intent_counts,
+                )
+            prepared.append(layer_inputs)
+        return prepared
 
     def _key(self, cluster: ClusterNamingInput, summarizer: ClusterSummarizer | None) -> str:
         # A new model must not be credited with the old one's labels.
@@ -438,39 +708,70 @@ class CachedClusterNamer:
         version = json.dumps([model, self._prompt_version])
         return label_cache_key(cluster, version)
 
-    async def _generate(
+    async def _resolve(
         self,
         summarizer: ClusterSummarizer,
         wanted: Mapping[str, ClusterNamingInput],
         labels: dict[str, ClusterLabel],
+        *,
+        allow_generate: bool,
+        budget: float,
     ) -> None:
-        """Add the labels that are ready within the budget."""
-        # The cache can be a remote store, so the slots limit its calls too.
-        slots = asyncio.Semaphore(self._concurrency)
+        """Look up cached labels and, if permitted, generate misses within the budget."""
+        cache_slots = asyncio.Semaphore(self._concurrency)
 
         async def look_up(key: str) -> None:
-            async with slots:
+            async with cache_slots:
                 if cached := await self._cached(key):
                     labels[key] = cached
 
-        async def generate(key: str, cluster: ClusterNamingInput) -> None:
-            async with slots:
-                try:
+        async def run_one(key: str, cluster: ClusterNamingInput) -> ClusterLabel | None:
+            try:
+                async with self._provider_slots:
+                    # An earlier miss may have completed while this request was queued.
+                    if cached := await self._cached(key):
+                        return cached
                     label = _usable(await summarizer.summarize(cluster))
-                except Exception as error:
-                    _warn("summarizer", error)
-                    return
-                labels[key] = label
-                try:
-                    await self._cache.put(key, label)
-                except Exception as error:
-                    _warn("label cache", error)
+            except Exception as error:
+                _warn("summarizer", error)
+                return None
+            try:
+                await self._cache.put(key, label)
+            except Exception as error:
+                _warn("label cache", error)
+            return label
+
+        async def generate(key: str, cluster: ClusterNamingInput) -> None:
+            entry = self._inflight.get(key)
+            if entry is None:
+                task = asyncio.create_task(run_one(key, cluster))
+                waiters = [1]
+                self._inflight[key] = (task, waiters)
+            else:
+                task, waiters = entry
+                waiters[0] += 1
+            try:
+                label = await asyncio.shield(task)
+                if label is not None:
+                    labels[key] = label
+            finally:
+                waiters[0] -= 1
+                if waiters[0] == 0:
+                    self._inflight.pop(key, None)
+                    if not task.done():
+                        task.cancel()
+                        try:
+                            await task
+                        except asyncio.CancelledError:
+                            pass
 
         try:
-            async with asyncio.timeout(self._budget):
+            async with asyncio.timeout(budget):
                 async with asyncio.TaskGroup() as group:
                     for key in wanted:
                         group.create_task(look_up(key))
+                if not allow_generate:
+                    return
                 # Only now is it known which clusters come first among those without a label.
                 missing = [key for key in wanted if key not in labels][: self._max_calls]
                 async with asyncio.TaskGroup() as group:
@@ -493,6 +794,8 @@ def _usable(label: ClusterLabel) -> ClusterLabel:
     checked = ClusterLabel.model_validate(dict(label))
     if checked.label_source != "llm" or not checked.label:
         raise ValueError("no generated label")
+    if _MARKUP.search(checked.label) or (checked.summary and _MARKUP.search(checked.summary)):
+        raise ValueError("markup is not allowed in generated labels")
     return checked
 
 

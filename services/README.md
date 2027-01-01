@@ -444,9 +444,11 @@ paper search first and use its top results as seeds.
   `citation_edges_out` and `citation_edges_in` (never reading abstracts or TLDRs) and scores them
   with `OKScorer`. CPU-bound clustering, scoring, c-TF-IDF naming, validation and serialization run
   off the event loop inside a 25-second deadline.
-- **One exploration per worker:** an instance runs one exploration and answers `429` to the rest.
-  Set the Cloud Run concurrency of `ok-graph` to 1 and give it a maximum number of instances.
-  That maximum bounds the worker's cost and its load on ClickHouse.
+- **Bounded exploration:** each worker prepares one graph at a time. With Cloud Run concurrency
+  above one, a second request can run while the first waits for names. If both need preparation
+  at once, the app passes through a 429 with `Retry-After`. The worker admits up to eight graphs
+  through serialization. At most six generate names at once. The rest use cached or deterministic
+  names. Naming leaves two seconds for the response.
 - **ClickHouse user:** set `CLICKHOUSE_DATABASE=openknowledge`, the default is `default`. Give
   `ok-graph` its own user with `SELECT` on those three tables and `applied`. Its profile can be
   `readonly=1` if it pins `cancel_http_readonly_queries_on_client_close=1`, otherwise ClickHouse
@@ -460,14 +462,21 @@ paper search first and use its top results as seeds.
   default and needs `OK_PUBLIC_SEARCH`. The route enforces `GRAPH` slots (2 concurrent, 1 per
   client, 2 waiting) and a 12 MiB response cap (`fetch(..., max_bytes=12 MiB)`), validates and
   re-serializes the response off the event loop, and returns `503` when `OK_GRAPH_URL` is unset.
-- **Generated labels:** off by default (`OK_GRAPH_LLM_LABELS=false`). When enabled on the app, the
-  browser still cannot force model calls: the app spends a per-visitor `GRAPH_NAMING` budget (4/min,
-  burst 2) and sends `X-OK-Generate-Labels: 1` to `ok-graph`, degrading to instant c-TF-IDF labels
-  once that budget is spent. `CachedClusterNamer` also caps model calls at 20 per graph. The
-  default `ok-graph` factory currently builds `CachedClusterNamer()` without a model summarizer, so
-  labels stay c-TF-IDF until a `ClusterSummarizer` is configured or injected.
-- **Naming privacy:** naming reads titles only. If it is ever extended to abstracts or TLDRs, check
-  `OK_PUBLIC_ABSTRACTS` first, since their words end up in public labels.
+- **Generated labels:** off by default (`OK_GRAPH_LLM_LABELS=false`, `OK_NAMING_PROVIDER=none`).
+  When enabled on the app, the browser still cannot force model calls: the app spends a per-visitor
+  `GRAPH_NAMING` budget (4/min, burst 2) and sends `X-OK-Generate-Labels: 1` to `ok-graph`,
+  switching to `X-OK-Generate-Labels: cache` once that budget is spent (serving cached LLM labels
+  without spending new model calls and falling back to c-TF-IDF on cache misses). `0` disables both
+  generation and cache reads. `CachedClusterNamer` caps model calls at 20 per graph and shares one
+  provider concurrency limit across the worker. Optional provider settings on `ok-graph` are
+  `OK_NAMING_PROVIDER` (`none`, `vertex_gemini`, `openai_compat`), `OK_NAMING_PRESET` (`compact`
+  default), `OK_NAMING_VERTEX_PROJECT`, `OK_NAMING_VERTEX_REGION` (`eu` default; EU-only pairs
+  validated at startup), `OK_NAMING_MODEL`, `OK_NAMING_BASE_URL` (HTTPS or loopback `Origin`), and
+  `OK_NAMING_API_KEY`.
+- **Naming privacy:** the graph worker uses titles, title-derived phrases, counts, year and citation
+  ranges and available paper roles. It does not check publication rights for individual titles.
+  Verify that the source permits this use before enabling a provider. The public path excludes
+  Semantic Scholar abstracts and TLDRs, including with a self-hosted model.
 - **Duplicate groups:** with duplicate groups, a seed's node is the paper that represents its group,
   and the provenance maps one to the other. Similarity search does not know the groups, so `attach`
   must leave out similar papers that do not represent theirs (or map them to their representatives).

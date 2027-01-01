@@ -1208,7 +1208,8 @@ async def test_names_come_from_whole_words() -> None:
         await GraphExplorePipeline(
             Loader(Subgraph(papers, citations)), namer=CachedClusterNamer(Summarizer())
         ).run(request(layers=1), generate_labels=True)
-        assert len(set(seen)) == 1 and len(seen) == 2
+        # Identical titles are deduplicated before reaching the summarizer.
+        assert len(seen) == 1
         return seen[0]
 
     assert await read("x" * 395 + " photosynthesis") == "x" * 395

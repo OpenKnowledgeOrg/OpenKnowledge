@@ -317,27 +317,147 @@ async def test_llm_labels_require_server_flag_and_degrade_when_budget_spent() ->
         assert parsed.provenance.naming_model is None
         assert summarizer.calls == 0
 
-    # With OK_GRAPH_LLM_LABELS=true, burst of 2 gets LLM labels; 3rd degrades to c-TF-IDF (200 OK).
+    # With OK_GRAPH_LLM_LABELS=true, burst of 2 generates LLM labels; when rate-limited (3rd+),
+    # cached graphs still get cached LLM labels while uncached graphs degrade to c-TF-IDF (200 OK).
+    class MultiLoader(FakeLoader):
+        async def load(self, request: GraphExploreRequest) -> Subgraph:
+            self.requests.append(request)
+            if request.seeds == ("1",):
+                return _sample_subgraph(count=4)
+            return self.subgraph
+
     summarizer2 = FakeSummarizer()
     pipeline2 = GraphExplorePipeline(
-        FakeLoader(),
+        MultiLoader(),
         scorer=OKScorerAdapter(),
         namer=CachedClusterNamer(summarizer=summarizer2),
     )
     async with graph_client(pipeline2, llm_labels=True) as client:
         r1 = await client.post(EXPLORE_APP, json={"seeds": ["1", "5"], "include_labels": True})
+        calls_after_r1 = summarizer2.calls
+        assert calls_after_r1 > 0
         r2 = await client.post(EXPLORE_APP, json={"seeds": ["1", "5"], "include_labels": True})
+        # 3rd request hits GRAPH_NAMING rate limit -> cache-only mode serves cached LLM labels.
         r3 = await client.post(EXPLORE_APP, json={"seeds": ["1", "5"], "include_labels": True})
-        assert [r1.status_code, r2.status_code, r3.status_code] == [200, 200, 200]
+        # 4th request hits GRAPH_NAMING rate limit on an uncached graph -> degrades to c-TF-IDF.
+        r4 = await client.post(EXPLORE_APP, json={"seeds": ["1"], "include_labels": True})
+        assert [r1.status_code, r2.status_code, r3.status_code, r4.status_code] == [
+            200,
+            200,
+            200,
+            200,
+        ]
         g1 = GraphExploreResponse.model_validate_json(r1.content, strict=True)
         g2 = GraphExploreResponse.model_validate_json(r2.content, strict=True)
         g3 = GraphExploreResponse.model_validate_json(r3.content, strict=True)
+        g4 = GraphExploreResponse.model_validate_json(r4.content, strict=True)
         assert g1.provenance.naming_model == "test-llm-v1"
         assert g2.provenance.naming_model == "test-llm-v1"
-        assert g3.provenance.naming_model is None
+        assert g3.provenance.naming_model == "test-llm-v1"
+        assert g4.provenance.naming_model is None
         assert all(
-            cluster.label_source == "ctfidf" for layer in g3.hierarchy for cluster in layer.clusters
+            cluster.label_source == "ctfidf" for layer in g4.hierarchy for cluster in layer.clusters
         )
+        # Neither r2, r3, nor r4 should have triggered new LLM calls.
+        assert summarizer2.calls == calls_after_r1
+
+
+@pytest.mark.parametrize("admission", [1, 2])
+async def test_slow_naming_bounds_admission_and_leaves_preparation_free(
+    monkeypatch: pytest.MonkeyPatch,
+    admission: int,
+) -> None:
+    monkeypatch.setattr(graph_worker, "MAX_NAMING_SLOTS", 1)
+    monkeypatch.setattr(graph_worker, "MAX_INFLIGHT_EXPLORES", admission)
+    naming_started = asyncio.Event()
+    release_naming = asyncio.Event()
+
+    class SlowSummarizer:
+        model_id = "slow-llm-v1"
+
+        async def summarize(self, cluster_input: ClusterNamingInput) -> ClusterLabel:
+            naming_started.set()
+            await release_naming.wait()
+            return ClusterLabel(label="Slow Topic", summary="Explained.", label_source="llm")
+
+    _clear_env(monkeypatch)
+    token = secrets.token_urlsafe(32)
+    monkeypatch.setenv("OK_EXPLORE_TOKEN", token)
+    loader = FakeLoader()
+    pipeline = GraphExplorePipeline(
+        loader, scorer=OKScorerAdapter(), namer=CachedClusterNamer(SlowSummarizer())
+    )
+    async with (
+        serving(graph_app(pipeline=pipeline)) as url,
+        httpx.AsyncClient(base_url=url, trust_env=False) as client,
+    ):
+        headers = {"Authorization": f"Bearer {token}", "X-OK-Generate-Labels": "1"}
+        body = {"seeds": ["1", "5"]}
+        first = asyncio.create_task(client.post(EXPLORE_WORKER, json=body, headers=headers))
+        await asyncio.wait_for(naming_started.wait(), timeout=2.0)
+        try:
+            async with asyncio.timeout(2):
+                plain = await client.post(
+                    EXPLORE_WORKER, json={**body, "include_labels": False}, headers=headers
+                )
+                if admission == 1:
+                    assert plain.status_code == 429
+                    assert len(loader.requests) == 1
+                else:
+                    assert plain.status_code == 200
+                    bypassed = await client.post(EXPLORE_WORKER, json=body, headers=headers)
+                    assert bypassed.status_code == 200
+                    graph = GraphExploreResponse.model_validate_json(bypassed.content)
+                    assert graph.provenance.naming_model is None
+        finally:
+            release_naming.set()
+        result = await first
+        assert result.status_code == 200
+        assert (
+            GraphExploreResponse.model_validate_json(result.content).provenance.naming_model
+            == "slow-llm-v1"
+        )
+
+
+async def test_slow_naming_respects_remaining_worker_deadline_instead_of_504(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(graph_worker, "EXPLORE_DEADLINE", 0.6)
+    monkeypatch.setattr(graph_worker, "RESPONSE_RESERVE", 0.15)
+
+    started = asyncio.Event()
+
+    class HangingSummarizer:
+        model_id = "hang-llm-v1"
+
+        async def summarize(self, cluster_input: ClusterNamingInput) -> ClusterLabel:
+            started.set()
+            await asyncio.sleep(5.0)
+            raise AssertionError("naming should have been cancelled")
+
+    _clear_env(monkeypatch)
+    token = secrets.token_urlsafe(32)
+    monkeypatch.setenv("OK_EXPLORE_TOKEN", token)
+    # Prepare takes 0.25s of 0.6s; remaining minus reserve caps naming -> 200 c-TF-IDF.
+    pipeline = GraphExplorePipeline(
+        FakeLoader(delay=0.25),
+        scorer=OKScorerAdapter(),
+        namer=CachedClusterNamer(summarizer=HangingSummarizer(), budget=5.0),
+    )
+    async with (
+        serving(graph_app(pipeline=pipeline)) as url,
+        httpx.AsyncClient(base_url=url, trust_env=False) as client,
+    ):
+        resp = await client.post(
+            EXPLORE_WORKER,
+            json={"seeds": ["1", "5"]},
+            headers={"Authorization": f"Bearer {token}", "X-OK-Generate-Labels": "1"},
+        )
+        assert started.is_set()
+        assert resp.status_code == 200
+        parsed = GraphExploreResponse.model_validate_json(resp.content, strict=True)
+        assert parsed.provenance.naming_model is None
+        assert all(c.label_source == "ctfidf" for layer in parsed.hierarchy for c in layer.clusters)
 
 
 async def test_large_graph_response_above_2mib_succeeds_and_above_12mib_fails(
