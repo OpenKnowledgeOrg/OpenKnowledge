@@ -13,7 +13,7 @@ from typing import Any, Literal
 
 import numpy as np
 import numpy.typing as npt
-from pydantic import BaseModel, ConfigDict, Field, NonNegativeFloat, PositiveInt
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeFloat, PositiveInt, model_validator
 
 from openknowledge_core.embedding_runs.models import GRANITE_R2_V1
 from openknowledge_core.embedding_runs.shards import l2_normalize
@@ -260,11 +260,21 @@ class ScenarioMetrics(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     scenario: str
-    recall_at_10: float
-    cold_p50_ms: NonNegativeFloat
-    cold_p95_ms: NonNegativeFloat
-    warm_p50_ms: NonNegativeFloat
-    warm_p95_ms: NonNegativeFloat
+    supported: bool = True
+    selectivity: float | None = Field(ge=0, le=1)
+    recall_at_10: float | None = Field(default=None, ge=0, le=1)
+    cold_p50_ms: NonNegativeFloat | None = None
+    cold_p95_ms: NonNegativeFloat | None = None
+    warm_p50_ms: NonNegativeFloat | None = None
+    warm_p95_ms: NonNegativeFloat | None = None
+
+    @model_validator(mode="after")
+    def _measured(self) -> ScenarioMetrics:
+        if self.supported != (self.selectivity is not None):
+            raise ValueError("supported filters require measured selectivity")
+        if bool(self.selectivity) != (self.recall_at_10 is not None):
+            raise ValueError("recall requires a nonempty ground truth")
+        return self
 
 
 class PilotRunResult(BaseModel):
@@ -280,13 +290,19 @@ class PilotRunResult(BaseModel):
     scenarios: list[ScenarioMetrics]
 
 
-def compute_recall_at_k(approx_ids: Sequence[int], exact_ids: Sequence[int], k: int = 10) -> float:
-    """Fraction of exact top-k neighbours recovered in the approximate top-k."""
+def compute_recall_at_k(
+    approx_ids: Sequence[int], exact_ids: Sequence[int], k: int = 10
+) -> float | None:
+    """Fraction of exact top-k neighbours recovered in the approximate top-k.
+
+    Returns ``None`` when ``exact_ids`` is empty so unsupported or zero-selectivity filter
+    scenarios (such as Phase 1 missing ``fields``/``archetypes``) are never masked as 1.0 recall.
+    """
     if k <= 0:
         raise ValueError("k must be positive")
     truth = set(exact_ids[:k])
     if not truth:
-        return 1.0
+        return None
     return len(truth & set(approx_ids[:k])) / len(truth)
 
 
@@ -366,7 +382,9 @@ def simulate_quantization_recall_offline(
             cand = np.argpartition(-approx_scores, cand_k - 1)[:cand_k]
             rescore = d_use[cand] @ q_use[q_idx]
             top_local = cand[np.argsort(-rescore, kind="stable")[:k]]
-            recalls.append(compute_recall_at_k([int(doc_ids[i]) for i in top_local], truth, k=k))
+            recall = compute_recall_at_k([int(doc_ids[i]) for i in top_local], truth, k=k)
+            if recall is not None:
+                recalls.append(recall)
         return round(statistics.mean(recalls), 4)
 
     return {

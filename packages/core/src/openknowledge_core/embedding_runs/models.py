@@ -480,6 +480,7 @@ class PaperMetadataPayload(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     year: int | None = None
+    citation_count: NonNegativeInt | None = None
     fields: tuple[str, ...] = ()
     archetypes: tuple[str, ...] = ()
     is_open_access: bool | None = None
@@ -494,6 +495,8 @@ class VectorFilter(BaseModel):
     year_min: int | None = None
     year_max: int | None = None
     """Inclusive, like ``year_min``."""
+    citation_count_min: NonNegativeInt | None = None
+    """Inclusive minimum citation count."""
     fields: Annotated[tuple[str, ...], Field(min_length=1)] | None = None
     """The paper has at least one of these."""
     archetypes: Annotated[tuple[str, ...], Field(min_length=1)] | None = None
@@ -510,9 +513,14 @@ class VectorFilter(BaseModel):
 
     def matches(self, paper: PaperMetadataPayload) -> bool:
         year = paper.year
+        citations = paper.citation_count
         return (
             (self.year_min is None or (year is not None and year >= self.year_min))
             and (self.year_max is None or (year is not None and year <= self.year_max))
+            and (
+                self.citation_count_min is None
+                or (citations is not None and citations >= self.citation_count_min)
+            )
             and (self.fields is None or not set(self.fields).isdisjoint(paper.fields))
             and (self.archetypes is None or not set(self.archetypes).isdisjoint(paper.archetypes))
             and (self.is_open_access is None or paper.is_open_access == self.is_open_access)

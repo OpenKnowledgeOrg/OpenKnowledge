@@ -9,6 +9,8 @@ This document defines the execution plan, stop-gates, sizing math, and pilot har
 ### Benchmark design
 The offline evaluation harness lives in `tests/search_quality/semantic.py` (invoked via
 `python -m tests.search_quality semantic-synthetic` or `semantic-eval <pools.jsonl>`).
+For centered ranking and calibration, append the same independently sampled `.npy` mean and
+the SHA-256 of its little-endian float32 values to `semantic-eval`. Without them replay is raw only.
 
 - **Model parity:** `GRANITE_R2_V1` (`ibm-granite/granite-embedding-english-r2`, revision
   `47ea694b257b703fee9253d75c2b1f2985180498`, CLS pooling, `collapse-whitespace-strip` cleaning,
@@ -62,6 +64,23 @@ data (including human-verified topic judgments):
 3. Stage-2 p95 latency overhead (`encode + citation + vector_fetch + rescore`) stays `<= 300 ms`
    and total p95 stays `<= 1200 ms`.
 4. Rankings are deterministic across repeated runs.
+
+### Building a frozen generation
+
+Apply ClickHouse migration 00058 before enabling the manual Prefect flows. Set
+`OKP_VECTOR_VALIDATION_REPORT_KEY` to the passed run report in `OKP_VECTOR_CURATED_BUCKET`.
+Before each submission, set `OKP_VECTOR_TARGET_FREE_BYTES` from the Qdrant data volume and
+`OKP_VECTOR_REQUIRED_FREE_BYTES` for the remaining build and merges. Allow for any retained
+collection. The control VM cannot measure remote free space.
+
+- `okp vector submit` exports missing metadata shards, prepares Qdrant and queues fp16 loads
+  from GCS. Rerun after interrupted jobs finish. Workers need private HTTP access to
+  `OKP_QDRANT_URL` and read access to the plan, metadata, vectors and any mean, plus permission
+  to create receipts. Centered builds need `OKP_VECTOR_CORPUS_MEAN_PATH` on control and the
+  same artifact at `OKP_VECTOR_CORPUS_MEAN_KEY` in GCS, pinned by `OKP_VECTOR_CORPUS_MEAN_SHA256`.
+- After Batch finishes, `okp vector finalize --collection <name>` checks coverage, enables
+  indexing, probes retrieval and publishes the alias. Use `--take-snapshot` only with space
+  for a full node-local copy. Restore a lost collection before reusing its receipts.
 
 ## 2. Workstream B: Cheaper/Slower Qdrant vs. 64 GiB Qdrant vs. LanceDB `IVF_RQ`
 

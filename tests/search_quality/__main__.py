@@ -7,7 +7,7 @@ credentials (read-only access to the ``papers`` alias, see ``services/README.md`
         uv run python -m tests.search_quality run [variant|baseline [kind ...]] > results.jsonl
     uv run python -m tests.search_quality report results.jsonl [baseline.jsonl]
     uv run python -m tests.search_quality semantic-synthetic
-    uv run python -m tests.search_quality semantic-eval pools.jsonl [corpus_mean.npy]
+    uv run python -m tests.search_quality semantic-eval pools.jsonl [corpus_mean.npy mean_sha256]
     uv run python -m tests.search_quality resolve   # expected corpus IDs from DOIs and arXiv IDs
     uv run python -m tests.search_quality sample    # draw the ordinary papers again (sample.py)
 
@@ -409,10 +409,10 @@ def main() -> None:
             from tests.search_quality.semantic import run_eval_cli
 
             print(run_eval_cli(Path(path), JUDGMENTS))
-        case ["semantic-eval", path, mean_path]:
+        case ["semantic-eval", path, mean_path, mean_sha256]:
             from tests.search_quality.semantic import run_eval_cli
 
-            print(run_eval_cli(Path(path), JUDGMENTS, Path(mean_path)))
+            print(run_eval_cli(Path(path), JUDGMENTS, Path(mean_path), mean_sha256))
         case _:
             sys.exit(__doc__)
 

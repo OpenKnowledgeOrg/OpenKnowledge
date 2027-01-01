@@ -16,6 +16,7 @@ gcs = [
 ]
 semantic-scholar = ["httpx>=0.28,<1"]
 openalex = ["httpx>=0.28,<1"]
+qdrant = ["httpx>=0.28,<1"]
 # pyarrow is imported directly, in the range openknowledge-contracts requires.
 clickhouse = ["httpx>=0.28,<1", "pyarrow>=27,<28"]
 batch = ["gcloud-aio-auth>=5.4.4,<6", "aiohttp>=3.12,<4"]

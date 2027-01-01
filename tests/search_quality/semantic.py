@@ -31,6 +31,11 @@ from openknowledge_core.embedding_runs.shards import (
     quantize_int8,
     render,
 )
+from openknowledge_core.vectors.models import (
+    corpus_mean_digest,
+    load_corpus_mean,
+    transform_vector,
+)
 from services.graph.scoring.models import CosineReference
 
 # Read-only ClickHouse SQL templates used only during explicit operator capture.
@@ -214,19 +219,20 @@ def estimate_corpus_mean(vectors: npt.NDArray[np.float32]) -> npt.NDArray[np.flo
 def center_vectors(
     vectors: npt.NDArray[np.float32], corpus_mean: npt.NDArray[np.float32]
 ) -> npt.NDArray[np.float32]:
-    """Subtract the corpus mean from unit vectors and re-normalize to unit length."""
+    """Subtract the corpus mean from unit vectors and re-normalize via the shared core transform."""
     rows = np.asarray(vectors, dtype=np.float32)
     single = rows.ndim == 1
     matrix = rows.reshape(1, -1) if single else rows
-    if matrix.shape[1] != corpus_mean.shape[0]:
-        raise ValueError(
-            f"vector dim {matrix.shape[1]} does not match corpus mean dim {corpus_mean.shape[0]}"
+    dim = int(corpus_mean.shape[0])
+    if matrix.shape[1] != dim:
+        raise ValueError(f"vector dim {matrix.shape[1]} does not match corpus mean dim {dim}")
+    centered = np.zeros_like(matrix, dtype=np.float32)
+    for idx in range(matrix.shape[0]):
+        out = transform_vector(
+            matrix[idx], dim=dim, transform_mode="corpus_centered", corpus_mean=corpus_mean
         )
-    unit = l2_normalize(matrix)
-    nonzero = np.linalg.norm(unit, axis=1) > 0
-    centered = np.zeros_like(unit)
-    if np.any(nonzero):
-        centered[nonzero] = l2_normalize(unit[nonzero] - corpus_mean.astype(np.float32)[None, :])
+        if out is not None:
+            centered[idx] = out
     return centered[0] if single else centered
 
 
@@ -521,20 +527,23 @@ def calibrate_cosine_references(
     judgments: Mapping[str, Mapping[str, int]],
     *,
     corpus_mean: npt.NDArray[np.float32] | None = None,
+    corpus_mean_sha256: str | None = None,
     max_pairs_per_query: int = 200,
 ) -> list[CosineCalibration]:
     """Measure Granite R2 query-paper and paper-paper CosineReferences for raw and centered modes.
 
-    - ``query_paper``: related = grade-2 judged hits; unrelated = grade-0 hits (and cross-query
-      mismatched papers when needed).
-    - ``paper_paper``: related = pairs of grade-2 papers sharing a topic query; unrelated = pairs
-      of papers drawn from different topic queries.
+    Requires an explicit immutable ``corpus_mean`` (optionally SHA-256 verified) whenever
+    evaluating ``corpus_centered`` mode — never silently re-estimated from the calibration subset.
     """
-    # Collect normalized vectors per topic query for grade-2 (related) and grade-0 (unrelated).
+    if corpus_mean is not None and corpus_mean_sha256 is not None:
+        actual = corpus_mean_digest(corpus_mean)
+        if actual != corpus_mean_sha256:
+            raise ValueError(
+                f"corpus_mean digest {actual} does not match expected {corpus_mean_sha256}"
+            )
     query_records: list[
         tuple[npt.NDArray[np.float32], list[npt.NDArray[np.float32]], list[npt.NDArray[np.float32]]]
     ] = []
-    all_doc_vecs: list[npt.NDArray[np.float32]] = []
     for pool in pools:
         if pool.expect or pool.q not in judgments or pool.language != "en":
             continue
@@ -547,7 +556,6 @@ def calibrate_cosine_references(
             if not present[idx]:
                 continue
             vec = mat[idx]
-            all_doc_vecs.append(vec)
             grade = q_grades.get(cand.corpusid)
             if grade == 2:
                 rel_vecs.append(vec)
@@ -561,11 +569,10 @@ def calibrate_cosine_references(
             "need at least 2 judged English topic queries with grade-2 and grade-0 hits"
         )
 
-    if corpus_mean is None:
-        corpus_mean = estimate_corpus_mean(np.vstack(all_doc_vecs))
-
     calibrations: list[CosineCalibration] = []
-    modes: tuple[Literal["raw", "corpus_centered"], ...] = ("raw", "corpus_centered")
+    modes: tuple[Literal["raw", "corpus_centered"], ...] = (
+        ("raw", "corpus_centered") if corpus_mean is not None else ("raw",)
+    )
     for mode in modes:
         qp_rel: list[float] = []
         qp_unrel: list[float] = []
@@ -579,6 +586,7 @@ def calibrate_cosine_references(
             rel_m = np.vstack(rel_list)
             unrel_m = np.vstack(unrel_list)
             if mode == "corpus_centered":
+                assert corpus_mean is not None
                 q_t = center_vectors(q_vec, corpus_mean)
                 rel_t = center_vectors(rel_m, corpus_mean)
                 unrel_t = center_vectors(unrel_m, corpus_mean)
@@ -808,22 +816,33 @@ def evaluate_pools(
     judgments: Mapping[str, Mapping[str, int]],
     *,
     corpus_mean: npt.NDArray[np.float32] | None = None,
+    corpus_mean_sha256: str | None = None,
     variants: Sequence[RescoreVariant] = RESCORE_VARIANTS,
     rrf_k: int = DEFAULT_RRF_K,
     citation_weight: float = DEFAULT_CIT_WEIGHT,
     thresholds: StopGateThresholds = DEFAULT_STOP_GATE,
 ) -> list[VariantReport]:
-    """Evaluate all requested variants over a sequence of captured QueryPools."""
+    """Evaluate all requested variants over a sequence of captured QueryPools.
+
+    Centered variants require an explicit immutable ``corpus_mean`` (optionally SHA-256 verified)
+    so ranking and calibration never silently compute different means from candidate pools.
+    """
     if not pools:
         raise ValueError("evaluate_pools requires at least one QueryPool")
-    if corpus_mean is None:
-        all_vecs: list[npt.NDArray[np.float32]] = []
-        for pool in pools:
-            mat, present = _extract_candidate_vectors(pool.candidates, dim=len(pool.query_vector))
-            if np.any(present):
-                all_vecs.append(mat[present])
-        if all_vecs:
-            corpus_mean = estimate_corpus_mean(np.vstack(all_vecs))
+    needs_centered = any(
+        v in ("cosine_centered", "rrf_centered", "rrf_centered_cit") for v in variants
+    )
+    if needs_centered and corpus_mean is None:
+        raise ValueError(
+            "centered variants require an explicit immutable corpus_mean artifact "
+            "(do not estimate corpus_mean from biased candidate pools)"
+        )
+    if corpus_mean is not None and corpus_mean_sha256 is not None:
+        actual = corpus_mean_digest(corpus_mean)
+        if actual != corpus_mean_sha256:
+            raise ValueError(
+                f"corpus_mean digest {actual} does not match expected {corpus_mean_sha256}"
+            )
 
     ordered_variants: list[RescoreVariant] = ["bm25", *(v for v in variants if v != "bm25")]
     ranked_by_variant: dict[RescoreVariant, list[RankedQueryResult]] = {}
@@ -1183,16 +1202,36 @@ def run_synthetic_cli() -> str:
     )
 
 
-def run_eval_cli(pools_path: Path, judgments_path: Path, mean_path: Path | None = None) -> str:
+def run_eval_cli(
+    pools_path: Path,
+    judgments_path: Path,
+    mean_path: Path | None = None,
+    mean_sha256: str | None = None,
+) -> str:
+    if (mean_path is None) != (mean_sha256 is None):
+        raise ValueError("supply the corpus mean artifact and its expected SHA-256 together")
     pools = load_pools(pools_path)
     judgments = cast(dict[str, dict[str, int]], json.loads(judgments_path.read_text()))
     corpus_mean: npt.NDArray[np.float32] | None = None
     if mean_path is not None:
-        corpus_mean = np.asarray(np.load(mean_path), dtype=np.float32)
-    reports = evaluate_pools(pools, judgments, corpus_mean=corpus_mean)
+        corpus_mean = load_corpus_mean(mean_path, dim=DIM, expected_sha256=mean_sha256)
+    variants: tuple[RescoreVariant, ...] = (
+        RESCORE_VARIANTS
+        if corpus_mean is not None
+        else ("bm25", "cosine_raw", "rrf_raw", "rrf_raw_cit")
+    )
+    reports = evaluate_pools(
+        pools,
+        judgments,
+        corpus_mean=corpus_mean,
+        corpus_mean_sha256=mean_sha256,
+        variants=variants,
+    )
     out = format_report(reports, header=f"Offline Stage-2 evaluation: {pools_path.name}")
     try:
-        calibrations = calibrate_cosine_references(pools, judgments, corpus_mean=corpus_mean)
+        calibrations = calibrate_cosine_references(
+            pools, judgments, corpus_mean=corpus_mean, corpus_mean_sha256=mean_sha256
+        )
         out += "\n\nOK-Score CosineReference calibration:\n" + format_calibrations(calibrations)
     except ValueError as exc:
         out += f"\n\nCosineReference calibration skipped: {exc}"

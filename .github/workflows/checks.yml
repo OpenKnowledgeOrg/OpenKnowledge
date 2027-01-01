@@ -102,6 +102,10 @@ jobs:
             module: openknowledge_adapters.duckdb
             tests: packages/adapters/tests/duckdb
           - package: openknowledge-adapters
+            extra: qdrant
+            module: openknowledge_adapters.qdrant
+            tests: packages/adapters/tests/qdrant
+          - package: openknowledge-adapters
             extra: opensearch
             module: openknowledge_adapters.opensearch
             tests: packages/adapters/tests/opensearch

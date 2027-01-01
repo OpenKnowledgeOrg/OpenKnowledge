@@ -237,3 +237,72 @@ class CitationIntentSettings(CommonSettings):
     citation_intent_batch_size: int = Field(default=32, ge=1, le=1024)
     citation_intent_require_gpu: bool = False
     citation_intent_allow_unapproved: bool = False
+
+
+class QdrantVectorSettings(CommonSettings):
+    """Qdrant-only settings for Cloud Batch shard workers (no ClickHouse credentials needed)."""
+
+    qdrant_url: HttpUrl
+    qdrant_api_key: SecretStr | None = Field(default=None, validation_alias="QDRANT_API_KEY")
+    qdrant_timeout_seconds: PositiveFloat = 15.0
+    qdrant_upsert_timeout_seconds: PositiveFloat = 120.0
+    qdrant_snapshot_timeout_seconds: PositiveFloat = 1800.0
+    qdrant_rescore_oversampling: PositiveFloat = 4.0
+    vector_embedding_run: str = "granite-r2-v1"
+    vector_transform_mode: Literal["raw", "corpus_centered"] = "raw"
+    vector_corpus_mean_path: str | None = None
+    """Path to immutable float32 .npy corpus mean when vector_transform_mode=corpus_centered."""
+    vector_corpus_mean_sha256: str | None = None
+    vector_shards: PositiveInt = 4
+    vector_quantization_mode: Literal["binary", "scalar", "turbo"] = "binary"
+    vector_quantization_bits: Literal["1bit", "1.5bit", "2bit", "int8"] = "1.5bit"
+    vector_quantization_always_ram: bool = True
+    vector_use_memory_tiers: bool = False
+    """Require Qdrant 1.20+ memory tiers when True (with vector_quantization_mode='turbo')."""
+    vector_datatype: Literal["float16", "float32", "turbo8", "turbo4"] = "float16"
+    vector_min_expected_papers: PositiveInt | None = None
+    vector_poll_interval_seconds: PositiveFloat = 5.0
+    vector_wait_timeout_seconds: PositiveFloat = 14_400.0
+    """Finalization HNSW build wait timeout (4 hours default for 242M full-corpus builds)."""
+
+    @field_validator("qdrant_url")
+    @classmethod
+    def _qdrant_url_without_credentials(cls, url: HttpUrl) -> HttpUrl:
+        if url.username is not None or url.password is not None:
+            raise ValueError("must not carry a user or password")
+        return url
+
+
+class VectorIndexSettings(QdrantVectorSettings, ClickHouseSettings):
+    """Qdrant + ClickHouse settings for control-VM export, finalize, inspect, publish, snapshot."""
+
+    vector_curated_bucket: BucketName | None = None
+    vector_artifacts_prefix: str = "vectors/generations"
+    vector_read_bytes_per_second: PositiveInt = 60_000_000
+    vector_export_part_seconds: PositiveInt = 3600
+
+
+class VectorBatchSettings(VectorIndexSettings):
+    """Thin control-VM Prefect orchestration submitting sharded vector loads to Cloud Batch."""
+
+    vector_curated_bucket: BucketName  # pyright: ignore[reportIncompatibleVariableOverride, reportGeneralTypeIssues]
+    image_digest: ImageDigest  # pyright: ignore[reportIncompatibleVariableOverride, reportGeneralTypeIssues]
+    batch_project: str
+    batch_region: str
+    batch_network: str
+    vector_validation_report_key: str
+    vector_required_free_bytes: PositiveInt
+    vector_target_free_bytes: PositiveInt
+    """Free bytes measured on the Qdrant data volume before this submission or resume."""
+    vector_batch_service_account: str
+    vector_batch_subnetwork: str
+    vector_batch_image_repository: str
+    vector_batch_qdrant_api_key_secret: str | None = None
+    vector_batch_machine_type: str = "e2-standard-4"
+    vector_batch_provisioning_model: Literal["SPOT", "STANDARD"] = "SPOT"
+    vector_batch_parallelism: PositiveInt = 4
+    vector_batch_max_run_seconds: PositiveInt = 3600
+    vector_batch_max_retries: int = Field(2, ge=0, le=10)
+    vector_batch_boot_disk_gb: PositiveInt = 32
+    vector_corpus_mean_key: str | None = None
+    """GCS key inside vector_curated_bucket for the immutable .npy corpus mean artifact."""

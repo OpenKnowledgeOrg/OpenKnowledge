@@ -1,0 +1,501 @@
+"""Pipeline tests for pinned Batch vector orchestration, admission safety, and CLI wiring."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import replace
+from datetime import UTC, datetime
+from uuid import UUID
+
+import pytest
+from click.testing import CliRunner
+from prefect import flow
+
+from openknowledge_contracts.vectors import PAPERS_VECTORS, VectorContract
+from openknowledge_core.embedding_runs.models import GRANITE_R2_V1, JobSummary, RunConfig
+from openknowledge_core.vectors import (
+    GenerationInspection,
+    SnapshotDescription,
+    VectorGenerationManifest,
+    VectorIndexed,
+    VectorIndexService,
+    VectorLoadJob,
+    VectorPoint,
+    VectorRejected,
+    VectorShardReceipt,
+    VectorState,
+)
+from openknowledge_pipelines import admission, cli, deployments
+from openknowledge_pipelines.flows.vector_index import (
+    VectorIndexResult,
+    reconcile_vector_generation,
+    submit_vector_generation,
+)
+
+_DEFAULT_PAPERS_UUID = UUID(int=1)
+
+
+class _FakeSink:
+    def __init__(self, *, assert_outside_admission: bool = True) -> None:
+        self.prepared: list[str] = []
+        self.points: dict[str, dict[int, VectorPoint]] = {}
+        self.alias_target: str | None = None
+        self.snapshots: list[str] = []
+        self.assert_outside_admission = assert_outside_admission
+        self.finalize_slots_observed: list[int] = []
+        self.snapshot_slots_observed: list[int] = []
+        self.probes_observed: list[Sequence[float] | None] = []
+
+    async def prepare_generation(self, collection: str, contract: VectorContract) -> bool:
+        created = collection not in self.points
+        self.prepared.append(collection)
+        self.points.setdefault(collection, {})
+        return created
+
+    async def write_batch(self, collection: str, points: Sequence[VectorPoint]) -> None:
+        for p in points:
+            self.points[collection][p.corpusid] = p
+
+    async def finalize(
+        self,
+        collection: str,
+        contract: VectorContract,
+        *,
+        expected_points: int | None = None,
+        probe_vector: Sequence[float] | None = None,
+        poll_interval_seconds: float = 5.0,
+        wait_timeout_seconds: float = 3600.0,
+    ) -> GenerationInspection:
+        slots = admission.status().active_slots
+        self.finalize_slots_observed.append(slots)
+        self.probes_observed.append(probe_vector)
+        if self.assert_outside_admission:
+            assert slots == 0, "finalize must run OUTSIDE admission so deploys can drain"
+        count = len(self.points.get(collection, {}))
+        if expected_points is not None and count != expected_points:
+            raise VectorRejected(f"expected {expected_points} points, got {count}")
+        return GenerationInspection(
+            collection=collection,
+            status="green",
+            optimizer_ok=True,
+            points_count=count,
+            indexed_vectors_count=count,
+            smoke_query_ok=probe_vector is not None,
+        )
+
+    async def inspect(
+        self, collection: str, contract: VectorContract
+    ) -> GenerationInspection | None:
+        if collection not in self.points:
+            return None
+        count = len(self.points[collection])
+        return GenerationInspection(
+            collection=collection,
+            status="green",
+            optimizer_ok=True,
+            points_count=count,
+            indexed_vectors_count=count,
+            alias_target=self.alias_target,
+        )
+
+    async def publish(self, alias: str, collection: str) -> None:
+        assert admission.status().active_slots == 1
+        self.alias_target = collection
+
+    async def create_snapshot(self, collection: str) -> SnapshotDescription:
+        slots = admission.status().active_slots
+        self.snapshot_slots_observed.append(slots)
+        if self.assert_outside_admission:
+            assert slots == 0, "snapshot must run OUTSIDE admission so deploys can drain"
+        self.snapshots.append(collection)
+        return SnapshotDescription(name=f"{collection}.snapshot", size_bytes=99)
+
+
+class _FakeProgress:
+    def __init__(self, papers_uuid: UUID = _DEFAULT_PAPERS_UUID) -> None:
+        self.papers_uuid = papers_uuid
+        self.rows: list[VectorIndexed] = []
+        self.manifest = {0: {10: 2}, 1: {20: 1}}
+
+    async def state(self, embedding_run: str) -> VectorState:
+        return VectorState(
+            embedding_run=embedding_run,
+            vector_manifest=dict(self.manifest),
+            papers_uuid=self.papers_uuid,
+            papers_release="2026-12-08",
+        )
+
+    async def receipts(self) -> list[VectorIndexed]:
+        return list(self.rows)
+
+    async def record(self, receipt: VectorIndexed) -> None:
+        self.rows.append(receipt)
+
+
+class _FakeBatchJobs:
+    def __init__(self) -> None:
+        self.submitted: list[VectorLoadJob] = []
+        self.active: list[str] = []
+
+    async def submit_vector_load(self, job: VectorLoadJob) -> str:
+        self.submitted.append(job)
+        return f"projects/p/locations/r/jobs/vec-{job.generation_id}"
+
+    async def active_vector_jobs(self, collection: str) -> list[str]:
+        return list(self.active)
+
+    async def describe(self, name: str) -> JobSummary:
+        return JobSummary(
+            name=name,
+            state="SUCCEEDED",
+            tasks={"SUCCEEDED": 1},
+            run_seconds=10.0,
+            labels={},
+        )
+
+
+class _FakeShardArtifacts:
+    def __init__(self, *, metadata_shards: set[int]) -> None:
+        self.metadata_shards = set(metadata_shards)
+        self.manifests: dict[str, VectorGenerationManifest] = {}
+        self.receipts: dict[tuple[str, int], VectorShardReceipt] = {}
+
+    async def read_shard_bytes(
+        self, bucket: str, run: str, shard: int, *, expected_generation: int | None = None
+    ) -> tuple[bytes, int]:
+        return b"", expected_generation or 1
+
+    async def read_metadata_parquet(self, bucket: str, prefix: str, shard: int) -> bytes:
+        return b""
+
+    async def metadata_exists(self, bucket: str, prefix: str, shard: int) -> bool:
+        return shard in self.metadata_shards
+
+    async def read_bytes(self, bucket: str, name: str) -> bytes:
+        return b""
+
+    async def write_generation_manifest(
+        self, bucket: str, artifacts_prefix: str, manifest: VectorGenerationManifest
+    ) -> None:
+        self.manifests[manifest.generation_id] = manifest
+
+    async def read_generation_manifest(
+        self, bucket: str, artifacts_prefix: str, generation_id: str
+    ) -> VectorGenerationManifest:
+        return self.manifests[generation_id]
+
+    async def write_shard_receipt(
+        self, bucket: str, artifacts_prefix: str, receipt: VectorShardReceipt
+    ) -> None:
+        self.receipts[(receipt.generation_id, receipt.shard)] = receipt
+
+    async def read_shard_receipt(
+        self, bucket: str, artifacts_prefix: str, generation_id: str, shard: int
+    ) -> VectorShardReceipt | None:
+        return self.receipts.get((generation_id, shard))
+
+    async def run_config(self, run: str) -> RunConfig:
+        return GRANITE_R2_V1
+
+
+@pytest.mark.usefixtures("prefect_server")
+async def test_submit_and_reconcile_enforces_complete_shards_and_releases_admission() -> None:
+    contract = replace(PAPERS_VECTORS, dim=4)
+    sink = _FakeSink(assert_outside_admission=True)
+    progress = _FakeProgress()
+    jobs = _FakeBatchJobs()
+    artifacts = _FakeShardArtifacts(metadata_shards={0})
+    service = VectorIndexService(sink=sink, contract=contract, snapshots=sink)
+
+    @flow(persist_result=False)
+    async def submit_flow() -> VectorIndexResult:
+        return await submit_vector_generation(
+            service,
+            progress,
+            jobs,
+            artifacts,
+            execution=lambda: admission.execution(release_on_exception=True),
+            curated_bucket="example-project-curated",
+            artifacts_prefix="vectors/generations",
+            image_digest="sha256:" + "a" * 64,
+            qdrant_url="http://192.0.2.10:6333",
+        )
+
+    # Missing exported metadata for shard 1 blocks submission!
+    with pytest.raises(VectorRejected, match="exported metadata Parquet missing"):
+        await submit_flow()
+    assert not jobs.submitted
+
+    # Once all metadata shards exist, submit writes pinned plan.json and launches Batch.
+    artifacts.metadata_shards.add(1)
+    submitted = await submit_flow()
+    assert submitted.outcome == "submitted" and submitted.collection is not None
+    assert submitted.generation_id is not None
+    assert submitted.generation_id in artifacts.manifests
+    assert jobs.submitted[0].shards == (0, 1)
+    assert admission.status().active_slots == 0
+
+    @flow(persist_result=False)
+    async def reconcile_flow() -> VectorIndexResult:
+        assert submitted.collection is not None
+        return await reconcile_vector_generation(
+            service,
+            progress,
+            execution=lambda: admission.execution(release_on_exception=True),
+            collection=submitted.collection,
+            jobs=jobs,
+            shard_reader=artifacts,
+            curated_bucket="example-project-curated",
+            artifacts_prefix="vectors/generations",
+            take_snapshot=True,
+        )
+
+    # 1) Refuses reconcile while Batch job is still active!
+    jobs.active = ["projects/p/locations/r/jobs/running"]
+    with pytest.raises(VectorRejected, match="while Batch job"):
+        await reconcile_flow()
+    jobs.active = []
+
+    # 2) Refuses partial load when shard 1 has no durable GCS receipt!
+    now = datetime.now(UTC)
+    sink.points[submitted.collection][1] = VectorPoint(corpusid=1, vector=(1.0, 0.0, 0.0, 0.0))
+    sink.points[submitted.collection][2] = VectorPoint(corpusid=2, vector=(0.0, 1.0, 0.0, 0.0))
+    await artifacts.write_shard_receipt(
+        "example-project-curated",
+        "vectors/generations",
+        VectorShardReceipt(
+            generation_id=submitted.generation_id,
+            collection=submitted.collection,
+            shard=0,
+            vectors_generation=10,
+            upserted=2,
+            completed_at=now,
+        ),
+    )
+    with pytest.raises(VectorRejected, match="no durable receipt"):
+        await reconcile_flow()
+    assert sink.alias_target is None
+
+    # Resubmit skips shard 0 (already receipted) and submits ONLY shard 1!
+    resubmitted = await submit_flow()
+    assert resubmitted.outcome == "submitted"
+    assert jobs.submitted[-1].shards == (1,)
+
+    # 3) Write shard 1 with matching generation, then test manifest drift refusal!
+    sink.points[submitted.collection][3] = VectorPoint(corpusid=3, vector=(0.0, 0.0, 1.0, 0.0))
+    await artifacts.write_shard_receipt(
+        "example-project-curated",
+        "vectors/generations",
+        VectorShardReceipt(
+            generation_id=submitted.generation_id,
+            collection=submitted.collection,
+            shard=1,
+            vectors_generation=20,
+            upserted=1,
+            completed_at=now,
+        ),
+    )
+    gen = submitted.generation_id
+    original = artifacts.manifests[gen]
+    artifacts.manifests[gen] = original.model_copy(update={"vector_manifest": {0: {10: 2}}})
+    with pytest.raises(VectorRejected, match="generation manifest"):
+        await reconcile_flow()
+    artifacts.manifests[gen] = original
+    receipt = artifacts.receipts[gen, 0]
+    for change in ({"collection": "other"}, {"upserted": 1}):
+        artifacts.receipts[gen, 0] = receipt.model_copy(update=change)
+        with pytest.raises(VectorRejected, match="receipt identity or row count"):
+            await reconcile_flow()
+    artifacts.receipts[gen, 0] = receipt
+    progress.manifest = {0: {10: 2}, 1: {21: 1}}
+    with pytest.raises(VectorRejected, match="manifest drifted"):
+        await reconcile_flow()
+    assert sink.alias_target is None
+
+    # 4) With matching manifest & all 3 points accounted for, finalize & snapshot run outside
+    #    admission with a unit smoke probe, then alias publishes atomically!
+    progress.manifest = {0: {10: 2}, 1: {20: 1}}
+    published = await reconcile_flow()
+    assert published.outcome == "published"
+    assert published.expected_points == 3
+    assert published.snapshot_name == f"{submitted.collection}.snapshot"
+    assert sink.finalize_slots_observed[-1] == 0
+    assert sink.snapshot_slots_observed[-1] == 0
+    assert sink.probes_observed[-1] == (1.0, 0.0, 0.0, 0.0)
+    assert sink.alias_target == submitted.collection
+    assert admission.status().active_slots == 0
+    assert [r.kind for r in progress.rows] == ["started", "complete"]
+    assert (await submit_flow()).outcome == "current"
+    sink.alias_target = "other"
+    jobs.active = ["running"]
+    with pytest.raises(VectorRejected, match="active Batch"):
+        await submit_flow()
+    jobs.active = []
+    del sink.points[submitted.collection][3]
+    with pytest.raises(VectorRejected, match="incomplete"):
+        await submit_flow()
+    assert sink.alias_target == "other"
+
+
+def test_vector_cli_group_and_deployments_registered() -> None:
+    assert deployments.QDRANT_LIMIT == "qdrant"
+    assert callable(deployments.vector_index_submit)
+    assert callable(deployments.vector_index_reconcile)
+
+    runner = CliRunner()
+    help_res = runner.invoke(cli.main, ["vector", "--help"])
+    assert help_res.exit_code == 0
+    for cmd in ("export-metadata", "load-shard", "submit", "finalize", "inspect", "snapshot"):
+        assert cmd in help_res.output
+
+    # load-shard rejects missing --shard / OKP_SHARDS cleanly.
+    bad = runner.invoke(
+        cli.main,
+        [
+            "vector",
+            "load-shard",
+            "--collection",
+            "c",
+            "--generation-id",
+            "g",
+            "--run",
+            "granite-r2-v1",
+            "--bucket",
+            "example-project-curated",
+        ],
+    )
+    assert bad.exit_code != 0 and "OKP_SHARDS" in bad.output
+
+
+def test_export_to_batch_worker_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pass actual exported Parquet and Batch commands through the worker CLI and GCS reader."""
+    import asyncio
+    import json
+    from contextlib import nullcontext
+    from functools import partial
+    from io import BytesIO
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import httpx
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from openknowledge_adapters import batch, clickhouse, gcs, qdrant
+    from openknowledge_contracts.manifests import ObjectPath
+    from openknowledge_core.embedding_runs.shards import ShardText, vector_table
+    from openknowledge_pipelines import bootstrap
+    from openknowledge_pipelines.settings import VectorBatchSettings
+    from tests.fakes.ports import FakeStore
+
+    bucket = "test-curated"
+    store = FakeStore()
+    jobs = _FakeBatchJobs()
+    sink = _FakeSink()
+    cfg = GRANITE_R2_V1
+    vectors = vector_table(
+        cfg,
+        ShardText((42,), ("s2_abstract",), ("sample",), 0),
+        [1],
+        np.ones((1, cfg.dim), dtype=np.float32),
+        input_sha="0" * 64,
+    )
+    buf = BytesIO()
+    pq.write_table(vectors, buf)  # pyright: ignore[reportUnknownMemberType]
+    generation = store.put(
+        ObjectPath(bucket=bucket, name=f"embeddings/{cfg.run}/vectors/shard-000000.parquet"),
+        buf.getvalue(),
+    )
+    report = {
+        "run": cfg.run,
+        "config_sha256": cfg.sha256,
+        "shards": [0],
+        "passed": True,
+        "failures": [],
+        "checks": [{"shard": 0, "status": "done", "vectors_generation": generation, "rows": 1}],
+        "written_at": datetime.now(UTC).isoformat(),
+    }
+    store.put(ObjectPath(bucket=bucket, name="report.json"), json.dumps(report).encode())
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sql = request.url.params.get("query") or request.content.decode()
+        if "FROM applied" in sql:
+            return httpx.Response(
+                200, json={"target_uuid": str(_DEFAULT_PAPERS_UUID), "release": "2026-12-08"}
+            )
+        if "system.tables" in sql:
+            return httpx.Response(
+                200, json={"name": "papers", "uuid": str(_DEFAULT_PAPERS_UUID), "block": 1}
+            )
+        if "paper_vectors FINAL" in sql:
+            return httpx.Response(200, json={"shard": 0, "generation": generation, "papers": 1})
+        if "vector_indexed" in sql:
+            return httpx.Response(200, text="")
+        assert "FORMAT Parquet" in sql
+        metadata = BytesIO()
+        pq.write_table(  # pyright: ignore[reportUnknownMemberType]
+            pa.table(  # pyright: ignore[reportUnknownMemberType]
+                {"corpusid": [42], "year": [2025], "citation_count": [7], "is_open_access": [True]}
+            ),
+            metadata,
+        )
+        return httpx.Response(200, content=metadata.getvalue())
+
+    monkeypatch.setattr(
+        clickhouse, "connect", partial(clickhouse.connect, transport=httpx.MockTransport(respond))
+    )
+    monkeypatch.setattr(gcs, "connect", Mock(return_value=nullcontext(store)))
+    monkeypatch.setattr(
+        qdrant, "connect", Mock(return_value=nullcontext(SimpleNamespace(sink=sink)))
+    )
+    monkeypatch.setattr(batch, "connect_vectors", Mock(return_value=nullcontext(jobs)))
+    monkeypatch.setattr(admission, "execution", Mock(return_value=nullcontext()))
+    monkeypatch.setattr("openknowledge_pipelines.flows.vector_index.get_run_logger", Mock())
+    settings = VectorBatchSettings.model_validate(
+        dict(
+            clickhouse_url="http://localhost:8123",
+            CLICKHOUSE_PASSWORD="test",
+            qdrant_url="http://localhost:6333",
+            vector_curated_bucket=bucket,
+            vector_validation_report_key="report.json",
+            vector_required_free_bytes=10,
+            vector_target_free_bytes=20,
+            image_digest="sha256:" + "a" * 64,
+            batch_project="project",
+            batch_region="region",
+            batch_network="network",
+            vector_batch_subnetwork="subnet",
+            vector_batch_service_account="account",
+            vector_batch_image_repository="image",
+        )
+    )
+    asyncio.run(bootstrap.submit_vector_index(settings, one_clickhouse_reader=nullcontext))
+    (job,) = jobs.submitted
+    config = batch.VectorBatchConfig(
+        project="project",
+        region="region",
+        service_account="account",
+        network="network",
+        subnetwork="subnet",
+        image_repository="image",
+    )
+    spec = batch.vector_spec(config, job)["taskGroups"][0]["taskSpec"]
+    result = CliRunner().invoke(
+        cli.main,
+        spec["runnables"][0]["container"]["commands"][1:],
+        env={**spec["environment"]["variables"], "BATCH_TASK_INDEX": "0"},
+    )
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert sink.points[job.collection][42].payload == {
+        "year": 2025,
+        "citation_count": 7,
+        "has_abstract": True,
+        "is_open_access": True,
+    }
+    receipt = asyncio.run(
+        gcs.GcsVectorShardReader(store).read_shard_receipt(
+            bucket, job.artifacts_prefix, job.generation_id, 0
+        )
+    )
+    assert receipt and receipt.vectors_generation == generation and receipt.upserted == 1

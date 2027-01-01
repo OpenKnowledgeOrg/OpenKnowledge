@@ -13,6 +13,7 @@ from gcloud.aio.storage import Storage
 from openknowledge_adapters.gcs.config import GcsConfig
 from openknowledge_adapters.gcs.shard_reader import GCSShardByteSource
 from openknowledge_adapters.gcs.store import GcsArtifactStore, no_credentials, token_failure
+from openknowledge_adapters.gcs.vectors import GcsVectorShardReader
 from openknowledge_core.ingestion.errors import IngestionError
 
 GCS_API_ROOT = "https://www.googleapis.com"
@@ -67,4 +68,10 @@ class _NoToken:
         return None
 
 
-__all__ = ["GCSShardByteSource", "GcsArtifactStore", "GcsConfig", "connect"]
+__all__ = [
+    "GCSShardByteSource",
+    "GcsArtifactStore",
+    "GcsConfig",
+    "GcsVectorShardReader",
+    "connect",
+]

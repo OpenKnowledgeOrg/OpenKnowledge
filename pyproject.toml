@@ -146,13 +146,24 @@ forbidden_modules = [
     "gcloud",
     "duckdb",
     "google_crc32c",
+    "qdrant_client",
+    "grpc",
 ]
 
 [[tool.importlinter.contracts]]
 name = "Flows import no vendor client"
 type = "forbidden"
 source_modules = ["openknowledge_pipelines.flows"]
-forbidden_modules = ["httpx", "aiohttp", "google", "gcloud", "duckdb", "google_crc32c"]
+forbidden_modules = [
+    "httpx",
+    "aiohttp",
+    "google",
+    "gcloud",
+    "duckdb",
+    "google_crc32c",
+    "qdrant_client",
+    "grpc",
+]
 
 [[tool.importlinter.contracts]]
 name = "The Semantic Scholar adapter imports only its own extra"
@@ -169,6 +180,9 @@ forbidden_modules = [
     "openknowledge_adapters.batch",
     "openknowledge_adapters.duckdb",
     "openknowledge_adapters.opensearch",
+    "openknowledge_adapters.qdrant",
+    "qdrant_client",
+    "grpc",
 ]
 
 [[tool.importlinter.contracts]]
@@ -186,6 +200,9 @@ forbidden_modules = [
     "openknowledge_adapters.batch",
     "openknowledge_adapters.duckdb",
     "openknowledge_adapters.opensearch",
+    "openknowledge_adapters.qdrant",
+    "qdrant_client",
+    "grpc",
 ]
 
 [[tool.importlinter.contracts]]
@@ -201,6 +218,9 @@ forbidden_modules = [
     "openknowledge_adapters.batch",
     "openknowledge_adapters.duckdb",
     "openknowledge_adapters.opensearch",
+    "openknowledge_adapters.qdrant",
+    "qdrant_client",
+    "grpc",
 ]
 
 [[tool.importlinter.contracts]]
@@ -218,6 +238,9 @@ forbidden_modules = [
     "openknowledge_adapters.batch",
     "openknowledge_adapters.duckdb",
     "openknowledge_adapters.opensearch",
+    "openknowledge_adapters.qdrant",
+    "qdrant_client",
+    "grpc",
 ]
 
 [[tool.importlinter.contracts]]
@@ -234,6 +257,9 @@ forbidden_modules = [
     "openknowledge_adapters.clickhouse",
     "openknowledge_adapters.duckdb",
     "openknowledge_adapters.opensearch",
+    "openknowledge_adapters.qdrant",
+    "qdrant_client",
+    "grpc",
 ]
 
 [[tool.importlinter.contracts]]
@@ -251,6 +277,9 @@ forbidden_modules = [
     "openknowledge_adapters.clickhouse",
     "openknowledge_adapters.batch",
     "openknowledge_adapters.duckdb",
+    "openknowledge_adapters.qdrant",
+    "qdrant_client",
+    "grpc",
 ]
 
 [[tool.importlinter.contracts]]
@@ -272,6 +301,9 @@ forbidden_modules = [
     "openknowledge_adapters.duckdb",
     "openknowledge_adapters.opensearch",
     "openknowledge_adapters.citation_intent",
+    "openknowledge_adapters.qdrant",
+    "qdrant_client",
+    "grpc",
 ]
 
 [[tool.importlinter.contracts]]
@@ -293,6 +325,9 @@ forbidden_modules = [
     "openknowledge_adapters.duckdb",
     "openknowledge_adapters.opensearch",
     "openknowledge_adapters.encoders",
+    "openknowledge_adapters.qdrant",
+    "qdrant_client",
+    "grpc",
 ]
 
 [[tool.importlinter.contracts]]
@@ -309,6 +344,32 @@ forbidden_modules = [
     "openknowledge_adapters.gcs",
     "openknowledge_adapters.clickhouse",
     "openknowledge_adapters.batch",
+    "openknowledge_adapters.opensearch",
+    "openknowledge_adapters.encoders",
+    "openknowledge_adapters.citation_intent",
+    "openknowledge_adapters.qdrant",
+    "qdrant_client",
+    "grpc",
+]
+
+[[tool.importlinter.contracts]]
+name = "The Qdrant adapter imports only its own extra"
+type = "forbidden"
+source_modules = ["openknowledge_adapters.qdrant"]
+forbidden_modules = [
+    "google",
+    "gcloud",
+    "aiohttp",
+    "duckdb",
+    "google_crc32c",
+    "qdrant_client",
+    "grpc",
+    "openknowledge_adapters.semantic_scholar",
+    "openknowledge_adapters.openalex",
+    "openknowledge_adapters.gcs",
+    "openknowledge_adapters.clickhouse",
+    "openknowledge_adapters.batch",
+    "openknowledge_adapters.duckdb",
     "openknowledge_adapters.opensearch",
     "openknowledge_adapters.encoders",
     "openknowledge_adapters.citation_intent",

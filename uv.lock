@@ -2563,6 +2563,9 @@ openalex = [
 opensearch = [
     { name = "opensearch-py", extra = ["async"] },
 ]
+qdrant = [
+    { name = "httpx" },
+]
 semantic-scholar = [
     { name = "httpx" },
 ]
@@ -2585,6 +2588,7 @@ requires-dist = [
     { name = "google-crc32c", marker = "extra == 'gcs'", specifier = ">=1.6,<2" },
     { name = "httpx", marker = "extra == 'clickhouse'", specifier = ">=0.28,<1" },
     { name = "httpx", marker = "extra == 'openalex'", specifier = ">=0.28,<1" },
+    { name = "httpx", marker = "extra == 'qdrant'", specifier = ">=0.28,<1" },
     { name = "httpx", marker = "extra == 'semantic-scholar'", specifier = ">=0.28,<1" },
     { name = "huggingface-hub", marker = "extra == 'encoder-cpu'", specifier = ">=0.30,<3" },
     { name = "huggingface-hub", marker = "extra == 'encoder-gpu'", specifier = ">=0.30,<3" },
@@ -2608,7 +2612,7 @@ requires-dist = [
     { name = "transformers", marker = "extra == 'encoder-cpu'", specifier = ">=5.25.0,<6" },
     { name = "transformers", marker = "extra == 'encoder-gpu'", specifier = ">=5.25.0,<6" },
 ]
-provides-extras = ["gcs", "semantic-scholar", "openalex", "clickhouse", "batch", "duckdb", "opensearch", "encoder-gpu", "encoder-cpu"]
+provides-extras = ["gcs", "semantic-scholar", "openalex", "qdrant", "clickhouse", "batch", "duckdb", "opensearch", "encoder-gpu", "encoder-cpu"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -2682,7 +2686,7 @@ dependencies = [
     { name = "anyio" },
     { name = "click" },
     { name = "httpx" },
-    { name = "openknowledge-adapters", extra = ["batch", "clickhouse", "duckdb", "gcs", "opensearch", "semantic-scholar"] },
+    { name = "openknowledge-adapters", extra = ["batch", "clickhouse", "duckdb", "gcs", "opensearch", "qdrant", "semantic-scholar"] },
     { name = "openknowledge-contracts" },
     { name = "openknowledge-core" },
     { name = "prefect" },
@@ -2701,7 +2705,7 @@ requires-dist = [
     { name = "anyio", specifier = ">=4.16.0,<5" },
     { name = "click", specifier = ">=8,<9" },
     { name = "httpx", specifier = ">=0.28,<1" },
-    { name = "openknowledge-adapters", extras = ["batch", "clickhouse", "duckdb", "gcs", "opensearch", "semantic-scholar"], editable = "packages/adapters" },
+    { name = "openknowledge-adapters", extras = ["batch", "clickhouse", "duckdb", "gcs", "opensearch", "qdrant", "semantic-scholar"], editable = "packages/adapters" },
     { name = "openknowledge-contracts", editable = "packages/contracts" },
     { name = "openknowledge-core", editable = "packages/core" },
     { name = "prefect", specifier = "==3.8.9" },

@@ -22,6 +22,7 @@ PRICE_C4A_HIGHMEM_4_HR = 0.2487  # 4 ARM vCPU, 32 GiB RAM, no Local SSD
 PRICE_C4A_HIGHMEM_8_LSSD_HR = 0.5948  # 8 ARM vCPU, 64 GiB RAM, 750 GiB Local NVMe
 PRICE_C4A_HIGHMEM_16_LSSD_HR = 1.1896  # 16 ARM vCPU, 128 GiB RAM, 1,500 GiB Local NVMe
 PRICE_E2_HIGHMEM_4_HR = 0.1990  # 4 x86 vCPU, 32 GiB RAM
+PRICE_E2_HIGHMEM_8_HR = 0.3980  # 8 x86 vCPU, 64 GiB RAM
 PRICE_PD_SSD_GIB_MO = 0.187
 PRICE_HYPERDISK_BALANCED_GIB_MO = 0.080
 PRICE_HYPERDISK_EXTRA_IOPS_HR = 0.000006849  # Above 3,000 baseline IOPS
@@ -180,6 +181,7 @@ def all_architecture_sizings() -> list[ArchitectureSizing]:
     c4a_4_lssd_mo = PRICE_C4A_HIGHMEM_4_LSSD_HR * HOURS_PER_MONTH
     c4a_4_mo = PRICE_C4A_HIGHMEM_4_HR * HOURS_PER_MONTH
     e2_4_mo = PRICE_E2_HIGHMEM_4_HR * HOURS_PER_MONTH
+    e2_8_mo = PRICE_E2_HIGHMEM_8_HR * HOURS_PER_MONTH
     c4a_8_lssd_mo = PRICE_C4A_HIGHMEM_8_LSSD_HR * HOURS_PER_MONTH
     c4a_16_lssd_mo = PRICE_C4A_HIGHMEM_16_LSSD_HR * HOURS_PER_MONTH
 
@@ -249,6 +251,23 @@ def all_architecture_sizings() -> list[ArchitectureSizing]:
             notes=(
                 "Persistent ARM alternative to -lssd (~$222/mo at 3k baseline IOPS, ~$290/mo at "
                 "15k IOPS); survives VM stop/start without 30-60 min snapshot restore."
+            ),
+        ),
+        _qdrant_sizing(
+            name="qdrant_64g_e2_pdssd_500g_1_5bit_turbo8",
+            machine_type="e2-highmem-8",
+            disk_spec="500 GiB pd-ssd (persistent, ~15k IOPS) + GCS snapshot",
+            ram_gib=64.0,
+            disk_gib=500.0,
+            code_bits="bits1_5",
+            codes_tier="pinned",
+            original_format="turbo8",
+            monthly_compute_usd=e2_8_mo,
+            monthly_storage_usd=500.0 * PRICE_PD_SSD_GIB_MO + gcs_snapshot_321gb,
+            notes=(
+                "Persistent amd64 VM matching existing Infra pipelines digest (~$390/mo); 1.5-bit "
+                "codes pinned (~36.8 GB) leave ~26 GB page cache, and VM can be resized down to "
+                "e2-highmem-4 (32 GiB, ~$245/mo) without rebuilding the disk."
             ),
         ),
         _qdrant_sizing(

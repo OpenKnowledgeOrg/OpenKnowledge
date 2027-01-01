@@ -63,6 +63,7 @@ from openknowledge_pipelines.flows.duplicates_detect import DetectFlowResult
 from openknowledge_pipelines.flows.openalex_load import ReleaseState, check_release, load_release
 from openknowledge_pipelines.flows.s2_sync import run_sync
 from openknowledge_pipelines.flows.sync_observability import SyncObservation
+from openknowledge_pipelines.flows.vector_index import VectorIndexResult
 from openknowledge_pipelines.settings import (
     BatchSettings,
     DetectBatchSettings,
@@ -72,6 +73,7 @@ from openknowledge_pipelines.settings import (
     OpenAlexSettings,
     ScheduleSettings,
     SyncSettings,
+    VectorBatchSettings,
     WatchdogSettings,
 )
 
@@ -84,7 +86,15 @@ RUNS_AT_ONCE = 3
 S2_LIMIT = "semantic-scholar"
 OPENALEX_LIMIT = "openalex"
 LOAD_LIMIT = "clickhouse"
+QDRANT_LIMIT = "qdrant"
 WATCHDOG_CRON = "0 */6 * * *"
+
+
+def one_qdrant_writer() -> AbstractAsyncContextManager[None]:
+    """Serialize Qdrant collection preparation, Batch submission, and alias publication."""
+    return concurrency(
+        QDRANT_LIMIT, strict=True, max_retries=0, raise_on_lease_renewal_failure=True
+    )
 
 
 def one_s2_user() -> AbstractAsyncContextManager[None]:
@@ -554,10 +564,37 @@ async def watchdog() -> WatchdogResult:
         return await bootstrap.watchdog_flow(service, settings).fn()
 
 
+@flow(name="vector-index-submit", persist_result=False, retries=0)
+async def vector_index_submit() -> VectorIndexResult:
+    """Thin control-VM flow: prepare Qdrant generation, submit Cloud Batch job, and exit."""
+    settings = VectorBatchSettings()  # pyright: ignore[reportCallIssue]
+    async with one_qdrant_writer():
+        return await bootstrap.submit_vector_index(
+            settings, one_clickhouse_reader=one_clickhouse_reader
+        )
+
+
+@flow(name="vector-index-reconcile", persist_result=False, retries=0)
+async def vector_index_reconcile(
+    collection: str,
+    expected_points: int | None = None,
+    take_snapshot: bool = False,
+) -> VectorIndexResult:
+    """Verify Batch completion & shard receipts, finalize/snapshot outside admission, publish."""
+    settings = VectorBatchSettings()  # pyright: ignore[reportCallIssue]
+    async with one_qdrant_writer():
+        return await bootstrap.reconcile_vector_index(
+            settings,
+            collection=collection,
+            expected_points=expected_points,
+            take_snapshot=take_snapshot,
+        )
+
+
 def ensure_limits() -> None:
     """Create the global limits the flows take, since a strict limit must exist before a run."""
     with get_client(sync_client=True) as client:
-        for name in (S2_LIMIT, OPENALEX_LIMIT, LOAD_LIMIT):
+        for name in (S2_LIMIT, OPENALEX_LIMIT, LOAD_LIMIT, QDRANT_LIMIT):
             try:
                 client.read_global_concurrency_limit_by_name(name)
             except ObjectNotFound:
@@ -601,6 +638,19 @@ def serve() -> None:
         ),
         RunnerDeployment.from_flow(
             duplicates_detect,
+            DEPLOYMENT,
+            entrypoint_type=EntrypointType.MODULE_PATH,
+            concurrency_limit=1,
+        ),
+        # Unscheduled immutable generation vector indexing via Cloud Batch (frozen corpus).
+        RunnerDeployment.from_flow(
+            vector_index_submit,
+            DEPLOYMENT,
+            entrypoint_type=EntrypointType.MODULE_PATH,
+            concurrency_limit=1,
+        ),
+        RunnerDeployment.from_flow(
+            vector_index_reconcile,
             DEPLOYMENT,
             entrypoint_type=EntrypointType.MODULE_PATH,
             concurrency_limit=1,

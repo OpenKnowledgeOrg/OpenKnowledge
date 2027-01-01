@@ -137,3 +137,7 @@ def test_stop_gate_rejects_slow_or_regressing_variant() -> None:
     )
     assert not decision.passed
     assert any("stage2 p95 overhead" in reason for reason in decision.reasons)
+
+    # Centered variants must refuse when no explicit immutable corpus_mean is supplied.
+    with pytest.raises(ValueError, match="explicit immutable corpus_mean"):
+        evaluate_pools(pools, judgments, corpus_mean=None)

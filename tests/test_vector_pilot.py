@@ -12,6 +12,7 @@ from tests.vector_pilot.runner import (
     QDRANT_PILOT_PROFILES,
     STANDARD_FILTER_SCENARIOS,
     Pre242MGates,
+    ScenarioMetrics,
     compute_recall_at_k,
     exact_top_k,
     simulate_quantization_recall_offline,
@@ -28,6 +29,7 @@ def test_architecture_sizings_and_hypothesis_labels() -> None:
     q32_1bit = sizings["qdrant_32g_c4a_lssd_1bit_turbo8"]
     q32_evict = sizings["qdrant_32g_c4a_lssd_1_5bit_evictable_turbo4"]
     q32_e2 = sizings["qdrant_32g_e2_pdssd_500g_1_5bit_evictable"]
+    q64_e2 = sizings["qdrant_64g_e2_pdssd_500g_1_5bit_turbo8"]
     q64 = sizings["qdrant_64g_c4a_lssd_1_5bit_turbo8"]
     lance2 = sizings["lancedb_ivf_rq_2bit_gcs"]
 
@@ -36,6 +38,8 @@ def test_architecture_sizings_and_hypothesis_labels() -> None:
     assert q32_evict.index_disk_gb < q32_1bit.index_disk_gb
     assert q32_e2.monthly_total_usd < 260.0
     assert not q32_e2.fits_full_local_snapshot
+    assert q64_e2.fits_ram_without_code_eviction
+    assert 370.0 <= q64_e2.monthly_total_usd <= 410.0
     assert q64.fits_ram_without_code_eviction
     assert q64.fits_full_local_snapshot
     assert 420.0 <= q64.monthly_total_usd <= 460.0
@@ -117,6 +121,10 @@ def test_pilot_profiles_filter_specs_and_exact_recall() -> None:
     assert exact_top_k(vecs, ids, q, k=2) == [10, 20]
     assert exact_top_k(vecs, ids, q, mask=np.array([False, True, True]), k=2) == [20, 30]
     assert compute_recall_at_k([10, 30], [10, 20], k=2) == pytest.approx(0.5)
+    assert compute_recall_at_k([10, 30], [], k=2) is None
+    assert ScenarioMetrics(scenario="field", supported=False, selectivity=None).recall_at_10 is None
+    with pytest.raises(ValueError, match="nonempty"):
+        ScenarioMetrics(scenario="empty", selectivity=0, recall_at_10=1)
 
     sim = simulate_quantization_recall_offline(n_docs=500, n_queries=10, dim=64, seed=42)
     assert sim["4bit_raw_os4"] >= sim["1bit_raw_os4"]
