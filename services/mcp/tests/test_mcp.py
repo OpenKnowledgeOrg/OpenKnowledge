@@ -70,8 +70,8 @@ async def test_research(monkeypatch: pytest.MonkeyPatch) -> None:
         for i in range(offset, min(offset + query["size"], total)):
             paper = dict(
                 corpusid=i + 1,
-                title="Deep learning" if not i else "数据" * 50,
-                externalids={"DOI": doi} if not i else {},
+                title={0: "Deep learning", 1: None}.get(i, "数据" * 50),
+                externalids={0: {"DOI": doi}, 1: {"ArXiv": "1801.00001"}}.get(i, {}),
                 abstract="PRIVATE",
                 abstract_source="s2",
                 tldr="PRIVATE",
@@ -144,7 +144,7 @@ async def test_research(monkeypatch: pytest.MonkeyPatch) -> None:
                         "resolve_references",
                         references=[
                             {"year": -1},
-                            {"doi": doi, "title": "Quantum Unicorn Compilers"},
+                            {"doi": doi, "title": "Deep reinforcement learning"},
                             {"doi": doi, "title": "Deep learning"},
                         ],
                     )
@@ -152,7 +152,19 @@ async def test_research(monkeypatch: pytest.MonkeyPatch) -> None:
                     assert invalid["status"] == "invalid"
                     assert wrong["status"] == "uncertain" and wrong["match_confidence"] == "low"
                     assert "another paper" in wrong["note"]
-                    assert right["status"] == "matched"
+                    assert right["status"] == "matched" and right["match_confidence"] == "high"
+                    partial = await call(
+                        "resolve_references",
+                        references=[
+                            {"arxiv": "1801.00001", "title": "Missing title"},
+                            {"doi": doi, "arxiv": "1901.00001"},
+                        ],
+                    )
+                    untitled, unverified = partial["results"]
+                    assert "Could not compare" in untitled["note"]
+                    assert "unverified" in unverified["note"]
+                    assert untitled["match_confidence"] == "medium"
+                    assert unverified["match_confidence"] == "medium"
                     with pytest.raises(ToolError, match="response_too_large"):
                         await client.call_tool(
                             "resolve_references", {"references": [{"doi": doi}] * 10}
@@ -194,7 +206,7 @@ async def test_workos(monkeypatch: pytest.MonkeyPatch) -> None:
         assert metadata["authorization_servers"] == [issuer]
         now = int(time())
 
-        async def status(typ: str | None = "at+jwt", **changes: Any) -> int:
+        async def status(typ: str | None = "at+jwt", kid: str = "test", **changes: Any) -> int:
             claims = dict(
                 iss=issuer,
                 aud=origin + "/mcp",
@@ -205,7 +217,7 @@ async def test_workos(monkeypatch: pytest.MonkeyPatch) -> None:
                 iat=now,
             )
             token = jwt.encode(
-                claims | changes, key, algorithm="RS256", headers={"kid": "test", "typ": typ}
+                claims | changes, key, algorithm="RS256", headers={"kid": kid, "typ": typ}
             )
             response = await http.post(
                 "/mcp",
@@ -243,6 +255,9 @@ async def test_workos(monkeypatch: pytest.MonkeyPatch) -> None:
         for changes in invalid:
             assert await status(**changes) == 401
         assert await status() == await status(typ=None) == 200
+        # A new key cannot be checked during the refresh cooldown. Retry after rotation.
+        assert await status(kid="rotated") == 503
+        assert await status() == 200
 
 
 async def test_failed_calls_consume_budget(monkeypatch: pytest.MonkeyPatch) -> None:

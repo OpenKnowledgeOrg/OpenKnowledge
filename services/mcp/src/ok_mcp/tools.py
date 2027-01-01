@@ -39,6 +39,8 @@ from openknowledge_contracts.resolve import (
 
 _APP = "https://app.openknowledgehub.app/"
 _WINDOW = 200
+# Match the minimum title overlap for candidates in services/search/resolve.py.
+_SIMILAR = 0.7
 _LOG = logging.getLogger("uvicorn.error")
 # Expose the contract to clients but validate each element separately inside the tool.
 Item = Annotated[JsonValue, WithJsonSchema(Reference.model_json_schema())]
@@ -133,22 +135,38 @@ def _check(i: int, ref: Reference, answer: Resolution, hidden: frozenset[str]) -
     item = Checked(
         index=i, status=answer.status, matched_by=answer.by, papers=papers, match_confidence="none"
     )
+    notes: list[str] = []
     if answer.status == "not_checked":
         item.match_confidence = "unknown"
     elif answer.status == "uncertain":
         item.match_confidence = "low"
-        if len(papers) > 1 and (ref.doi or ref.arxiv):
-            item.note = "Several possible papers. Check the identifier and title before citing."
+        if len(papers) > 1:
+            notes.append("Several possible papers. Check the identifiers and title before citing.")
+        elif ref.doi or ref.arxiv:
+            notes.append("The supplied identifiers did not establish a match. Check the candidate.")
     elif answer.by == "title":
         item.match_confidence = "medium"
     elif answer.by:
         item.match_confidence = "high"
-        if ref.title and papers[0].title:
-            given, found = _words(ref.title), _words(papers[0].title)
-            if given and found and 2 * len(given & found) < len(given | found):
+        if ref.title:
+            given, found = _words(ref.title), _words(papers[0].title or "")
+            if not given or not found:
+                notes.append("Could not compare the supplied title with the indexed title.")
+            elif len(given & found) / len(given | found) < _SIMILAR:
                 item.status = "uncertain"
                 item.match_confidence = "low"
-                item.note = "The identifier appears to belong to another paper. Check the title."
+                notes.append("The identifier appears to belong to another paper. Check the title.")
+            elif given != found:
+                notes.append("The titles are similar but differ. Check the wording before citing.")
+    if answer.status == "matched":
+        ids = papers[0].ids
+        if ref.doi and not ids.doi:
+            notes.append("The index has no DOI for this paper. The supplied DOI is unverified.")
+        if ref.arxiv and not ids.arxiv:
+            notes.append("The index has no arXiv ID for this paper. The supplied ID is unverified.")
+        if notes and item.match_confidence == "high":
+            item.match_confidence = "medium"
+    item.note = " ".join(notes) or None
     return item
 
 
@@ -261,9 +279,11 @@ def register_tools(mcp: FastMCP, config: Settings) -> None:
     ) -> ToolResult:
         """Check up to 25 structured references, in order. Supply DOI, arXiv ID or title.
 
+        Start with 10 references per call. Larger batches may exceed the response limit.
         Include title even with an identifier to catch conflicts. A title match also needs
-        year and first author's family name. High confidence indicates an identifier match,
-        medium a title match. Review uncertain items. A missing result does not prove fabrication.
+        year and first author's family name. High confidence indicates an identifier match.
+        Medium indicates a title match or a detail to check. Read the notes before citing.
+        A missing result does not prove fabrication.
         Semantic Scholar supplies citation and reference counts and open access. Null retracted
         means unknown.
         """
