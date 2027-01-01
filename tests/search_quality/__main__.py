@@ -6,6 +6,8 @@ credentials (read-only access to the ``papers`` alias, see ``services/README.md`
     OPENSEARCH_URL=http://127.0.0.1:<port> OPENSEARCH_USERNAME=... OPENSEARCH_PASSWORD=... \
         uv run python -m tests.search_quality run [variant|baseline [kind ...]] > results.jsonl
     uv run python -m tests.search_quality report results.jsonl [baseline.jsonl]
+    uv run python -m tests.search_quality semantic-synthetic
+    uv run python -m tests.search_quality semantic-eval pools.jsonl [corpus_mean.npy]
     uv run python -m tests.search_quality resolve   # expected corpus IDs from DOIs and arXiv IDs
     uv run python -m tests.search_quality sample    # draw the ordinary papers again (sample.py)
 
@@ -399,6 +401,18 @@ def main() -> None:
             report(path, None)
         case ["report", path, baseline]:
             report(path, baseline)
+        case ["semantic-synthetic"]:
+            from tests.search_quality.semantic import run_synthetic_cli
+
+            print(run_synthetic_cli())
+        case ["semantic-eval", path]:
+            from tests.search_quality.semantic import run_eval_cli
+
+            print(run_eval_cli(Path(path), JUDGMENTS))
+        case ["semantic-eval", path, mean_path]:
+            from tests.search_quality.semantic import run_eval_cli
+
+            print(run_eval_cli(Path(path), JUDGMENTS, Path(mean_path)))
         case _:
             sys.exit(__doc__)
 
