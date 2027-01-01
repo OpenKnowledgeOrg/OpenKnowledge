@@ -260,7 +260,6 @@ class QdrantVectorSettings(CommonSettings):
     vector_use_memory_tiers: bool = False
     """Require Qdrant 1.20+ memory tiers when True (with vector_quantization_mode='turbo')."""
     vector_datatype: Literal["float16", "float32", "turbo8", "turbo4"] = "float16"
-    vector_min_expected_papers: PositiveInt | None = None
     vector_poll_interval_seconds: PositiveFloat = 5.0
     vector_wait_timeout_seconds: PositiveFloat = 14_400.0
     """Finalization HNSW build wait timeout (4 hours default for 242M full-corpus builds)."""
@@ -291,6 +290,7 @@ class VectorBatchSettings(VectorIndexSettings):
     batch_region: str
     batch_network: str
     vector_validation_report_key: str
+    vector_min_expected_papers: PositiveInt
     vector_required_free_bytes: PositiveInt
     vector_target_free_bytes: PositiveInt
     """Free bytes measured on the Qdrant data volume before this submission or resume."""

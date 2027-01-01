@@ -254,6 +254,7 @@ async def reconcile_vector_generation(
     curated_bucket: BucketName,
     artifacts_prefix: str,
     expected_points: int | None = None,
+    min_expected_papers: int = 1,
     probe_vector: Sequence[float] | None = None,
     take_snapshot: bool = False,
     poll_interval_seconds: float = 5.0,
@@ -320,7 +321,7 @@ async def reconcile_vector_generation(
         gen_manifest.verify_receipt(shard, rec)
         derived_expected += rec.upserted
 
-    if derived_expected < 1 or (
+    if derived_expected < min_expected_papers or (
         expected_points is not None and expected_points != derived_expected
     ):
         raise VectorRejected(

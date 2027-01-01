@@ -238,7 +238,7 @@ async def test_submit_and_reconcile_enforces_complete_shards_and_releases_admiss
     assert admission.status().active_slots == 0
 
     @flow(persist_result=False)
-    async def reconcile_flow() -> VectorIndexResult:
+    async def reconcile_flow(minimum: int = 1) -> VectorIndexResult:
         assert submitted.collection is not None
         return await reconcile_vector_generation(
             service,
@@ -247,6 +247,7 @@ async def test_submit_and_reconcile_enforces_complete_shards_and_releases_admiss
             collection=submitted.collection,
             jobs=jobs,
             shard_reader=artifacts,
+            min_expected_papers=minimum,
             curated_bucket="example-project-curated",
             artifacts_prefix="vectors/generations",
             take_snapshot=True,
@@ -309,6 +310,8 @@ async def test_submit_and_reconcile_enforces_complete_shards_and_releases_admiss
         with pytest.raises(VectorRejected, match="receipt identity or row count"):
             await reconcile_flow()
     artifacts.receipts[gen, 0] = receipt
+    with pytest.raises(VectorRejected, match="expected point count"):
+        await reconcile_flow(minimum=4)
     progress.release = "2026-12-15"
     with pytest.raises(VectorRejected, match="papers release"):
         await reconcile_flow()
@@ -434,6 +437,8 @@ def test_export_to_batch_worker_round_trip(monkeypatch: pytest.MonkeyPatch) -> N
             return httpx.Response(
                 200, json={"name": "papers", "uuid": str(_DEFAULT_PAPERS_UUID), "block": 1}
             )
+        if "max(source_release)" in sql:
+            return httpx.Response(200, json={"release": "2026-12-08"})
         if "paper_vectors FINAL" in sql:
             return httpx.Response(200, json={"shard": 0, "generation": generation, "papers": 1})
         if "vector_indexed" in sql:
@@ -467,6 +472,7 @@ def test_export_to_batch_worker_round_trip(monkeypatch: pytest.MonkeyPatch) -> N
             vector_validation_report_key="report.json",
             vector_required_free_bytes=10,
             vector_target_free_bytes=20,
+            vector_min_expected_papers=1,
             image_digest="sha256:" + "a" * 64,
             batch_project="project",
             batch_region="region",

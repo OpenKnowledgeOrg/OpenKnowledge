@@ -86,6 +86,7 @@ async def test_clickhouse_vector_source_bounds_export_and_stream(tmp_path: Path)
 async def test_clickhouse_vector_indexed_uses_vector_indexed_table_only() -> None:
     queries: list[str] = []
     papers_uuid = UUID(int=77)
+    newest = "2026-12-08"
     recorded_rows: list[dict[str, object]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -100,6 +101,8 @@ async def test_clickhouse_vector_indexed_uses_vector_indexed_table_only() -> Non
             return httpx.Response(
                 200, json={"name": "papers", "uuid": str(papers_uuid), "block": 1}
             )
+        if "max(source_release)" in sql:
+            return httpx.Response(200, json={"release": newest})
         if "FROM paper_vectors FINAL" in sql:
             return httpx.Response(
                 200,
@@ -124,6 +127,9 @@ async def test_clickhouse_vector_indexed_uses_vector_indexed_table_only() -> Non
     async with connect(_config(), transport=httpx.MockTransport(handler)) as ch:
         state = await ch.vector_indexed.state("granite-r2-v1")
         assert state.papers_uuid == papers_uuid
+        newest = "2026-12-15"
+        with pytest.raises(VectorRejected, match="applied release"):
+            await ch.vector_indexed.state("granite-r2-v1")
         assert state.vector_manifest == {0: {11: 500}, 1: {22: 450}}
 
         plan = VectorGenerationPass(

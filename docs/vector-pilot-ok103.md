@@ -73,7 +73,7 @@ renumber the unapplied archetype migration above the applied maximum before roll
 Goose rejects missing lower versions. Keep paper ingestion paused during a build.
 A changed release or block requires a new generation and fresh metadata exports.
 
-Set `OKP_VECTOR_MIN_EXPECTED_PAPERS` to the full validated count for production and
+Set `OKP_VECTOR_MIN_EXPECTED_PAPERS` to the minimum acceptable live count at submission and publication. Set
 `OKP_VECTOR_VALIDATION_REPORT_KEY` to the passed run report in `OKP_VECTOR_CURATED_BUCKET`.
 Before each submission, set `OKP_VECTOR_TARGET_FREE_BYTES` from the Qdrant data volume and
 `OKP_VECTOR_REQUIRED_FREE_BYTES` for the remaining build and merges. Allow for any retained

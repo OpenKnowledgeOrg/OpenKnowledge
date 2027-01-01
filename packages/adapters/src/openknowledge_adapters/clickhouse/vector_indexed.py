@@ -9,6 +9,7 @@ from uuid import UUID
 from openknowledge_adapters.clickhouse.client import ClickHouseClient
 from openknowledge_adapters.clickhouse.export import ClickHouseExportGuard
 from openknowledge_core.embedding_runs.models import RUNS
+from openknowledge_core.vectors.errors import VectorRejected
 from openknowledge_core.vectors.progress import VectorIndexed, VectorManifest, VectorState
 
 _SHARD_MANIFEST_QUERY = (
@@ -44,6 +45,13 @@ class ClickHouseVectorIndexed:
         guard = ClickHouseExportGuard(self._client, ("papers",), what="vector metadata")
         papers = (await guard.live_tables()).get("papers")
         release = await applied_papers_release(self._client, papers.uuid) if papers else None
+
+        # A failed in-place diff can leave newer rows under the last applied receipt.
+        # Read this column once per preflight, never once per exported shard.
+        if release is not None:
+            newest = await guard.newest_papers_release()
+            if newest is None or newest > release:
+                raise VectorRejected(f"papers rows do not match applied release {release}")
 
         manifest: VectorManifest = {}
         manifest_rows = await self._client.rows(

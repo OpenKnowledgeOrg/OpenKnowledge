@@ -1099,6 +1099,7 @@ async def reconcile_vector_index(
             curated_bucket=settings.vector_curated_bucket,
             artifacts_prefix=settings.vector_artifacts_prefix,
             expected_points=expected_points,
+            min_expected_papers=settings.vector_min_expected_papers,
             take_snapshot=take_snapshot,
             poll_interval_seconds=settings.vector_poll_interval_seconds,
             wait_timeout_seconds=settings.vector_wait_timeout_seconds,
