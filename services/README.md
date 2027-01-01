@@ -178,15 +178,35 @@ invitation. The team manages people in the WorkOS dashboard, in the environment 
 - **Resend:** do this on the invitation, as long as nobody has used it.
 - **Withdraw:** withdraw the invitation, then delete the user with that address if WorkOS has one.
   They may be able to sign in without the invitation. Do the same after an invitation expired.
-- **Remove:** note the user ID, withdraw any other open invitation that the person could use, then
-  delete the user. The app signs them out within 5 minutes. Wait at least 30 seconds, then delete their
-  account row, which signs them out at once. In the other order, or without the wait, a sign-in that is
-  still running creates the row again. The privacy page promises this step within 30 days.
+- **Remove:** run the command below. The privacy page promises this within 30 days.
 
-  ```sql
-  SET ROLE app_operator;
-  DELETE FROM app.accounts WHERE subject = 'user_...'; -- the user ID in WorkOS
-  ```
+```sh
+uv run python -m services.app.user.remove_account person@example.org
+```
+
+It deletes the WorkOS user, the account row with everything in it and the feedback with this address,
+and withdraws open invitations. It first shows what it found and asks for the address again. It waits
+30 seconds before it deletes the row, because a sign-in that is still running could create it again.
+The app signs the person out within 5 minutes, at the latest when the row is gone. At the end it checks
+that nothing is left. Otherwise, or if something fails, it says so and the exit code is not 0.
+
+It needs:
+
+- `WORKOS_CLIENT_ID` and `WORKOS_API_KEY` of the environment that the app uses. Check the client and
+  the database it shows: the account row is `none` if they do not belong together, or if the person
+  never signed in.
+- The tunnel to the database and a login in `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`,
+  `PGSSLMODE` and `PGSSLROOTCERT`. The login must be a member of `app_operator` and `feedback_reader`.
+  For `postgres`, run `GRANT app_operator, feedback_reader TO CURRENT_USER;` once.
+
+It can be repeated. Once WorkOS has deleted the user, it no longer knows the address, so add the
+`--user-id user_...` that the first run showed. Do the same for somebody who was deleted in the
+dashboard. Without the command, delete the user in WorkOS, wait 30 seconds, then run
+`SET ROLE app_operator; DELETE FROM app.accounts WHERE subject = 'user_...';`.
+
+It does not reach feedback sent without an address or with another one, copies the team made, such as
+exports and study notes, or the key at Zotero, which the person removes on zotero.org. Database
+backups expire after about 8 days and logs after up to 31 days.
 
 The row holds the WorkOS ID and a few dates, but no name or address. It also holds the person's
 library: saved papers, notes, folders and saved searches. Deleting the row deletes the library with
