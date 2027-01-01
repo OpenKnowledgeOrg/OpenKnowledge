@@ -37,6 +37,8 @@ class FakeWorkOS:
         }
     )
     down: bool = False
+    # Somebody accepts an invitation while the check at the end lists them.
+    accepted_late: bool = False
 
     def _user(self, key: str) -> dict[str, object]:
         unused = ("first_name", "last_name", "profile_picture_url", "external_id")
@@ -68,6 +70,8 @@ class FakeWorkOS:
                 del self.users[key]
                 return 204, None
             case "GET", ["invitations"]:
+                if self.accepted_late and PERSON not in self.users:
+                    self.users["user_Late"] = ADDRESS
                 # One on each page.
                 keys = list(self.invitations)
                 at = keys.index(query["after"]) + 1 if "after" in query else 0
@@ -195,27 +199,45 @@ async def test_removes_one_person_and_nobody_else(
     printed = capsys.readouterr().out
     assert PERSON in printed and "withdrawn: 1\n" in printed and "private" not in printed
     # Again, for somebody who is gone.
-    await remove(ADDRESS, PERSON, confirm)
+    await remove(ADDRESS, PERSON, lambda _: PERSON)
 
 
-@pytest.mark.parametrize("trouble", ["confirmation", "WorkOS", "role", "user ID"])
-async def test_stops_before_any_change(world: World, trouble: str) -> None:
+@pytest.mark.parametrize(
+    "trouble", ["confirmation", "WorkOS", "role", "user ID", "unknown ID", "Staging"]
+)
+async def test_stops_before_any_change(
+    world: World, trouble: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     if trouble == "role":
         await world.database.run(f"REVOKE feedback_reader FROM {LOGIN}")
-    world.workos.down = trouble == "WorkOS"
+    if trouble == "Staging":
+        monkeypatch.setenv("WORKOS_API_KEY", "sk_test_private")
+    if trouble == "unknown ID":
+        # The address says nothing about an ID that WorkOS no longer has.
+        world.workos.users.clear()
+    # A Staging key is refused before any request.
+    world.workos.down = trouble in ("WorkOS", "Staging")
     users, invitations = dict(world.workos.users), dict(world.workos.invitations)
     answer = "other@example.org" if trouble == "confirmation" else ADDRESS
     with pytest.raises(SystemExit) as stopped:
-        await remove(ADDRESS, OTHER if trouble == "user ID" else None, lambda _: answer)
+        await remove(ADDRESS, OTHER if "ID" in trouble else None, lambda _: answer)
     expected = {
         "confirmation": "Nothing was changed",
         "WorkOS": "WorkOSConnectionError",
         "role": "permission denied to set role",
         "user ID": "Not exactly one",
+        "unknown ID": "The user ID is different. Nothing was changed",
+        "Staging": "for WorkOS Staging",
     }
     assert expected[trouble] in str(stopped.value)
     assert await everything(world.database) == world.full
     assert (world.workos.users, world.workos.invitations) == (users, invitations)
+
+
+async def test_notices_an_invitation_accepted_during_the_run(world: World) -> None:
+    world.workos.accepted_late = True
+    with pytest.raises(SystemExit, match="NOT FINISHED, still there: 1 WorkOS user"):
+        await remove(ADDRESS, None, confirm)
 
 
 async def test_a_second_run_finishes(
@@ -234,8 +256,8 @@ async def test_a_second_run_finishes(
 
     await world.database.run(f"ALTER ROLE {LOGIN} LOGIN")
     # Without the ID it can only delete the feedback with the address.
-    await remove(ADDRESS, None, confirm)
-    assert "NOT CHECKED: the account row" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="NOT CHECKED: the account row"):
+        await remove(ADDRESS, None, confirm)
     assert len((await everything(world.database))["app.accounts"]) == 2
-    await remove(ADDRESS, PERSON, confirm)
+    await remove(ADDRESS, PERSON, lambda _: PERSON)
     assert await everything(world.database) == world.without

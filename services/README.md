@@ -192,16 +192,18 @@ that nothing is left. Otherwise, or if something fails, it says so and the exit 
 
 It needs:
 
-- `WORKOS_CLIENT_ID` and `WORKOS_API_KEY` of the environment that the app uses. Check the client and
-  the database it shows: the account row is `none` if they do not belong together, or if the person
-  never signed in.
+- `WORKOS_CLIENT_ID` and `WORKOS_API_KEY`, which must be the ones the live app uses. The key decides
+  the environment, and one for Staging is refused. Check the client and the database it shows: the
+  account row is `none` if they do not belong together, or if the person never signed in.
 - The tunnel to the database and a login in `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`,
   `PGSSLMODE` and `PGSSLROOTCERT`. The login must be a member of `app_operator` and `feedback_reader`.
   For `postgres`, run `GRANT app_operator, feedback_reader TO CURRENT_USER;` once.
 
 It can be repeated. Once WorkOS has deleted the user, it no longer knows the address, so add the
 `--user-id user_...` that the first run showed. Do the same for somebody who was deleted in the
-dashboard. Without the command, delete the user in WorkOS, wait 30 seconds, then run
+dashboard. It then asks for the user ID again instead of the address, so make sure that the ID is
+this person's. Without a user in WorkOS or an ID, it cannot look for the account row, says so, and the
+exit code is not 0. Without the command, delete the user in WorkOS, wait 30 seconds, then run
 `SET ROLE app_operator; DELETE FROM app.accounts WHERE subject = 'user_...';`.
 
 It does not reach feedback sent without an address or with another one, copies the team made, such as

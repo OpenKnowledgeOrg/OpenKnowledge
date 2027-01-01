@@ -52,8 +52,8 @@ async def _delete(engine: AsyncEngine, rows: tuple[str, str], value: str) -> int
     return await _run(engine, rows[0], sql, value)
 
 
-async def _find_user(users: AsyncUserManagement, address: str, user_id: str | None) -> str | None:
-    """Return the ID of the only user with this address, if there is one."""
+async def _users(users: AsyncUserManagement, address: str, user_id: str | None) -> dict[str, str]:
+    """Return the ID and address of every user with this address or ID."""
     page = await users.list_users(email=address, limit=100)
     found = {user.id: user.email async for user in page.auto_paging_iter()}
     if user_id:
@@ -61,6 +61,12 @@ async def _find_user(users: AsyncUserManagement, address: str, user_id: str | No
             found[user_id] = (await users.get_user(user_id)).email
         except NotFoundError:
             pass
+    return found
+
+
+async def _find_user(users: AsyncUserManagement, address: str, user_id: str | None) -> str | None:
+    """Return the ID of the only user with this address, if there is one."""
+    found = await _users(users, address, user_id)
     if not found:
         return None
     [(known, email), *others] = found.items()
@@ -103,7 +109,11 @@ async def _remove(
     print(f"Account row:      {'yes' if accounts else 'none'}")
     print(f"WorkOS client:    {client_id}")
     print(f"Database:         {database} on {server}")
-    if ask("Type the address again to delete all of this: ").strip().lower() != address:
+    if user_id and not known:
+        print("WorkOS has no user with this ID, so nothing shows that it belongs to the address.")
+        if ask("Type the user ID again to delete all of this: ").strip() != user_id:
+            sys.exit("The user ID is different. Nothing was changed.")
+    elif ask("Type the address again to delete all of this: ").strip().lower() != address:
         sys.exit("The address is different. Nothing was changed.")
 
     withdrawn = 0
@@ -126,8 +136,9 @@ async def _remove(
     feedback = await _delete(engine, _FEEDBACK, address)
 
     left = {
-        "WorkOS user": int(await _find_user(users, address, subject) is not None),
+        # Before the user, because an invitation that is accepted in between creates one.
         "open invitations": len(await _open_invitations(users, address)),
+        "WorkOS user": len(await _users(users, address, subject)),
         "account row": await _count(engine, _ACCOUNT, subject or ""),
         "feedback with this address": await _count(engine, _FEEDBACK, address),
     }
@@ -137,12 +148,17 @@ async def _remove(
     print(f"  Feedback with this address: {feedback}")
     print(f"Invitations withdrawn: {withdrawn}")
     print("Expires by itself: database backups after about 8 days, logs after up to 31 days.")
+    problems: list[str] = []
     if not subject:
-        print("NOT CHECKED: the account row, because WorkOS has no user with this address.")
-        print("  If there was one, run it again with --user-id.")
+        problems.append(
+            "NOT CHECKED: the account row, because WorkOS has no user with this address.\n"
+            "  If there was one, run it again with --user-id."
+        )
     if any(left.values()):
         found = ", ".join(f"{count} {what}" for what, count in left.items() if count)
-        sys.exit(f"NOT FINISHED, still there: {found}. Run it again.")
+        problems.append(f"NOT FINISHED, still there: {found}. Run it again.")
+    if problems:
+        sys.exit("\n".join(problems))
 
 
 async def remove(address: str, user_id: str | None, ask: Callable[[str], str] = input) -> None:
@@ -155,6 +171,9 @@ async def remove(address: str, user_id: str | None, ask: Callable[[str], str] = 
         config = Settings()
         if not (config.workos_client_id and config.workos_api_key):
             sys.exit("Set WORKOS_CLIENT_ID and WORKOS_API_KEY.")
+        # The key alone decides the environment.
+        if config.workos_api_key.get_secret_value().startswith("sk_test_"):
+            sys.exit("WORKOS_API_KEY is for WorkOS Staging, not for the live app.")
         async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as http:
             # Named in full, because the SDK would otherwise read more environment variables.
             users = AsyncWorkOSClient(
