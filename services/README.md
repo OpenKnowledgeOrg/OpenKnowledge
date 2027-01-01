@@ -203,12 +203,19 @@ It can be repeated. Once WorkOS has deleted the user, it no longer knows the add
 `--user-id user_...` that the first run showed. Do the same for somebody who was deleted in the
 dashboard. It then asks for the user ID again instead of the address, so make sure that the ID is
 this person's. Without a user in WorkOS or an ID, it cannot look for the account row, says so, and the
-exit code is not 0. Without the command, delete the user in WorkOS, wait 30 seconds, then run
-`SET ROLE app_operator; DELETE FROM app.accounts WHERE subject = 'user_...';`.
+exit code is not 0.
 
-It does not reach feedback sent without an address or with another one, copies the team made, such as
-exports and study notes, or the key at Zotero, which the person removes on zotero.org. Database
-backups expire after about 8 days and logs after up to 31 days.
+If it stops with "Not exactly one matching WorkOS user", somebody may have used an invitation in
+between, which creates a new user with this address. Check that in the dashboard. Then run it without
+`--user-id` to delete the new user, and once more with the first ID.
+
+Without the command, withdraw open invitations and delete the user in WorkOS, wait 30 seconds, then
+run `SET ROLE app_operator; DELETE FROM app.accounts WHERE subject = 'user_...';`. Feedback that is not
+linked to the account stays.
+
+It does not reach feedback that is not linked to the account and was sent without an address or with
+another one, copies the team made, such as exports and study notes, or the key at Zotero, which the
+person removes on zotero.org. Database backups expire after about 8 days and logs after up to 31 days.
 
 The row holds the WorkOS ID and a few dates, but no name or address. It also holds the person's
 library: saved papers, notes, folders and saved searches. Deleting the row deletes the library with
