@@ -139,6 +139,7 @@ def test_collection_create_body_supports_v115_binary_and_v118_turbo() -> None:
             vector_datatype="turbo8",
             quantization_mode="turbo",
             quantization_bits="1.5bit",
+            quantization_always_ram=True,
             use_memory_tiers=True,
             codes_memory="pinned",
             id_tracker_memory="cached",

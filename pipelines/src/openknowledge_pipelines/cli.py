@@ -78,6 +78,7 @@ from openknowledge_pipelines.settings import (
     QdrantVectorSettings,
     SearchSettings,
     VectorBatchSettings,
+    VectorExportSettings,
     VectorIndexSettings,
     VectorLoadSettings,
     WatchdogSettings,
@@ -1616,7 +1617,7 @@ def vector() -> None:
 def vector_export_metadata(
     shard: int, shard_width: int, output_path: Path, include_live_abstract: bool
 ) -> None:
-    settings = _settings(VectorIndexSettings)
+    settings = _settings(VectorExportSettings)
     low = shard * shard_width
     high = (shard + 1) * shard_width - 1
 
@@ -1800,6 +1801,8 @@ def _settings[S: CommonSettings](kind: type[S]) -> S:
 
 def _setting_problem(error: Any) -> str:  # noqa: ANN401 - pydantic's ErrorDetails
     field = ".".join(str(part) for part in error["loc"])
+    if not field:
+        return str(error["msg"]).removeprefix("Value error, ")
     prefix = PipelineSettings.model_config.get("env_prefix", "")
     name = field if field.isupper() else f"{prefix}{field}".upper()
     if error["type"] == "missing":

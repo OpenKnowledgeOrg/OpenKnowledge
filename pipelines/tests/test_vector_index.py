@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
+from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
@@ -380,6 +381,42 @@ def test_vector_cli_group_and_deployments_registered() -> None:
     assert bad.exit_code != 0 and "OKP_SHARDS" in bad.output
 
 
+def test_vector_submit_requires_explicit_storage(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "_require_managed_server", Mock())
+    names = (
+        "OKP_VECTOR_DATATYPE",
+        "OKP_VECTOR_QUANTIZATION_MODE",
+        "OKP_VECTOR_QUANTIZATION_BITS",
+        "OKP_VECTOR_QUANTIZATION_ALWAYS_RAM",
+        "OKP_VECTOR_USE_MEMORY_TIERS",
+    )
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+    result = CliRunner().invoke(cli.main, ["vector", "submit"])
+    assert result.exit_code != 0
+    for name in names:
+        assert f"{name} is not set" in result.output
+
+
+def test_vector_inspect_rejects_incompatible_storage() -> None:
+    result = CliRunner().invoke(
+        cli.main,
+        ["vector", "inspect", "--collection", "papers"],
+        env={
+            "OKP_CLICKHOUSE_URL": "http://localhost:8123",
+            "CLICKHOUSE_PASSWORD": "test",
+            "OKP_QDRANT_URL": "http://localhost:6333",
+            "OKP_VECTOR_DATATYPE": "turbo8",
+            "OKP_VECTOR_QUANTIZATION_MODE": "binary",
+            "OKP_VECTOR_QUANTIZATION_BITS": "1.5bit",
+            "OKP_VECTOR_QUANTIZATION_ALWAYS_RAM": "true",
+            "OKP_VECTOR_USE_MEMORY_TIERS": "false",
+        },
+    )
+    assert result.exit_code == 1
+    assert "Error: turbo8/turbo4 vector_datatype requires" in result.output
+
+
 def test_export_to_batch_worker_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
     """Pass actual exported Parquet and Batch commands through the worker CLI and GCS reader."""
     import asyncio
@@ -388,7 +425,6 @@ def test_export_to_batch_worker_round_trip(monkeypatch: pytest.MonkeyPatch) -> N
     from functools import partial
     from io import BytesIO
     from types import SimpleNamespace
-    from unittest.mock import Mock
 
     import httpx
     import numpy as np
@@ -472,6 +508,11 @@ def test_export_to_batch_worker_round_trip(monkeypatch: pytest.MonkeyPatch) -> N
             clickhouse_url="http://localhost:8123",
             CLICKHOUSE_PASSWORD="test",
             qdrant_url="http://localhost:6333",
+            vector_datatype="turbo8",
+            vector_quantization_mode="turbo",
+            vector_quantization_bits="2bit",
+            vector_quantization_always_ram=False,
+            vector_use_memory_tiers=True,
             vector_curated_bucket=bucket,
             vector_validation_report_key="report.json",
             vector_required_free_bytes=10,
@@ -488,6 +529,13 @@ def test_export_to_batch_worker_round_trip(monkeypatch: pytest.MonkeyPatch) -> N
     )
     asyncio.run(bootstrap.submit_vector_index(settings, one_clickhouse_reader=nullcontext))
     (job,) = jobs.submitted
+    reader = gcs.GcsVectorShardReader(store)
+    plan = asyncio.run(
+        reader.read_generation_manifest(bucket, job.artifacts_prefix, job.generation_id)
+    )
+    storage = VectorContract.from_dict(plan.contract).collection_spec
+    assert (storage.vector_datatype, storage.quantization_bits) == ("turbo8", "2bit")
+    assert storage.use_memory_tiers and not storage.quantization_always_ram
     config = batch.VectorBatchConfig(
         project="project",
         region="region",
@@ -512,8 +560,6 @@ def test_export_to_batch_worker_round_trip(monkeypatch: pytest.MonkeyPatch) -> N
         "is_open_access": True,
     }
     receipt = asyncio.run(
-        gcs.GcsVectorShardReader(store).read_shard_receipt(
-            bucket, job.artifacts_prefix, job.generation_id, 0
-        )
+        reader.read_shard_receipt(bucket, job.artifacts_prefix, job.generation_id, 0)
     )
     assert receipt and receipt.vectors_generation == generation and receipt.upserted == 1

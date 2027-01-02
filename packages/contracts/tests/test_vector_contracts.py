@@ -7,7 +7,6 @@ import pytest
 from openknowledge_contracts.vectors import (
     PAPERS_VECTORS,
     PHASE1_PAYLOAD_FIELDS,
-    CollectionSpec,
     PayloadField,
     VectorContract,
     collection_name,
@@ -86,16 +85,30 @@ def test_contract_and_spec_validation() -> None:
         replace(PAPERS_VECTORS, transform_mode="raw", corpus_mean_sha256=VALID_SHA)
 
     with pytest.raises(ValueError, match="scalar quantization requires"):
-        CollectionSpec(quantization_mode="scalar", quantization_bits="1.5bit")
+        replace(
+            PAPERS_VECTORS.collection_spec, quantization_mode="scalar", quantization_bits="1.5bit"
+        )
 
     with pytest.raises(ValueError, match="turbo8/turbo4"):
-        CollectionSpec(quantization_mode="binary", vector_datatype="turbo8")
+        replace(
+            PAPERS_VECTORS.collection_spec, quantization_mode="binary", vector_datatype="turbo8"
+        )
 
     with pytest.raises(ValueError, match="use_memory_tiers=True"):
-        CollectionSpec(quantization_mode="turbo", vector_datatype="turbo8", use_memory_tiers=False)
+        replace(
+            PAPERS_VECTORS.collection_spec,
+            quantization_mode="turbo",
+            vector_datatype="turbo8",
+            use_memory_tiers=False,
+        )
 
     with pytest.raises(ValueError, match="use_memory_tiers=True"):
-        CollectionSpec(quantization_mode="turbo", codes_memory="pinned", use_memory_tiers=False)
+        replace(
+            PAPERS_VECTORS.collection_spec,
+            quantization_mode="turbo",
+            codes_memory="pinned",
+            use_memory_tiers=False,
+        )
 
     # Full JSON round-trip preserves every contract field for Batch worker propagation.
     centered = replace(
@@ -113,5 +126,6 @@ def test_contract_and_spec_validation() -> None:
             alias="dup",
             embedding_run="granite-r2-v1",
             dim=768,
+            collection_spec=PAPERS_VECTORS.collection_spec,
             payload_fields=(PayloadField("year", "integer"), PayloadField("year", "integer")),
         )

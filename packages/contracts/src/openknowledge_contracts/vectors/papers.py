@@ -34,6 +34,7 @@ PAPERS_VECTORS = VectorContract(
         quantization_mode="binary",
         quantization_bits="1.5bit",
         quantization_always_ram=True,
+        use_memory_tiers=False,
         hnsw_m=16,
         hnsw_ef_construct=100,
         hnsw_on_disk=True,

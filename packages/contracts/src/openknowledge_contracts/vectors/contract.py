@@ -56,20 +56,19 @@ class CollectionSpec:
       tiers, ``turbo4``/``turbo8`` vector datatypes, and ``id_tracker_memory``)
     """
 
+    vector_datatype: VectorDatatype
+    quantization_mode: QuantizationMode
+    quantization_bits: QuantizationBits
+    quantization_always_ram: bool
+    use_memory_tiers: bool
     shards: int = 4
-    vector_datatype: VectorDatatype = "float16"
     vectors_on_disk: bool = True
-    quantization_mode: QuantizationMode = "binary"
-    quantization_bits: QuantizationBits = "1.5bit"
-    quantization_always_ram: bool = True
     hnsw_m: int = 16
     hnsw_ef_construct: int = 100
     hnsw_on_disk: bool = True
     payload_on_disk: bool = True
     indexing_threshold_bulk: int = 0
     indexing_threshold_settled: int = 20_000
-    use_memory_tiers: bool = False
-    """Require Qdrant 1.20+ memory tiers (``memory``, ``turbo4``/``turbo8``, ``id_tracker``)."""
     codes_memory: MemoryTier | None = None
     id_tracker_memory: MemoryTier | None = None
     hnsw_memory: MemoryTier | None = None
@@ -138,13 +137,13 @@ class VectorContract:
     alias: str
     embedding_run: str
     dim: int
+    collection_spec: CollectionSpec
     distance: DistanceMetric = "dot"
     transform_mode: TransformMode = "raw"
     corpus_mean_sha256: str | None = None
     has_abstract_source: HasAbstractSource = "embedding_text_source"
     payload_schema_version: int = 1
     payload_fields: tuple[PayloadField, ...] = ()
-    collection_spec: CollectionSpec = CollectionSpec()
 
     def __post_init__(self) -> None:
         if not _SLUG_RE.fullmatch(self.name):

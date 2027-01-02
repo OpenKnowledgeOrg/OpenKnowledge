@@ -25,7 +25,7 @@ from openknowledge_adapters.clickhouse.embedding_index import write_index
 from openknowledge_contracts.datasets import DatasetName, ReleaseId
 from openknowledge_contracts.manifests import TRANSFORM_VERSION, ObjectPath, Producer
 from openknowledge_contracts.sources import SOURCES
-from openknowledge_contracts.vectors import PAPERS_VECTORS, CollectionSpec, VectorContract
+from openknowledge_contracts.vectors import PAPERS_VECTORS, VectorContract
 from openknowledge_core.citation_intent import CitationIntentScoringService, ScorerUnavailable
 from openknowledge_core.duplicates import (
     DetectJob,
@@ -98,6 +98,7 @@ from openknowledge_pipelines.settings import (
     SearchSettings,
     SyncSettings,
     VectorBatchSettings,
+    VectorExportSettings,
     VectorIndexSettings,
     VectorLoadSettings,
     WatchdogSettings,
@@ -877,7 +878,7 @@ def _qdrant(settings: QdrantVectorSettings) -> qdrant.QdrantConfig:
     )
 
 
-def vector_contract(settings: QdrantVectorSettings) -> VectorContract:
+def vector_contract(settings: VectorIndexSettings) -> VectorContract:
     """Build the runtime ``VectorContract`` from environment settings."""
     return VectorContract(
         name=PAPERS_VECTORS.name,
@@ -891,26 +892,12 @@ def vector_contract(settings: QdrantVectorSettings) -> VectorContract:
         has_abstract_source=PAPERS_VECTORS.has_abstract_source,
         payload_schema_version=PAPERS_VECTORS.payload_schema_version,
         payload_fields=PAPERS_VECTORS.payload_fields,
-        collection_spec=CollectionSpec(
-            shards=settings.vector_shards,
-            vector_datatype=settings.vector_datatype,
-            vectors_on_disk=True,
-            quantization_mode=settings.vector_quantization_mode,
-            quantization_bits=settings.vector_quantization_bits,
-            quantization_always_ram=settings.vector_quantization_always_ram,
-            use_memory_tiers=settings.vector_use_memory_tiers,
-            hnsw_m=PAPERS_VECTORS.collection_spec.hnsw_m,
-            hnsw_ef_construct=PAPERS_VECTORS.collection_spec.hnsw_ef_construct,
-            hnsw_on_disk=PAPERS_VECTORS.collection_spec.hnsw_on_disk,
-            payload_on_disk=PAPERS_VECTORS.collection_spec.payload_on_disk,
-            indexing_threshold_bulk=PAPERS_VECTORS.collection_spec.indexing_threshold_bulk,
-            indexing_threshold_settled=PAPERS_VECTORS.collection_spec.indexing_threshold_settled,
-        ),
+        collection_spec=settings.collection_spec,
     )
 
 
 def _load_vector_corpus_mean(
-    settings: QdrantVectorSettings, contract: VectorContract
+    settings: VectorIndexSettings, contract: VectorContract
 ) -> VectorArray | None:
     if contract.transform_mode != "corpus_centered":
         return None
@@ -944,7 +931,7 @@ def _vector_batch(settings: VectorBatchSettings) -> batch.VectorBatchConfig:
     )
 
 
-def _vector_export_limits(settings: VectorIndexSettings) -> clickhouse.ExportLimits:
+def _vector_export_limits(settings: VectorExportSettings) -> clickhouse.ExportLimits:
     return clickhouse.ExportLimits(
         read_bytes_per_second=settings.vector_read_bytes_per_second,
         direct_io=False,
@@ -954,7 +941,7 @@ def _vector_export_limits(settings: VectorIndexSettings) -> clickhouse.ExportLim
 
 @asynccontextmanager
 async def open_vector_metadata_exporter(
-    settings: VectorIndexSettings,
+    settings: VectorExportSettings,
 ) -> AsyncGenerator[clickhouse.ClickHouseVectorSource, None]:
     async with clickhouse.connect(
         _clickhouse(settings, settings.clickhouse_read_timeout_seconds),
@@ -968,18 +955,14 @@ async def open_vector_shard_service(
     settings: QdrantVectorSettings,
 ) -> AsyncGenerator[VectorIndexService, None]:
     """Open GCS fp16 shard reader + Qdrant sink for Batch shard workers (no ClickHouse)."""
-    contract = vector_contract(settings)
-    mean = _load_vector_corpus_mean(settings, contract)
+    # load_shard validates the pinned plan and fetches its mean from GCS.
     async with (
         gcs.connect(_gcs(settings)) as store,
-        qdrant.connect(_qdrant(settings), contract=contract, corpus_mean=mean) as qd,
+        qdrant.connect(_qdrant(settings)) as qd,
     ):
         yield VectorIndexService(
             sink=qd.sink,
             shard_reader=gcs.GcsVectorShardReader(store),
-            contract=contract,
-            corpus_mean=mean,
-            snapshots=qd.sink,
         )
 
 

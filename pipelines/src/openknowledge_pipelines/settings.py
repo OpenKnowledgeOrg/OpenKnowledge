@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Literal
+from dataclasses import replace
+from typing import Literal, Self
 
 from pydantic import (
     Field,
@@ -12,10 +13,12 @@ from pydantic import (
     SecretStr,
     ValidationInfo,
     field_validator,
+    model_validator,
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from openknowledge_contracts.manifests import BucketName, ImageDigest
+from openknowledge_contracts.vectors import PAPERS_VECTORS, CollectionSpec
 from openknowledge_core.duplicates import DetectMachineType
 from openknowledge_core.ingestion.coordinator import SyncCommand
 from openknowledge_core.ingestion.models import ApiKey
@@ -250,21 +253,9 @@ class QdrantVectorSettings(CommonSettings):
     qdrant_upsert_timeout_seconds: PositiveFloat = 120.0
     qdrant_snapshot_timeout_seconds: PositiveFloat = 1800.0
     qdrant_rescore_oversampling: PositiveFloat = 4.0
-    vector_embedding_run: str = "granite-r2-v1"
-    vector_transform_mode: Literal["raw", "corpus_centered"] = "raw"
-    vector_corpus_mean_path: str | None = None
-    """Path to immutable float32 .npy corpus mean when vector_transform_mode=corpus_centered."""
-    vector_corpus_mean_sha256: str | None = None
-    vector_shards: PositiveInt = 4
-    vector_quantization_mode: Literal["binary", "scalar", "turbo"] = "binary"
-    vector_quantization_bits: Literal["1bit", "1.5bit", "2bit", "int8"] = "1.5bit"
-    vector_quantization_always_ram: bool = True
-    vector_use_memory_tiers: bool = False
-    """Require Qdrant 1.20+ memory tiers when True (with vector_quantization_mode='turbo')."""
-    vector_datatype: Literal["float16", "float32", "turbo8", "turbo4"] = "float16"
     vector_poll_interval_seconds: PositiveFloat = 5.0
     vector_wait_timeout_seconds: PositiveFloat = 14_400.0
-    """Finalization HNSW build wait timeout (4 hours default for 242M full-corpus builds)."""
+    """HNSW timeout for pilots. Set explicitly for larger builds."""
 
     @field_validator("qdrant_url")
     @classmethod
@@ -276,13 +267,48 @@ class QdrantVectorSettings(CommonSettings):
         return url
 
 
-class VectorIndexSettings(QdrantVectorSettings, ClickHouseSettings):
-    """Qdrant + ClickHouse settings for control-VM export, finalize, inspect, publish, snapshot."""
+class VectorExportSettings(ClickHouseSettings):
+    """Limits for exporting metadata independently of the Qdrant generation."""
+
+    vector_read_bytes_per_second: PositiveInt = 60_000_000
+    vector_export_part_seconds: PositiveInt = 3600
+
+
+class VectorIndexSettings(QdrantVectorSettings, VectorExportSettings):
+    """Control must select storage explicitly. Workers read the generation plan."""
 
     vector_curated_bucket: BucketName | None = None
     vector_artifacts_prefix: str = "vectors/generations"
-    vector_read_bytes_per_second: PositiveInt = 60_000_000
-    vector_export_part_seconds: PositiveInt = 3600
+    vector_embedding_run: str = "granite-r2-v1"
+    vector_transform_mode: Literal["raw", "corpus_centered"] = "raw"
+    vector_corpus_mean_path: str | None = None
+    """Path to immutable float32 .npy corpus mean when vector_transform_mode=corpus_centered."""
+    vector_corpus_mean_sha256: str | None = None
+    vector_shards: PositiveInt = 4
+    vector_quantization_mode: Literal["binary", "scalar", "turbo"]
+    vector_quantization_bits: Literal["1bit", "1.5bit", "2bit", "int8"]
+    vector_quantization_always_ram: bool
+    vector_use_memory_tiers: bool
+    """Require Qdrant 1.20+ memory tiers when True (with vector_quantization_mode='turbo')."""
+    vector_datatype: Literal["float16", "float32", "turbo8", "turbo4"]
+
+    @property
+    def collection_spec(self) -> CollectionSpec:
+        return replace(
+            PAPERS_VECTORS.collection_spec,
+            shards=self.vector_shards,
+            vector_datatype=self.vector_datatype,
+            quantization_mode=self.vector_quantization_mode,
+            quantization_bits=self.vector_quantization_bits,
+            quantization_always_ram=self.vector_quantization_always_ram,
+            use_memory_tiers=self.vector_use_memory_tiers,
+        )
+
+    @model_validator(mode="after")
+    def _validate_storage(self) -> Self:
+        # Apply the contract's cross-field rules before acquiring a writer or opening clients.
+        _ = self.collection_spec
+        return self
 
 
 class VectorBatchSettings(VectorIndexSettings):

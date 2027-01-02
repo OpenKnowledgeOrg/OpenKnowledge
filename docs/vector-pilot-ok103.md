@@ -36,26 +36,6 @@ the SHA-256 of its little-endian float32 values to `semantic-eval`. Without them
      `services/graph/scoring/signals.py` (`RelevanceSignalProvider` in `OK-Score`) can activate
      semantic relevance instead of abstaining.
 
-### Query-embedding service architecture and ownership
-`ok-search` currently runs on Cloud Run with `cpu = 1`, `memory = 512Mi`, `min_instance_count = 0`,
-and a minimal image (`services/alpha.Dockerfile --target search`, no `torch` or model weights).
-
-Embedding Granite R2 (149M parameters, ~298 MB fp16 / ~596 MB fp32 weights, ~0.8–1.2 GiB runtime
-RSS in PyTorch CPU) directly inside `ok-search` would:
-- Exceed its `512Mi` memory limit (requiring 2 GiB + 2 vCPU),
-- Inflate the `ok-search` image by ~1+ GB and slow scale-to-zero cold starts for all lexical and
-  identifier searches.
-
-**Recommended ownership and placement:**
-- Keep `ok-search` lightweight and lexical-first with graceful fallback to BM25 on timeout or error.
-- Put query encoding behind a dedicated internal service (`ok-embed`) that enforces pinned revision
-  `47ea694b`, `weights_sha256`, CLS pooling, and `clean_text`/`render` parity:
-  - **Stage-2 only (no Qdrant VM):** small internal Cloud Run service (`2 vCPU`, `1.5–2 GiB`,
-    scale-to-zero outside study windows) or ONNX Runtime export verified against `TransformerEncoder`
-    (max cosine drift `< 1e-5`; never use community ONNX builds that apply mean pooling).
-  - **With Qdrant VM:** co-locate `ok-embed` as a local container on the Qdrant VM ($0 extra VM,
-    zero cold start, single VPC hop).
-
 ### Stop-gate before touching `services/search/`
 Stage-2 rescoring is only proposed for `ok-search` if a variant passes all checks on captured real
 data (including human-verified topic judgments):
@@ -65,21 +45,35 @@ data (including human-verified topic judgments):
    and total p95 stays `<= 1200 ms`.
 4. Rankings are deterministic across repeated runs.
 
-### Ranking results on 2 January 2027
+### 2027-01-02 Addendum — corrected ranking results
 
-Reranking failed the launch criteria. Of 60 queries, 30 sought known items and 30 were topics. Only 20 English and
-two German topics had grades. Adding citation neighbours improved judged English
-candidate recall from 43.9% to 59.5%. English nDCG@10 fell from .358 for BM25 to
-.277 for raw fusion with citations and .280 for centered fusion with citations.
-Known first hits fell from 15/30 to 13/30 and 11/30. Estimated total p95 rose from
-2.93 s to 4.48 and 4.51 s. These sum measured components per query and exclude
-service transport. CPU encoding alone took 40 ms p95.
+The initial English comparison was biased. Across 20 topics we counted ungraded
+results as irrelevant, affecting 152 of 200 raw fusion results with citations
+and 113 of 200 BM25 results. Discard that comparison.
 
-Ungraded English results increased from 113 to 152 of 200. Exact raw and centered
-retrieval shared 271/300 topic slots on the 10M sample. Judge the pooled candidates
-before choosing a transform. The in-sample unrelated p90 and related p95 were
-.861/.927 raw and .566/.767 centered for query–paper pairs, .729/.931 and
-.145/.782 for paper–paper pairs. Validate on new pairs before enabling semantic scoring.
+Two blind model judges filled the 91 missing grades for **eight English topics**.
+They agreed exactly on 105 of 115 pairs including 24 cross-checks. On those
+eight topics, nDCG@10 rose from .735 for BM25 to .954 for raw Granite fusion
+with citations, improving seven topics. Without citations it reached .950.
+Centered fusion reached .965. The small model-judged sample cannot settle
+the transform or establish a gain for other languages.
+
+Keep known-item searches lexical. First hits fell from 15/30 to 13/30 with raw
+fusion and 11/30 with centering. Partial titles fell from 3/6 to 1/6 and 0/6.
+The original 60-query replay estimated p95 at 2.93 s for BM25 and 4.48 s for
+raw fusion with citations, summing components per query before service transport.
+Topic-only reranking and its encoder are separate work. This loader leaves
+search unchanged.
+
+Global nearest-neighbour retrieval also supports similarity and clustering.
+Only 43 of 300 exact raw topic hits from the 10M sample occurred in the
+corresponding full-corpus BM25 top 500. Citation expansion added none of the
+other hits. The populations differ, so this measures overlap only.
+
+Raw and centered retrieval shared 271/300 topic hits. In-sample unrelated p90
+and related p95 were .861/.927 raw and .566/.767 centered for query–paper
+pairs, .729/.931 and .145/.782 for paper–paper pairs. Validate on new pairs
+before enabling semantic scoring.
 
 ### Building a frozen generation
 
@@ -88,6 +82,12 @@ Apply ClickHouse migration 00059 before enabling the manual Prefect flows. Inclu
 renumber the unapplied archetype migration above the applied maximum before rollout.
 Goose rejects missing lower versions. Keep paper ingestion paused during a build.
 A changed release or block requires a new generation and fresh metadata exports.
+
+On control, submit, finalize, inspect and snapshot require explicit
+`OKP_VECTOR_DATATYPE`, `OKP_VECTOR_QUANTIZATION_MODE`, `OKP_VECTOR_QUANTIZATION_BITS`,
+`OKP_VECTOR_QUANTIZATION_ALWAYS_RAM` and `OKP_VECTOR_USE_MEMORY_TIERS`. Keep them
+consistent for a generation. Batch workers read the pinned contract from
+`plan.json`. Standalone metadata export only needs the source settings.
 
 Set `OKP_VECTOR_MIN_EXPECTED_PAPERS` to the minimum acceptable count. Submission checks source
 vectors and publication checks loaded points after skips. Set
@@ -152,11 +152,10 @@ nearest vectors. It does not measure relevance to a reader.
 
 **Prefer Qdrant for the shared service.** The existing loader, publication checks
 and recovery path reduce integration work. Neither deployment should be sized
-from the small in-memory test. The pilot used Qdrant directly. The current loader
-defaults to float16 originals and pinned 1.5-bit binary codes without memory
-tiers. It supports TurboQuant up to 2 bits. Adopting the tested 4-bit profile
-requires changing the contract, settings and adapter, testing them and building
-a fresh generation. Do not apply the 4-bit disk estimates to float16 originals.
+from the small in-memory test. The pilot used Qdrant directly. The loader
+requires explicit storage settings and supports TurboQuant up to 2 bits.
+Adopting the tested 4-bit profile requires changes to the contract, settings
+and adapter, tests and a fresh generation. Do not apply the 4-bit disk estimates to float16 originals.
 
 On x86 in europe-west4 we reused the Arm NVMe pilot’s 10M raw Granite vectors
 from 123 frozen shards (seed 103). We added 30 held-out paper vectors to the
@@ -195,7 +194,7 @@ raised recall to 98.1 / 98.3 / 94.9 / 94.9%, but pooled p95 reached 926 ms.
 Giving credit for ties at rank ten raised standard Qdrant recall from 93.9%
 to 94.8% overall. Filtered recall still fell short.
 
-### Cost and recovery
+### Capacity and recovery
 
 - Qdrant occupied 16.8 GB settled and at least 26.6 GB during optimization.
   Linear projection gives about 379 and 599 GiB at 242M. A 500 GiB disk could
@@ -208,17 +207,9 @@ to 94.8% overall. Filtered recall still fell short.
   at full scale. Set `OKP_VECTOR_WAIT_TIMEOUT_SECONDS` for the actual builder
   and monitor progress before retrying.
 - LanceDB’s float32 table and indexes occupied 37.84 GB. That projects to
-  about 853 GiB, or $17/month at $0.02/GiB before compute and requests.
-  Cloud Monitoring counted 183 and 65 successful object reads per search at
-  the two cache sizes, including startup. At [Standard Class B rates](https://cloud.google.com/storage/pricing)
-  that adds about $73 or $26 per million searches at the observed rates.
-  The number and size of partitions read will change with corpus size.
-- Using the [64 GiB](https://vmprices.com/gcp/e2-highmem-8/) and
-  [128 GiB](https://vmprices.com/gcp/e2-highmem-16/) E2 list prices and
-  $0.187/GiB-month for pd-ssd gives roughly $393 or $683/month for Qdrant
-  with one external snapshot. Equivalent always-on reader compute and GCS
-  storage would cost around $309 or $599/month before requests. These are
-  estimates. The pilot ran on N2 hardware.
+  about 853 GiB at 242M papers. Including startup, Cloud Monitoring counted
+  183 and 65 successful object reads per search at the smaller and larger
+  cache sizes. Partition reads may change with corpus size.
 
 ## 3. Before a full build
 
