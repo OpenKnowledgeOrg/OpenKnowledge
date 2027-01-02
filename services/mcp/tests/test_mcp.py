@@ -1,4 +1,4 @@
-"""Streamable HTTP through the real search app. Only the OpenSearch reply is synthetic."""
+"""Streamable HTTP through real search and graph apps with synthetic store data."""
 
 import asyncio
 import json
@@ -6,6 +6,7 @@ import secrets
 import socket
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from itertools import count
 from time import time
 from typing import Any
 
@@ -18,18 +19,32 @@ from fastapi import FastAPI, Request
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 from fastmcp.exceptions import ToolError
+from fastmcp.server.auth import AccessToken
 from jwt.algorithms import RSAAlgorithm
 from pydantic import ValidationError
 
 from ok_mcp import create_app
+from ok_mcp.auth import Bearer
+from ok_mcp.graph import GraphCache
 from ok_mcp.settings import Settings
+from openknowledge_contracts.graph import GraphExploreRequest
+from services.graph.explore import (
+    GraphExplorePipeline,
+    LoadedCitation,
+    LoadedPaper,
+    OKScorerAdapter,
+    SeedLoader,
+    Subgraph,
+)
+from services.graph.main import Settings as GraphSettings
+from services.graph.main import create_app as graph_app
 from services.search.main import create_app as search_app
 from services.search.papers import Settings as SearchSettings
 
 
 @pytest.fixture(autouse=True)
 def isolate_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in Settings.model_fields | SearchSettings.model_fields:
+    for name in Settings.model_fields | SearchSettings.model_fields | GraphSettings.model_fields:
         monkeypatch.delenv(name.upper(), raising=False)
 
 
@@ -260,6 +275,8 @@ async def test_workos(monkeypatch: pytest.MonkeyPatch) -> None:
             )
             if response.status_code == 200:
                 assert "serverInfo" in response.text
+                verified = await Bearer(Settings()).verify_token(token)
+                assert verified and verified.claims["sid"] == "consent"
             return response.status_code
 
         invalid: tuple[dict[str, Any], ...] = (
@@ -316,3 +333,117 @@ async def test_failed_calls_consume_budget(monkeypatch: pytest.MonkeyPatch) -> N
                         "resolve_references", {"references": [{"title": "Test"}]}
                     )
                 assert "private" not in str(error.value)
+
+
+@pytest.mark.parametrize(("size", "cap"), [(500, 4096), (2000, 32768)])
+async def test_graph(monkeypatch: pytest.MonkeyPatch, size: int, cap: int) -> None:
+    token, graph_token = secrets.token_urlsafe(), secrets.token_urlsafe()
+    monkeypatch.setenv("OK_MCP_MODE", "dev")
+    monkeypatch.setenv("OK_MCP_DEV_TOKEN", token)
+    monkeypatch.setenv("OK_MCP_MAX_RESPONSE_BYTES", str(cap))
+    monkeypatch.setenv("OK_SEARCH_TOKEN", secrets.token_urlsafe())
+    monkeypatch.setenv("OK_SEARCH_URL", "http://127.0.0.1:8101")
+    monkeypatch.setenv("OK_GRAPH_TOKEN", graph_token)
+    monkeypatch.setenv("OK_EXPLORE_TOKEN", graph_token)
+    monkeypatch.setattr("ok_mcp.limits.monotonic", count(0, 20).__next__)
+    loading, resume = asyncio.Event(), asyncio.Event()
+
+    class Ring(SeedLoader):
+        async def load(self, request: GraphExploreRequest) -> Subgraph:
+            if request.max_nodes == 1:
+                return await super().load(request)
+            loading.set()
+            await resume.wait()
+            assert request.seeds == ("1",) and request.max_nodes == size
+            return Subgraph(
+                tuple(
+                    LoadedPaper(str(i + 1), int(i > 0), f"Research area {i // 25} " + "数据" * 150)
+                    for i in range(size)
+                ),
+                tuple(
+                    LoadedCitation(str(i + 1), str((i + j) % size + 1))
+                    for i in range(size)
+                    for j in range(1, 9)
+                ),
+                releases={"s2": "2026-12-01"},
+            )
+
+    pipeline = GraphExplorePipeline(Ring(), scorer=OKScorerAdapter())
+    async with serving(graph_app(pipeline=pipeline)) as url:
+        monkeypatch.setenv("OK_GRAPH_URL", url)
+        async with (
+            serving(create_app()) as base,
+            Client(StreamableHttpTransport(base + "/mcp", auth=token)) as client,
+        ):
+
+            async def call(name: str, **args: Any) -> dict[str, Any]:
+                raw = await client.call_tool_mcp(name, args)
+                wire = raw.model_dump_json(by_alias=True, exclude_none=True)
+                assert not raw.is_error, wire
+                assert len(wire.encode()) <= cap
+                assert not any(field in wire for field in ("abstract", "tldr", "author_ids"))
+                return raw.structured_content
+
+            seed = await call("explore_graph", seeds=["1"], max_nodes=1)
+            task = asyncio.create_task(call("explore_graph", seeds=["1"], max_nodes=size))
+            try:
+                await asyncio.wait_for(loading.wait(), 5)
+                with pytest.raises(ToolError, match="rate_limited: graph busy, retry in 1s"):
+                    await client.call_tool("explore_graph", {"seeds": ["1"]})
+                cached = await call("get_cluster", graph_handle=seed["graph_handle"], cluster_id=0)
+                assert cached["papers"][0]["id"] == "1"
+            finally:
+                resume.set()
+            result = await task
+            assert result["clustering_engine"] == "nested-leiden-v1"
+            assert result["nodes"] == size and result["edges"] == size * 8
+            coarse, fine = result["layers"]
+            assert result["compact"] and coarse["clusters"] and fine["clusters"]
+            assert fine["total_clusters"] > coarse["total_clusters"] > 1
+            handle = result["graph_handle"]
+            cluster = coarse["clusters"][0]
+            ids: list[str] = []
+            while True:
+                page = await call(
+                    "get_cluster", graph_handle=handle, cluster_id=0, offset=len(ids), limit=50
+                )
+                for paper in page["papers"]:
+                    assert paper["cluster_path"][0] == 0 and paper["cites"]
+                    ids.append(paper["id"])
+                assert page["has_next"] == (len(ids) < cluster["size"])
+                if not page["has_next"]:
+                    assert page["next_offset"] is None
+                    break
+                assert page["next_offset"] == len(ids)
+            assert len(set(ids)) == len(ids) == cluster["size"]
+            assert list(page["cluster"]["top_papers"]) == ids[:3]
+            child_id = page["child_ids"][0]
+            child = await call("get_cluster", graph_handle=handle, cluster_id=child_id, depth=1)
+            assert child["cluster"]["parent_id"] == 0 and not child["child_ids"]
+            assert all(p["cluster_path"][1] == child_id for p in child["papers"])
+            with pytest.raises(ToolError, match="invalid_handle"):
+                await client.call_tool(
+                    "get_cluster", {"graph_handle": "g2" + handle[2:], "cluster_id": 0}
+                )
+
+
+def test_handle_scope_and_eviction(monkeypatch: pytest.MonkeyPatch) -> None:
+    token = AccessToken(token="test", subject="user_1", client_id="a", scopes=["openid"])
+    cache = GraphCache()
+    monkeypatch.setattr("ok_mcp.graph._CACHE_BYTES", 10)
+    cache.put(token, "first", b"123456")
+    for changes in (
+        {"subject": "user_2"},
+        {"client_id": "b"},
+        {"scopes": ["different"]},
+        {"claims": {"sid": "other"}},
+    ):
+        with pytest.raises(ToolError, match="invalid_handle"):
+            cache.get(token.model_copy(update=changes), "first")
+    assert cache.get(token, "first") == b"123456"
+    cache.put(token, "second", b"12345")
+    with pytest.raises(ToolError, match="invalid_handle"):
+        cache.get(token, "first")
+    with pytest.raises(ToolError, match="response_too_large"):
+        cache.put(token, "oversize", bytes(11))
+    assert cache.get(token, "second") == b"12345"

@@ -1,4 +1,4 @@
-"""Only the private search service receives our service credential."""
+"""Use a separate service credential for each private origin."""
 
 import asyncio
 import re
@@ -11,6 +11,7 @@ from starlette.concurrency import run_in_threadpool
 
 from ok_mcp.settings import Settings
 from openknowledge_contracts.api import READ_SECONDS
+from openknowledge_contracts.graph import GraphExploreRequest, GraphExploreResponse
 
 _METADATA = (
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity"
@@ -34,13 +35,28 @@ async def _read(response: httpx.Response, limit: int) -> bytes:
 async def search[T: BaseModel](
     config: Settings, path: str, model: type[T], body: BaseModel | None = None
 ) -> T:
-    origin = config.ok_search_url
+    return await _request(config, "papers" + path, model, body)
+
+
+async def explore(config: Settings, body: GraphExploreRequest) -> GraphExploreResponse:
+    return await _request(config, "explore", GraphExploreResponse, body)
+
+
+async def _request[T: BaseModel](
+    config: Settings, path: str, model: type[T], body: BaseModel | None
+) -> T:
+    graph = path == "explore"
+    origin = config.ok_graph_url if graph else config.ok_search_url
+    secret = config.ok_graph_token if graph else config.ok_search_token
+    service = "graph" if graph else "search"
+    seconds = 27 if graph else READ_SECONDS + 2
+    limit = (12 if graph else 2) * 1024 * 1024
     assert origin is not None
     headers = {"Accept-Encoding": "identity", "X-Request-ID": uuid4().hex}
     try:
         async with (
-            asyncio.timeout(READ_SECONDS + 4),
-            httpx.AsyncClient(trust_env=False, timeout=READ_SECONDS + 2) as client,
+            asyncio.timeout(seconds + 2),
+            httpx.AsyncClient(trust_env=False, timeout=seconds) as client,
         ):
             if config.ok_search_auth == "cloud_run":
                 async with (
@@ -59,23 +75,23 @@ async def search[T: BaseModel](
                     f"Bearer {token.decode('ascii')}"
                 )
             else:
-                assert config.ok_search_token
-                headers["Authorization"] = f"Bearer {config.ok_search_token.get_secret_value()}"
+                assert secret
+                headers["Authorization"] = f"Bearer {secret.get_secret_value()}"
             async with client.stream(
                 "POST" if body else "GET",
-                f"{origin}v1/papers{path}",
+                f"{origin}v1/{path}",
                 headers=headers,
                 json=body.model_dump(mode="json", exclude_none=True) if body else None,
             ) as response:
                 if response.status_code == 429:
-                    raise ToolError("rate_limited: search busy, retry later.")
+                    raise ToolError(f"rate_limited: {service} busy, retry later.")
                 if response.status_code == 400:
-                    raise ToolError("invalid_parameter: check search terms or identifier.")
+                    raise ToolError("invalid_parameter: check request parameters.")
                 if response.status_code == 504:
                     raise TimeoutError
-                raw = await _read(response, 2 * 1024 * 1024)
+                raw = await _read(response, limit)
         return await run_in_threadpool(model.model_validate_json, raw, strict=True)
     except (TimeoutError, httpx.TimeoutException):
-        raise ToolError("upstream_timeout: search timed out.") from None
+        raise ToolError(f"upstream_timeout: {service} timed out.") from None
     except (httpx.HTTPError, ValidationError):
-        raise ToolError("upstream_unavailable: search could not answer.") from None
+        raise ToolError(f"upstream_unavailable: {service} could not answer.") from None
