@@ -76,6 +76,24 @@ class TextEncoder(Protocol):
         ...
 
 
+class TopicClassifier(Protocol):
+    async def count_tokens(self, texts: Sequence[str]) -> list[int]:
+        """Each text's tokens with the special ones, before truncation."""
+        ...
+
+    async def probabilities(self, texts: Sequence[str]) -> npt.NDArray[np.float32]:
+        """One softmax row per text, float32 of shape (papers, classes), truncated to the limit."""
+        ...
+
+    async def device(self) -> tuple[str, dict[str, str]]:
+        """The device it runs on and the versions of the libraries that compute."""
+        ...
+
+    async def gpu_stats(self) -> GpuStats | None:
+        """Utilisation, memory and power sampled since the last call; None without a GPU."""
+        ...
+
+
 class ShardByteSource(Protocol):
     async def generation(self, path: ObjectPath) -> int | None:
         """Which writing of the shard is there; None if there is none, as for an empty ID range."""

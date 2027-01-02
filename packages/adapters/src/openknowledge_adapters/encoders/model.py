@@ -36,7 +36,7 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-class _GpuSampler:
+class GpuSampler:
     """NVML readings every few seconds on a thread, so they cover the encode as it runs."""
 
     def __init__(self, seconds: float) -> None:
@@ -132,7 +132,7 @@ class TransformerEncoder:
             ),
         )
         self._model: Any = model.to(self._device).eval()
-        self._sampler = _GpuSampler(config.sample_seconds) if cuda else None
+        self._sampler = GpuSampler(config.sample_seconds) if cuda else None
         logging.getLogger("transformers.tokenization_utils_base").setLevel(logging.ERROR)
 
     async def count_tokens(self, texts: Sequence[str]) -> list[int]:
