@@ -324,7 +324,7 @@ def register_tools(mcp: FastMCP, config: Settings) -> None:
         """Map citations around distinct Corpus IDs from search_papers. Costs 10 units.
 
         Follow k hops out to references, in to citing papers, or both. Layers are a maximum.
-        If nodes_truncated, overflowing hops keep the lowest Corpus IDs regardless of relevance.
+        If nodes_truncated, hops kept only a subset. Its topics may not represent the full field.
         Seeds absent from seed_nodes were missing. If edges_truncated, counts of links and
         references within the graph are partial.
         Depth 0 is coarsest. Each layer has cluster IDs 0 to total_clusters minus one, largest
