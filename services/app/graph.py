@@ -9,15 +9,16 @@ import asyncio
 import re
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
-from typing import Annotated, Literal
+from typing import Annotated, cast
 
 import httpx
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, HttpUrl, ValidationError
+from pydantic import HttpUrl
+from pydantic_core import from_json
 from starlette.types import Receive, Scope, Send
 
-from openknowledge_contracts.graph import GraphExploreRequest
+from openknowledge_contracts.graph import GraphExploreRequest, GraphExploreResponse
 from services.app.ingress import Client, identify, require_origin
 from services.app.limits import (
     GRAPH,
@@ -62,15 +63,33 @@ async def _graph_authorization(config: Settings, origin: HttpUrl) -> str:
     return f"Bearer {config.ok_graph_token.get_secret_value()}"
 
 
-class _Envelope(BaseModel, strict=True, hide_input_in_errors=True):
-    """The only part of a graph response that the app reads.
+_REQUIRED = {
+    name for name, field in GraphExploreResponse.model_fields.items() if field.is_required()
+}
+# In valid JSON this matches keys only: no string value precedes a colon, and quotes inside a
+# string are escaped.
+_VERSION_KEY = re.compile(rb'"schema_version"\s*:')
 
-    Parsing it still checks the JSON syntax and UTF-8 of the whole body, but creates no Python
-    objects for the nodes and edges. ``ok-graph`` has validated those as ``GraphExploreResponse``,
-    and doing it again took over 100 MiB for one large graph.
+
+def _check(payload: bytes) -> None:
+    """Refuse what a browser could not read as version 1, with a ``ValueError``.
+
+    ``ok-graph`` has validated the contents as ``GraphExploreResponse``, and building those models
+    again took over 100 MiB for one large graph. A Pydantic model of the version alone does not do:
+    it accepts NaN in the fields that it ignores, and ``true`` or ``1.0`` as the version.
     """
-
-    schema_version: Literal[1]
+    parsed = from_json(payload, allow_inf_nan=False)
+    if not isinstance(parsed, dict):
+        raise ValueError("not an object")
+    graph = cast(dict[str, object], parsed)
+    version = graph.get("schema_version")
+    if type(version) is not int or version != 1:
+        raise ValueError("not version 1")
+    # The parser keeps the last of several equal keys.
+    if len(_VERSION_KEY.findall(payload)) != 1:
+        raise ValueError("more than one version")
+    if not graph.keys() >= _REQUIRED:
+        raise ValueError("missing fields")
 
 
 class GraphResponse(StreamingResponse):
@@ -161,10 +180,11 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
                     seconds=GRAPH_UPSTREAM_SECONDS,
                     internal=True,
                     max_bytes=MAX_GRAPH_RESPONSE,
+                    require_json=True,
                 )
                 try:
-                    await run_blocking(_Envelope.model_validate_json, payload)
-                except ValidationError:
+                    await run_blocking(_check, payload)
+                except ValueError:
                     raise Problem(503, "upstream_unavailable") from None
         except BaseException:
             await sending.aclose()

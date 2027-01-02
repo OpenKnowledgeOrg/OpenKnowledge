@@ -6,8 +6,10 @@ import secrets
 import ssl
 import threading
 import time
+import tracemalloc
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +33,7 @@ from openknowledge_contracts.graph import (
 from services import http as service_http
 from services import signing
 from services.app import graph as app_graph
+from services.app.limits import Work
 from services.app.main import create_app as web_app
 from services.app.settings import Settings as AppSettings
 from services.graph import main as graph_worker
@@ -158,6 +161,24 @@ async def graph_client(
                 )
                 assert login.status_code == 303
                 yield client
+
+
+@asynccontextmanager
+async def app_client(
+    worker: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> AsyncGenerator[httpx.AsyncClient]:
+    """Sign in to an app whose graph worker is the given stand-in."""
+    _clear_env(monkeypatch)
+    async with serving(worker) as worker_url:
+        monkeypatch.setenv("OK_APP_MODE", "dev")
+        monkeypatch.setenv("OK_GRAPH_URL", worker_url)
+        monkeypatch.setenv("OK_GRAPH_TOKEN", secrets.token_urlsafe(32))
+        async with (
+            serving(web_app()) as public_url,
+            httpx.AsyncClient(base_url=public_url, trust_env=False) as client,
+        ):
+            await client.get("/api/v1/auth/login", headers={"Sec-Fetch-Site": "same-origin"})
+            yield client
 
 
 async def test_explore_defaults_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -479,74 +500,122 @@ async def test_large_graph_response_above_2mib_succeeds_and_above_12mib_fails(
         parsed = GraphExploreResponse.model_validate_json(resp.content, strict=True)
         assert len(parsed.nodes) == 450
 
+    # The same valid graph, so that only its size can be the reason to refuse it.
     big_app = FastAPI()
 
-    @big_app.post("/v1/explore")
+    @big_app.post(EXPLORE_WORKER)
     async def huge() -> Response:
-        body = b"{" + b" " * (3 * 1024 * 1024) + b"}"
-        return Response(content=body, media_type="application/json")
+        return Response(content=resp.content, media_type="application/json")
 
     async with serving(big_app) as url:
         with pytest.raises(Problem) as default_err:
-            await fetch(httpx.Request("POST", f"{url}/v1/explore"), seconds=5)
+            await fetch(httpx.Request("POST", f"{url}{EXPLORE_WORKER}"), seconds=5)
         assert default_err.value.status == 503
 
-        monkeypatch.setattr(app_graph, "MAX_GRAPH_RESPONSE", 1024 * 1024)
-        _clear_env(monkeypatch)
-        token = secrets.token_urlsafe(32)
-        monkeypatch.setenv("OK_APP_MODE", "dev")
-        monkeypatch.setenv("OK_GRAPH_URL", url)
-        monkeypatch.setenv("OK_GRAPH_TOKEN", token)
-        async with (
-            serving(web_app()) as public_url,
-            httpx.AsyncClient(base_url=public_url, trust_env=False) as client,
-        ):
-            await client.get("/api/v1/auth/login", headers={"Sec-Fetch-Site": "same-origin"})
-            refused = await client.post(EXPLORE_APP, json={"seeds": ["1"]})
-            assert refused.status_code == 503
+    async with app_client(big_app, monkeypatch) as client:
+        monkeypatch.setattr(app_graph, "MAX_GRAPH_RESPONSE", len(resp.content))
+        fits = await client.post(EXPLORE_APP, json={"seeds": ["1"]})
+        assert fits.status_code == 200
+        assert fits.content == resp.content
+        monkeypatch.setattr(app_graph, "MAX_GRAPH_RESPONSE", len(resp.content) - 1)
+        refused = await client.post(EXPLORE_APP, json={"seeds": ["1"]})
+        assert refused.status_code == 503
 
 
 async def test_app_relays_worker_bytes_unchanged_and_refuses_unreadable_answers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     graph = await GraphExplorePipeline(FakeLoader()).run(GraphExploreRequest(seeds=("1", "5")))
+    # None of these strings is a number or a key.
+    look_alikes = ["NaN", "schema_version", '"schema_version": 2']
     # Indented and with a field that this app does not know, so a parsed copy would differ.
-    valid = json.dumps({**graph.model_dump(mode="json"), "added_in_v1": "x"}, indent=1).encode()
-    answers = [
-        b"<html>secret upstream page</html>",
-        valid[:-2],
-        valid.replace(b"Nature", b"Nat\xffre", 1),
-        valid.replace(b'"schema_version": 1', b'"schema_version": 2'),
-        valid,
+    data = {**graph.model_dump(mode="json"), "added_in_v1": look_alikes}
+    valid = json.dumps(data, indent=1).encode()
+    version = b'"schema_version": 1,'
+    elapsed = f'"elapsed_ms": {graph.provenance.elapsed_ms}'.encode()
+
+    def changed(old: bytes, new: bytes) -> bytes:
+        assert old in valid
+        return valid.replace(old, new, 1)
+
+    json_type = "application/json"
+    refusals = [
+        ("text/html", valid),
+        ("", valid),
+        (json_type, b"<html>secret upstream page</html>"),
+        (json_type, b"[" + valid + b"]"),
+        (json_type, valid[:-2]),
+        (json_type, valid + b"{}"),
+        (json_type, changed(b"Nature", b"Nat\xffre")),
+        *(
+            (json_type, changed(old, old.rpartition(b" ")[0] + b" " + number))
+            for number in (b"NaN", b"Infinity", b"-Infinity")
+            for old in (elapsed, b'"citation_count": 25', b'"weight": 1.0')
+        ),
+        *(
+            (json_type, changed(version, b'"schema_version": ' + value + b","))
+            for value in (b"true", b"1.0", b"1e0", b'"1"', b"2", b"null")
+        ),
+        (json_type, changed(version, b"")),
+        (json_type, changed(version, b'"schema_version": 2,' + version)),
+        (json_type, changed(version, version + b'"schema_version" : 1,')),
+        *(
+            (json_type, json.dumps({k: v for k, v in data.items() if k != missing}).encode())
+            for missing in ("provenance", "nodes", "edges", "hierarchy")
+        ),
     ]
-    waiting = iter(answers)
+    answers = iter([*refusals, ("Application/JSON; charset=utf-8", valid)])
     worker = FastAPI()
 
     @worker.post(EXPLORE_WORKER)
     async def answer() -> Response:
-        return Response(content=next(waiting), media_type="application/json")
+        media_type, body = next(answers)
+        return Response(body, headers={"Content-Type": media_type})
 
-    _clear_env(monkeypatch)
-    async with serving(worker) as worker_url:
-        monkeypatch.setenv("OK_APP_MODE", "dev")
-        monkeypatch.setenv("OK_GRAPH_URL", worker_url)
-        monkeypatch.setenv("OK_GRAPH_TOKEN", secrets.token_urlsafe(32))
-        async with (
-            serving(web_app()) as public_url,
-            httpx.AsyncClient(base_url=public_url, trust_env=False) as client,
-        ):
-            await client.get("/api/v1/auth/login", headers={"Sec-Fetch-Site": "same-origin"})
-            for _ in answers[:-1]:
-                refused = await client.post(EXPLORE_APP, json={"seeds": ["1", "5"]})
-                assert refused.status_code == 503
-                assert refused.json()["code"] == "upstream_unavailable"
-                assert b"secret" not in refused.content
-            # A client has one slot, so this also shows that each refusal gave it back.
-            relayed = await client.post(EXPLORE_APP, json={"seeds": ["1", "5"]})
-            assert relayed.status_code == 200
-            assert relayed.headers["Content-Type"] == "application/json"
-            assert relayed.headers["Content-Length"] == str(len(valid))
-            assert relayed.content == valid
+    for name in ("GRAPH", "SEARCH_BODY"):
+        work: Work = getattr(app_graph, name)
+        monkeypatch.setattr(app_graph, name, replace(work, per_minute=6000, burst=100))
+    async with app_client(worker, monkeypatch) as client:
+        for media_type, body in refusals:
+            refused = await client.post(EXPLORE_APP, json={"seeds": ["1", "5"]})
+            assert refused.status_code == 503, (media_type, body[:80])
+            assert refused.json()["code"] == "upstream_unavailable"
+            assert b"secret" not in refused.content
+        # A client has one slot, so this also shows that each refusal gave it back.
+        relayed = await client.post(EXPLORE_APP, json={"seeds": ["1", "5"]})
+        assert relayed.status_code == 200
+        assert relayed.headers["Content-Type"] == "application/json"
+        assert relayed.headers["Content-Length"] == str(len(valid))
+        assert relayed.content == valid
+
+
+async def test_fetch_keeps_fragmented_bodies_small_and_stops_at_the_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body = bytes(range(256)) * 512
+
+    class Fragments(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncGenerator[bytes]:
+            for at in range(0, len(body), 2):
+                yield body[at : at + 2]
+
+    async def respond(self: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=Fragments())
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+    request = httpx.Request("GET", "http://fragments.test/")
+    assert await fetch(request, seconds=5, max_bytes=len(body)) == body
+    tracemalloc.start()
+    try:
+        await fetch(request, seconds=5, max_bytes=len(body))
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    # Keeping each fragment as an object of its own took 8 MiB for these 128 KiB.
+    assert peak < 1024 * 1024
+    with pytest.raises(Problem) as refused:
+        await fetch(request, seconds=5, max_bytes=len(body) - 1)
+    assert refused.value.status == 503
 
 
 async def test_timeout_busy_worker_preserves_retry_after_and_unconfigured_graph(

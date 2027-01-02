@@ -1,4 +1,8 @@
-"""Shared HTTP boundaries. Never relay an upstream body, URL or exception."""
+"""Shared HTTP boundaries. Never relay an upstream URL, exception or unchecked body.
+
+The only body that reaches a browser as received is a successful graph answer, which
+``services.app.graph`` checks first.
+"""
 
 import asyncio
 import ssl
@@ -24,6 +28,8 @@ from services.problem import Problem, RateLimited
 BODY_SECONDS = 3
 # Default limit for an uncompressed upstream response body.
 DEFAULT_MAX_BYTES = 2 * 1024 * 1024
+# Upstream bytes gathered in one buffer before the next one starts.
+PIECE_BYTES = 64 * 1024
 
 
 def _origin(url: HttpUrl) -> HttpUrl:
@@ -82,12 +88,13 @@ def api(name: str, lifespan: Lifespan[FastAPI] | None = None) -> FastAPI:
     return app
 
 
+def _is_json(content_type: str) -> bool:
+    return content_type.partition(";")[0].strip().lower() == "application/json"
+
+
 async def read_json[T: BaseModel](request: Request, model: type[T], *, limit: int) -> T:
     """Read only after authentication. Count streamed bytes even without Content-Length."""
-    if (
-        request.headers.get("content-type", "").partition(";")[0].strip().lower()
-        != "application/json"
-    ):
+    if not _is_json(request.headers.get("content-type", "")):
         raise Problem(400, "invalid_parameter")
     body = await read_body(request, limit=limit)
     try:
@@ -175,8 +182,12 @@ async def fetch(
     auth: httpx.Auth | None = None,
     tls: ssl.SSLContext | None = None,
     max_bytes: int = DEFAULT_MAX_BYTES,
+    require_json: bool = False,
 ) -> bytes:
-    """One attempt with a wall-clock deadline and bounded, uncompressed input."""
+    """One attempt with a wall-clock deadline and bounded, uncompressed input.
+
+    ``require_json`` refuses a successful answer that does not say it is JSON. It does not parse it.
+    """
     if max_bytes < 1:
         raise ValueError("max_bytes must be positive")
     try:
@@ -194,17 +205,21 @@ async def fetch(
             if (
                 response.status_code != 200
                 or response.headers.get("content-encoding", "identity") != "identity"
+                or (require_json and not _is_json(response.headers.get("content-type", "")))
             ):
                 raise Problem(503, "upstream_unavailable")
-            # Joined once at the end. Growing one buffer to a large body copies it again and again.
-            chunks: list[bytes] = []
+            # One buffer for a large body is reallocated as it grows, which raises peak memory. One
+            # object per chunk costs far more than its bytes if the chunks are tiny.
+            pieces = [bytearray()]
             size = 0
             async for chunk in response.aiter_raw():
                 size += len(chunk)
                 if size > max_bytes:
                     raise Problem(503, "upstream_unavailable")
-                chunks.append(chunk)
-            return b"".join(chunks)
+                if len(pieces[-1]) >= PIECE_BYTES:
+                    pieces.append(bytearray())
+                pieces[-1].extend(chunk)
+            return b"".join(pieces)
     except (TimeoutError, httpx.TimeoutException):
         raise Problem(504, "upstream_timeout") from None
     except httpx.HTTPError:
