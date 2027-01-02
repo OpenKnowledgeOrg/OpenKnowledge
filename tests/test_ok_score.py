@@ -512,7 +512,7 @@ def test_equal_scores_are_ordered_by_the_number_of_the_id() -> None:
     papers = [paper(i) for i in ("100", "9", "10")]
     results = OKScorer().score_subgraph(papers, [], reference_year=YEAR)
     assert [result.corpusid for result in results] == ["9", "10", "100"]
-    report = run_ablation(papers, [], {"9": 1, "10": 1, "100": 1}, reference_year=YEAR)
+    report = run_ablation(papers, [], {"9": 2, "10": 2, "100": 2}, reference_year=YEAR)
     assert {row.top_10 for row in report.rows} == {("9", "10", "100")}
 
 
@@ -671,7 +671,7 @@ def test_ablation_ranks_like_the_scorer() -> None:
         paper("4", bm25=10, retracted=True),
     ]
     text = ScoreWeights(relevance=1)
-    judgments = {p.corpusid: 1 for p in papers}
+    judgments = {p.corpusid: 2 for p in papers}
     configs = [AblationConfig(name="text", ranking=text)]
     for scorer, order in (
         (OKScorer(), ("3", "4", "2", "1")),
@@ -688,10 +688,10 @@ def test_metrics_match_the_validation_script() -> None:
     # The example of Validation/metrics.py: 4 relevant works, 2 of them found.
     grades = {str(i): int(i < 4) for i in range(12)}
     ideal = 1 + 1 / math.log2(3) + 1 / 2 + 1 / math.log2(5)
-    metrics = ranking_metrics(["0", "1", "4"], grades)
+    metrics = ranking_metrics(["0", "1", "4"], grades, min_relevant=1)
     assert metrics.ndcg_at_10 == metrics.ndcg_at_20 == pytest.approx((1 + 1 / math.log2(3)) / ideal)
     assert (metrics.precision_at_10, metrics.recall_at_50, metrics.mrr) == (0.2, 0.5, 1)
-    assert ranking_metrics([str(i) for i in range(10)], grades).ndcg_at_10 == 1
+    assert ranking_metrics([str(i) for i in range(10)], grades, min_relevant=1).ndcg_at_10 == 1
 
 
 def test_metrics_use_graded_gains_and_cutoffs() -> None:
@@ -710,15 +710,35 @@ def test_metrics_use_graded_gains_and_cutoffs() -> None:
     assert (metrics.recall_at_50, metrics.mrr) == (0, 1 / 51)
 
 
+def test_tangential_papers_count_for_ndcg_only() -> None:
+    # Three tangential papers were found, and the essential one was missed.
+    papers = [paper(str(i), bm25=10 - i) for i in range(1, 4)]
+    configs = [AblationConfig(name="text", ranking="bm25_score")]
+    judgments = {"1": 1, "2": 1, "3": 1, "9": 3}
+    for min_relevant, relevant, found in ((1, 4, (0.3, 0.75, 1)), (2, 1, (0, 0, 0))):
+        report = run_ablation(
+            papers, [], judgments, configs, reference_year=YEAR, min_relevant=min_relevant
+        )
+        metrics = report.rows[0].metrics
+        assert (report.min_relevant, report.relevant) == (min_relevant, relevant)
+        assert (metrics.precision_at_10, metrics.recall_at_50, metrics.mrr) == found
+        assert 0 < metrics.ndcg_at_10 < 1
+    assert ranking_metrics(["1"], judgments) == ranking_metrics(["1"], judgments, min_relevant=2)
+    with pytest.raises(ValueError, match="grade 2 or higher"):
+        ranking_metrics(["1"], {"1": 1})
+    with pytest.raises(ValueError, match="1, 2 or 3"):
+        ranking_metrics(["1"], {"1": 1}, min_relevant=0)
+
+
 @pytest.mark.parametrize(
     ("ordered", "grades"),
     [
-        (["1", "1"], {"1": 1}),
-        (["2"], {"1": 1}),
-        (["1"], {"1": 0}),
+        (["1", "1"], {"1": 2}),
+        (["2"], {"1": 2}),
+        (["1"], {"1": 1}),
         (["1"], {"1": 4}),
         (["1"], {"1": True}),
-        (["1"], {"1": 1.0}),
+        (["1"], {"1": 2.0}),
     ],
 )
 def test_metrics_reject_unusable_judgments(ordered: list[str], grades: dict[str, Any]) -> None:
@@ -787,7 +807,7 @@ def test_ties_do_not_inflate_the_agreement_of_an_ablation() -> None:
         AblationConfig(name="cited", ranking="citation_count"),
     ]
     report = run_ablation(
-        papers, [], {str(i): 1 for i in range(11, 31)}, configs, reference_year=YEAR
+        papers, [], {str(i): 2 for i in range(11, 31)}, configs, reference_year=YEAR
     )
     # 19 pairs differ in text score, all discordant, against 190 pairs of citation counts.
     assert report.rows[1].kendall_tau == pytest.approx(-19 / math.sqrt(19 * 190))
@@ -831,10 +851,25 @@ def test_ablation_exposes_popularity_bias() -> None:
     assert popular.metrics.mrr == pytest.approx(1 / 11)
 
 
+def test_given_papers_count_in_the_scoring_but_are_not_ranked() -> None:
+    # Paper 2 has no citation data. It gets the average, which paper 1 lifts above paper 3.
+    papers = [paper("1", citations=1000), paper("2", citations=None), paper("3", citations=100)]
+    weights = ScoreWeights(recency_velocity=1, graph_authority=1)
+    report = run_ablation(
+        papers,
+        [("2", "1"), ("3", "1")],
+        {"2": 2, "3": 2},
+        [AblationConfig(name="both", ranking=weights)],
+        reference_year=YEAR,
+        given={"1"},
+    )
+    assert (report.papers, report.rows[0].top_10) == (2, ("2", "3"))
+
+
 def test_ablation_needs_judgments_only_for_the_top_50() -> None:
     papers = [paper(str(i), bm25=100 - i) for i in range(1, 61)]
     configs = [AblationConfig(name="text", ranking="bm25_score")]
-    judgments = {str(i): 1 for i in range(1, 51)}
+    judgments = {str(i): 2 for i in range(1, 51)}
     report = run_ablation(papers, [], judgments, configs, reference_year=YEAR)
     assert (report.papers, report.rows[0].metrics.recall_at_50) == (60, 1)
     # A relevant paper below the cutoff still counts for MRR, as in a direct call.
