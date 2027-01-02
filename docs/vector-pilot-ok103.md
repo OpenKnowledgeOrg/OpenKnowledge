@@ -4,6 +4,12 @@ Keep BM25 live. Treat the choice of serving engine separately from the evidence
 needed to change ranking. The January 2027 experiments used frozen paper data.
 No production vector generation was published.
 
+Topic reranking (#251, #257) can only reorder the first 100 keyword hits.
+A global index could also find papers that describe the same method in different
+words. For topic searches, we propose combining BM25 and raw, unit-normalized
+Granite neighbours with reciprocal rank fusion. Keep known-paper searches lexical.
+The loader does not change search or establish that global retrieval improves relevance.
+
 ## 1. Workstream A: Bounded Granite Stage-2 Rescoring
 
 ### Benchmark design
@@ -77,17 +83,30 @@ before enabling semantic scoring.
 
 ### Building a frozen generation
 
-Apply ClickHouse migration 00059 before enabling the manual Prefect flows. Include
-00058 (paper archetypes, #199) in that rollout or an earlier one. If 00059 goes first,
-renumber the unapplied archetype migration above the applied maximum before rollout.
-Goose rejects missing lower versions. Keep paper ingestion paused during a build.
+Merge #199 first. Obtain corpus migration approval and apply ClickHouse 00058
+(paper archetypes) before 00059 (vector receipts). Goose rejects missing lower
+versions. Enable the manual Prefect flows only after 00059 is applied.
+Keep paper ingestion paused during a build.
 A changed release or block requires a new generation and fresh metadata exports.
 
-On control, submit, finalize, inspect and snapshot require explicit
-`OKP_VECTOR_DATATYPE`, `OKP_VECTOR_QUANTIZATION_MODE`, `OKP_VECTOR_QUANTIZATION_BITS`,
-`OKP_VECTOR_QUANTIZATION_ALWAYS_RAM` and `OKP_VECTOR_USE_MEMORY_TIERS`. Keep them
-consistent for a generation. Batch workers read the pinned contract from
-`plan.json`. Standalone metadata export only needs the source settings.
+The loader can request the pilot's pinned 1.5-bit storage profile using
+Qdrant memory tiers (1.20+, tested directly on 1.21.0). Set all five values
+on control for submit, finalize, inspect and snapshot. Batch workers
+read the pinned contract from `plan.json`. Standalone metadata export only
+needs the source settings.
+
+```dotenv
+OKP_VECTOR_DATATYPE=turbo8
+OKP_VECTOR_QUANTIZATION_MODE=turbo
+OKP_VECTOR_QUANTIZATION_BITS=1.5bit
+OKP_VECTOR_QUANTIZATION_ALWAYS_RAM=true
+OKP_VECTOR_USE_MEMORY_TIERS=true
+```
+
+These settings select storage only. The loader leaves ID tracker placement
+and segment tuning to Qdrant and indexes `is_open_access` as well. The retriever
+defaults to 4× oversampling and does not specify `hnsw_ef`. The pilot used
+the Qdrant API directly with a cached ID tracker, `hnsw_ef=320` and 16× rescoring.
 
 Set `OKP_VECTOR_MIN_EXPECTED_PAPERS` to the minimum acceptable count. Submission checks source
 vectors and publication checks loaded points after skips. Set
@@ -108,6 +127,9 @@ collection. The control VM cannot measure remote free space.
 - After Batch finishes, `okp vector finalize --collection <name>` checks coverage, enables
   indexing, probes retrieval and publishes the alias. Use `--take-snapshot` only with space
   for a full node-local copy. Restore a lost collection before reusing its receipts.
+  Finalizing on a separate builder publishes the alias only there. Restoring to
+  the serving node, verifying the generation and switching its alias are separate
+  steps outside this loader. That transfer has not been tested at full scale.
 
 ## 2. Serving choice and measurements
 
@@ -195,9 +217,44 @@ raised recall to 98.1 / 98.3 / 94.9 / 94.9%, but pooled p95 reached 926 ms.
 Giving credit for ties at rank ten raised standard Qdrant recall from 93.9%
 to 94.8% overall. Filtered recall still fell short.
 
+### Pinned 1.5-bit follow-up on persistent SSD
+
+We repeated the 10M test with the 64 GiB-equivalent serving cap and the same
+360 exact top tens. Each client count started after a restart and cache reset.
+Each pass interleaved all four scenarios. Recent means publication year ≥2021.
+
+| p95 (ms) | All | Recent | With abstract | Recent without abstract |
+|---|---:|---:|---:|---:|
+| 1 client, first | 233 | 205 | 236 | 201 |
+| 1 client, repeat | 234 | 180 | 235 | 182 |
+| 4 clients, first | 495 | 567 | 509 | 863 |
+| 4 clients, repeat | 441 | 573 | 409 | 663 |
+
+**The pilot failed its predeclared test.** Every combination required p95
+below 300 ms and strict recall@10 of at least 90% (95% for a strong pass).
+Six of 16 met both. In column order, recall was 94.67%, 92.33%, 94.33% and
+89.67% in every pass. For recent papers without abstracts the index returned
+807 of 900 exact hits (90.22% crediting ties). All eight four-client p95s
+exceeded 300 ms, so the fallback reserved for a recall-only failure did not run.
+
+**After the pilot, the product target for index retrieval changed to p95
+under one second.** This leaves the original verdict and recall floor intact.
+All 16 p95s met the new target. For the first appearance of each query after
+restart with four clients, pooled p95 reached 907 ms. The highest per-filter
+p99 was 1.16 s. Timings exclude query encoding, API transport and reranking.
+The 64 GiB profile remains a candidate.
+
 ### Capacity and recovery
 
-- Qdrant occupied 16.8 GB settled and at least 26.6 GB during optimization.
+- **1.5-bit Qdrant** indexed 10M papers in 25 min 08 s including 7 min 21 s
+  of upload. The 16-vCPU builder had all 64 GiB available. The serving cap
+  applied only after restart, so full-scale build memory remains unknown.
+  The largest observed collection size was 23.29 GB. It settled at 14.68 GB.
+  Linear extrapolation gives roughly 525 GiB peak and 331 GiB settled at
+  242M. Reserve the 500 GiB volume for serving. Build separately and stage
+  snapshots off the serving disk. Two projected generations would not fit
+  there together. Plan for a second node, more storage or downtime on rebuild.
+- **4-bit Qdrant** occupied 16.8 GB settled and at least 26.6 GB during optimization.
   Linear projection gives about 379 and 599 GiB at 242M. A 500 GiB disk could
   serve the settled index but would lack room for the observed build peak or
   a full local snapshot. Use a separate builder and verify restore capacity.
@@ -214,12 +271,18 @@ to 94.8% overall. Filtered recall still fell short.
 
 ## 3. Before a full build
 
-1. Settle raw versus centered ranking on comparable judgments. Validate cosine
-   references separately before enabling semantic scoring.
-2. Select a serving profile with enough memory, disk, recovery space and measured
-   headroom for traffic. Scaling the memory cap alone cannot predict the cost
-   of a larger graph or how many partitions a 242M search must probe.
-3. Start with year, abstract presence, citation count and open access. Adding
+1. Confirm the proposed raw transform and assess the recall trade-off on recent
+   papers without abstracts. Validate cosine references separately before
+   enabling semantic scoring.
+2. Obtain separate build and operating budget approval. Verify private TLS and
+   Batch permissions on one shard, check builder capacity and rehearse restore.
+   The disk check compares operator-supplied byte counts. It cannot detect a
+   stale measurement or a threshold below the actual build peak.
+3. Measure through the retriever before relying on pilot results. Matching
+   the pilot requires adding support for `hnsw_ef=320` and setting
+   `OKP_QDRANT_RESCORE_OVERSAMPLING=16`. Validate end-to-end latency,
+   filtered recall and relevance at full scale before serving users.
+4. Start with year, abstract presence, citation count and open access. Adding
    field and archetype later is acceptable. Plan a single rebuild with their
    payload indexes created before HNSW construction, then verify and publish
    the new generation.
