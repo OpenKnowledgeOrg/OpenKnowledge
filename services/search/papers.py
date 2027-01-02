@@ -39,9 +39,23 @@ from openknowledge_contracts.resolve import (
     ResolveResponse,
 )
 from openknowledge_contracts.search.papers import PAPERS
-from services.http import Origin, Problem, RateLimited, connected, fetch, read_json
-from services.search import resolve
-from services.search.query import author_query, author_summary, build_lookup, build_query, is_title
+from services.http import (
+    Origin,
+    Problem,
+    RateLimited,
+    connected,
+    fetch,
+    read_json,
+)
+from services.search import rerank, resolve
+from services.search.query import (
+    author_query,
+    author_summary,
+    build_lookup,
+    build_query,
+    is_title,
+    is_topic,
+)
 from services.search.result import Reply, excerpt
 from services.service_auth import CallerSettings, require_caller
 
@@ -61,26 +75,72 @@ _RESOLVE_SECONDS = 3
 _HANDOVER_SECONDS = 1
 
 
+def _store_tls(
+    url: Origin | None, certificate: SecretStr | None, name: str
+) -> ssl.SSLContext | None:
+    if certificate is None:
+        return None
+    if not url or url.scheme != "https":
+        raise ValueError(f"{name} requires HTTPS")
+    pem = certificate.get_secret_value()
+    if "PRIVATE KEY" in pem:
+        raise ValueError(f"Only CA certificates belong in {name}")
+    try:
+        return ssl.create_default_context(cadata=pem)
+    except (ssl.SSLError, ValueError):
+        raise ValueError(f"Invalid {name}") from None
+
+
 class Settings(CallerSettings):
     opensearch_url: Origin | None = None
     opensearch_username: str | None = None
     opensearch_password: SecretStr | None = None
     opensearch_ca_pem: SecretStr | None = None
+    ok_topic_rerank: bool = False
+    ok_encoder_url: Origin | None = None
+    ok_encoder_token: SecretStr | None = None
+    ok_vectors_url: Origin | None = None
+    ok_vectors_user: str | None = None
+    ok_vectors_password: SecretStr | None = None
+    ok_vectors_ca_pem: SecretStr | None = None
     # Authors of a reference in a detail or batch lookup.
     ok_cited_authors: int = Field(default=50, ge=1, le=MAX_CITED_AUTHORS)
 
-    def store_tls(self) -> ssl.SSLContext | None:
-        if self.opensearch_ca_pem is None:
+    def reranker(self) -> rerank.Reranker | None:
+        if not self.ok_topic_rerank:
             return None
-        if not self.opensearch_url or self.opensearch_url.scheme != "https":
-            raise ValueError("A store CA requires an HTTPS OpenSearch URL")
-        pem = self.opensearch_ca_pem.get_secret_value()
-        if "PRIVATE KEY" in pem:
-            raise ValueError("Only CA certificates belong in OPENSEARCH_CA_PEM")
-        try:
-            return ssl.create_default_context(cadata=pem)
-        except (ssl.SSLError, ValueError):
-            raise ValueError("Invalid OPENSEARCH_CA_PEM") from None
+        if not (
+            self.ok_encoder_url
+            and self.ok_vectors_url
+            and self.ok_vectors_user
+            and self.ok_vectors_password
+        ):
+            raise ValueError(
+                "OK_TOPIC_RERANK needs OK_ENCODER_URL and OK_VECTORS_URL, "
+                "OK_VECTORS_USER, OK_VECTORS_PASSWORD"
+            )
+        cloud = self.ok_search_auth == "cloud_run"
+        if cloud and self.ok_vectors_url.scheme != "https":
+            raise ValueError("Cloud Run search requires HTTPS for OK_VECTORS_URL")
+        if not cloud and not self.ok_encoder_token:
+            raise ValueError("OK_TOPIC_RERANK needs OK_ENCODER_TOKEN in bearer mode")
+        outbound = CallerSettings(
+            ok_search_auth=self.ok_search_auth,
+            ok_search_token=self.ok_encoder_token,
+            ok_search_audience=self.ok_encoder_url if cloud else None,
+        )
+        tls = _store_tls(self.ok_vectors_url, self.ok_vectors_ca_pem, "OK_VECTORS_CA_PEM")
+        return rerank.Reranker(
+            self.ok_encoder_url,
+            outbound,
+            self.ok_vectors_url,
+            self.ok_vectors_user,
+            self.ok_vectors_password,
+            tls,
+        )
+
+    def store_tls(self) -> ssl.SSLContext | None:
+        return _store_tls(self.opensearch_url, self.opensearch_ca_pem, "OPENSEARCH_CA_PEM")
 
     @model_validator(mode="after")
     def private_search(self) -> Self:
@@ -109,7 +169,7 @@ class _Bounded(APIRoute):
         return bounded
 
 
-def routes(config: Settings) -> APIRouter:
+def routes(config: Settings, ranker: rerank.Reranker | None = None) -> APIRouter:
     tls = config.store_tls()
     slots = asyncio.Semaphore(CONCURRENT_READS)
 
@@ -153,6 +213,7 @@ def routes(config: Settings) -> APIRouter:
             raise Problem(503, "upstream_unavailable") from None
 
     async def ask(
+        caller: Request,
         query: SearchRequest,
         auth: httpx.BasicAuth,
         deadline: float,
@@ -168,12 +229,26 @@ def routes(config: Settings) -> APIRouter:
             empty_retry=empty_retry,
             authors=config.ok_cited_authors,
         )
-        reply = await send(body, auth, deadline)
+        # Bind to the successful attempt, including spelling fixes, independent of paging.
+        order = [body.get(key) for key in ("query", "sort", "rescore")]
+        ranking = sha256(json.dumps(order, sort_keys=True).encode()).hexdigest()
+        if ranker and is_topic(query):
+
+            async def search(payload: dict[str, JsonValue]) -> Reply:
+                return await send(payload, auth, deadline)
+
+            # Leave time to project the selected papers even after a vector timeout.
+            reply, caller.state.outcome, fused = await ranker.search(
+                query, ranking, body, deadline - _SHORTEST_SECONDS - _FALLBACK_SECONDS, search
+            )
+            if fused:
+                ranking = sha256(
+                    f"{ranking}:granite-r2-v1-raw-rrf60-{rerank.WINDOW}".encode()
+                ).hexdigest()
+        else:
+            reply = await send(body, auth, deadline)
         try:
             page = reply.page(query, interpretation)
-            # Bind to the successful attempt, including spelling fixes, independent of paging.
-            order = [body.get(key) for key in ("query", "sort", "rescore")]
-            ranking = sha256(json.dumps(order, sort_keys=True).encode()).hexdigest()
             return reply, RankedSearchResponse(
                 data=page.data, meta=page.meta, links=page.links, ranking=ranking
             )
@@ -197,7 +272,7 @@ def routes(config: Settings) -> APIRouter:
         auth = store_auth()
         deadline: float = caller.state.deadline
         async with connected(caller), slot():
-            first = reply, page = await ask(query, auth, deadline, detail=detail)
+            first = reply, page = await ask(caller, query, auth, deadline, detail=detail)
             # A likely misspelling, or no match for a few words, is worth one more search.
             fixes = reply.fixes()
             nothing = (
@@ -213,9 +288,11 @@ def routes(config: Settings) -> APIRouter:
             if not fixes and not nothing and not sorted_empty:
                 return first
             if not page.data:
-                return await ask(query, auth, deadline, fixes=fixes, empty_retry=sorted_empty)
+                return await ask(
+                    caller, query, auth, deadline, fixes=fixes, empty_retry=sorted_empty
+                )
             try:
-                return await ask(query, auth, deadline - _FALLBACK_SECONDS, fixes=fixes)
+                return await ask(caller, query, auth, deadline - _FALLBACK_SECONDS, fixes=fixes)
             except Problem:
                 return first
 
@@ -250,9 +327,13 @@ def routes(config: Settings) -> APIRouter:
             return result
 
     @router.post("/papers")
-    async def papers(request: Request) -> RankedSearchResponse:
+    async def papers(request: Request, response: Response) -> RankedSearchResponse:
         query = await read_json(request, SearchRequest, limit=MAX_SEARCH_BODY)
+        if ranker:
+            request.state.outcome = "keyword"
         _, page = await read(request, query)
+        if ranker:
+            response.headers["X-OK-Search-Order"] = request.state.outcome
         return page
 
     @router.get("/papers/{paper_id}")

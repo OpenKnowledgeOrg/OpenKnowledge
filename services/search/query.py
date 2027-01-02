@@ -63,11 +63,12 @@ _FUZZY: dict[str, JsonValue] = {"fuzziness": "AUTO", "prefix_length": 1, "max_ex
 _FUZZY_CLAUSES = 1000
 
 
+_ARXIV = re.compile(r"([0-9]{4}\.[0-9]{4,5}|[A-Za-z][A-Za-z.-]{0,31}/[0-9]{7})(?:[vV][1-9][0-9]*)?")
+
+
 def _arxiv_id(value: str) -> str:
     # The index stores the article identifier, not the revision in the citation.
-    match = re.fullmatch(
-        r"([0-9]{4}\.[0-9]{4,5}|[A-Za-z][A-Za-z.-]{0,31}/[0-9]{7})[vV][1-9][0-9]*", value
-    )
+    match = _ARXIV.fullmatch(value)
     return match[1] if match else value
 
 
@@ -96,6 +97,19 @@ def identifier(q: str) -> tuple[Identifier, str] | None:
     if not value or not value.isprintable():
         raise Problem(400, "invalid_identifier")
     return kind, _arxiv_id(value) if kind == "ArXiv" else value
+
+
+def is_topic(request: SearchRequest) -> bool:
+    # Bare arXiv and numeric IDs can also match as text in the keyword search.
+    return (
+        request.flow == "topic"
+        and request.sort == "relevance"
+        and not request.q.isdecimal()
+        and not _ARXIV.fullmatch(request.q)
+        and not re.fullmatch(r"[a-z]\d{2}-\d{4}|\d{4}\.[\w-]+\.\d+", request.q, re.I)
+        and not re.fullmatch(r"(?:dblp:)?[a-z]+/\S+/\S+", request.q, re.I)
+        and identifier(request.q) is None
+    )
 
 
 def _term(kind: Identifier, value: str, boost: int = 50) -> JsonValue:

@@ -1,0 +1,9 @@
+**
+!.python-version
+!pyproject.toml
+!uv.lock
+!packages/*/pyproject.toml
+!packages/*/src/**/*.py
+!pipelines/pyproject.toml
+!services/*.py
+!services/encoder/*.py

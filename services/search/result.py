@@ -243,21 +243,26 @@ class Reply(BaseModel):
             raise Problem(503, "upstream_unavailable")
         return [papers[i] for i in ids if i in papers]
 
-    def _meta(self, request: SearchRequest | AuthorRequest) -> PageMeta:
+    def check_window(self, limit: int, offset: int = 0) -> str | None:
         self._complete()
         hits, total = self.hits.hits, self.hits.total
         indices = {hit.index for hit in hits}
-        minimum = min(request.limit, max(total.value - request.offset, 0))
-        maximum = minimum if total.relation == "eq" else request.limit
+        minimum = min(limit, max(total.value - offset, 0))
+        maximum = minimum if total.relation == "eq" else limit
         if not minimum <= len(hits) <= maximum or len(indices) > 1:
             raise Problem(503, "upstream_unavailable")
+        return next(iter(indices), None)
+
+    def _meta(self, request: SearchRequest | AuthorRequest) -> PageMeta:
+        snapshot = self.check_window(request.limit, request.offset)
+        hits, total = self.hits.hits, self.hits.total
         end = request.offset + len(hits)
         more = len(hits) == request.limit and (total.relation == "gte" or end < total.value)
         return PageMeta(
             limit=request.limit,
             offset=request.offset,
             next_offset=end if more and end + request.limit <= WINDOW else None,
-            snapshot=next(iter(indices), None),
+            snapshot=snapshot,
         )
 
     def author(self, author_id: str, request: AuthorRequest) -> AuthorLookup:

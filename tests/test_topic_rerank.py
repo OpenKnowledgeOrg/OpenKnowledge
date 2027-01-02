@@ -1,0 +1,218 @@
+import asyncio
+import secrets
+import struct
+from typing import Any
+
+import httpx
+import pytest
+from fastapi import FastAPI, HTTPException, Request, Response
+
+from openknowledge_contracts.api import SearchRequest
+from openknowledge_core.embedding_runs.models import GRANITE_R2_V1
+from services.search import rerank
+from services.search.main import create_app
+from services.search.query import is_topic
+from tests.test_alpha_search import serving
+
+
+def test_only_explicit_topic_relevance() -> None:
+    assert is_topic(SearchRequest(q="transformers", flow="topic"))
+    assert not is_topic(SearchRequest(q="vaswani attention"))
+    for q in [
+        "10.1234/abc",
+        "corpusid:123",
+        "123",
+        "P17-1001",
+        "conf/acl/Smith24",
+        "1706.03762",
+        "arxiv:1706.03762",
+    ]:
+        assert not is_topic(SearchRequest(q=q, flow="topic"))
+    for sort in ("year_desc", "citations_desc"):
+        assert not is_topic(SearchRequest(q="urban heat", flow="topic", sort=sort))
+
+
+async def test_topic_window_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    upstream = FastAPI()
+    token, encoder_token = secrets.token_urlsafe(), secrets.token_urlsafe()
+    warm = asyncio.Event()
+    blocked, release = asyncio.Event(), asyncio.Event()
+    calls: list[str] = []
+    _mode = "normal"
+
+    @upstream.post("/v1/encode")
+    async def encode(request: Request) -> dict[str, Any]:
+        assert request.headers["authorization"] == f"Bearer {encoder_token}"
+        text = (await request.json())["q"]
+        calls.append(text)
+        if _mode == "slow_encode" and text != "warmup":
+            await asyncio.sleep(1)
+        if text == "warmup":
+            await warm.wait()
+            if len(calls) == 1:
+                return {}  # Bad first warm-up must allow another attempt.
+        return {
+            "config_sha256": GRANITE_R2_V1.sha256,
+            "run": GRANITE_R2_V1.run,
+            "transform": "raw" if _mode != "mismatch" or text == "warmup" else "corpus_centered",
+            "vector": [1.0] + [0.0] * 767,
+        }
+
+    @upstream.post("/")
+    async def vectors(request: Request) -> Response:
+        assert request.query_params["cancel_http_readonly_queries_on_client_close"] == "1"
+        assert request.query_params["readonly"] == "1"
+        assert request.query_params["param_ids"] == "[1, 2, 3]"
+        if _mode == "slow":
+            await asyncio.sleep(1)
+        if _mode == "parallel" and not blocked.is_set():
+            blocked.set()
+            await release.wait()
+            return Response(b"")
+        rows = b"".join(
+            struct.pack("<Qf768s", i, 0.1, data)
+            for i, data in [(3, b"\x00\x01"), (1, b"\xff"), (2, b"\x01")]
+        )
+        return Response(rows[:-1] if _mode == "partial" else rows)
+
+    @upstream.post("/papers/_search")
+    async def keywords(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        filters = body["query"]["bool"]["filter"]
+        ids = ["1", "2", "3", "4"]
+        index = "papers"
+        if "terms" in filters[0]:
+            ids = sorted(filters[0]["terms"]["corpusid"])
+            if _mode == "unavailable":
+                raise HTTPException(503)
+            if _mode == "rollover":
+                index = "new-index"
+            if _mode == "missing":
+                ids.pop()
+        else:
+            assert filters == [{"term": {"isopenaccess": True}}]
+        hits = [{"_index": index, "fields": {"paper": [{"corpusid": i}]}} for i in ids]
+        start = body.get("from", 0)
+        return {
+            "timed_out": False,
+            "_shards": {"total": 1, "successful": 1, "failed": 0},
+            "hits": {
+                "total": {"value": len(ids), "relation": "eq"},
+                "hits": hits[start : start + body["size"]],
+            },
+        }
+
+    async with serving(upstream) as origin:
+        for name in ("OPENSEARCH", "OK_VECTORS", "OK_ENCODER"):
+            monkeypatch.setenv(f"{name}_URL", origin)
+        monkeypatch.setenv("OPENSEARCH_USERNAME", "keyword")
+        monkeypatch.setenv("OPENSEARCH_PASSWORD", secrets.token_urlsafe())
+        monkeypatch.setenv("OK_VECTORS_USER", "vector")
+        monkeypatch.setenv("OK_VECTORS_PASSWORD", secrets.token_urlsafe())
+        monkeypatch.setenv("OK_SEARCH_TOKEN", token)
+        monkeypatch.setenv("OK_ENCODER_TOKEN", encoder_token)
+        monkeypatch.setenv("OK_TOPIC_RERANK", "true")
+        monkeypatch.setattr(rerank, "WINDOW", 3)
+        app = create_app()
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app),
+                base_url="http://test",
+                headers={"Authorization": f"Bearer {token}"},
+            ) as client,
+        ):
+
+            async def page(
+                q: str, offset: int = 0, expected: str = "", *, status: int = 200
+            ) -> dict[str, Any]:
+                response = await client.post(
+                    "/v1/papers",
+                    json={
+                        "q": q,
+                        "flow": "topic",
+                        "offset": offset,
+                        "limit": 2,
+                        "open_access": True,
+                    },
+                )
+                assert response.status_code == status
+                if expected:
+                    assert response.headers["X-OK-Search-Order"] == expected
+                return response.json()
+
+            async def until_warm() -> None:
+                async with asyncio.timeout(3):
+                    for i in range(50):
+                        result = await page(f"probe {len(calls)} {i}")
+                        if result["data"][0]["id"] == "2":
+                            return
+                pytest.fail("encoder did not recover")
+
+            first, _ = await asyncio.gather(page("cold"), page("cold"))
+            assert calls == ["warmup"]
+            warm.set()
+            await until_warm()
+            assert calls[:2] == ["warmup", "warmup"]
+            assert (await page("cold", 2, "keyword_cached"))["ranking"] == first["ranking"]
+            assert (await page("cold", 3))["ranking"] == first["ranking"]
+
+            await page("hot", 3, "keyword_tail")
+            a = await page("hot", expected="granite_rrf")
+            _mode = "unavailable"
+            await page("hot", 2, status=503)
+            _mode = "slow"
+            b = await page("hot", 2, "granite_rrf")
+            assert [p["id"] for p in a["data"] + b["data"]] == ["2", "1", "3", "4"]
+            assert a["meta"]["total"] == 4 and a["meta"]["next_offset"] == 2
+            assert a["ranking"] == b["ranking"] == (await page("hot", 3))["ranking"]
+            assert calls.count("hot") == 1
+
+            _mode = "parallel"
+            pending = asyncio.create_task(page("race"))
+            await asyncio.wait_for(blocked.wait(), 2)
+            winner = await page("race", expected="granite_rrf")
+            release.set()
+            assert await pending == winner
+
+            _mode = "normal"
+            now = rerank.monotonic()
+            monkeypatch.setattr(rerank, "monotonic", lambda: now)
+            await page("renew")
+            now += 14 * 60
+            await page("renew", 2)
+            now += 2 * 60
+            await page("renew")
+            assert calls.count("renew") == 1
+            now += 15 * 60
+            await page("renew")
+            assert calls.count("renew") == 2
+
+            for _mode, reason in [
+                ("partial", "vectors_invalid"),
+                ("slow", "vectors_timeout"),
+                ("missing", "snapshot"),
+                ("rollover", "snapshot"),
+                ("slow_encode", "encoder_timeout"),
+                ("mismatch", "encoder_invalid"),
+            ]:
+                if _mode == "slow_encode":
+                    warm.clear()
+                result = await page(_mode, expected=f"keyword_{reason}")
+                assert result["data"] == first["data"]
+                if _mode == "slow_encode":
+                    await page("restarting", expected="keyword_warming")
+                    warm.set()
+                    _mode = "normal"
+                    await until_warm()
+
+
+def test_missing_and_zero_vectors_keep_their_rank() -> None:
+    rows = b"".join(
+        struct.pack("<Qf768s", i, 1, data)
+        for i, data in [(1, b"\xff"), (2, b""), (4, b"\x01"), (5, b"\x00\x01")]
+    )
+    query = [1.0] + [0.0] * 767
+    assert rerank.fuse([1, 2, 3, 4, 5], rows, query) == [1, 3, 0, 2, 4]
+    with pytest.raises(ValueError):
+        rerank.fuse([1, 2, 3, 4], rows, query)
