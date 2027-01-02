@@ -16,6 +16,7 @@ dependencies = [
 [dependency-groups]
 dev = [
     "fastmcp>=4.2.11,<5",
+    "graspologic-native>=1.2.5,<1.3",
     "pyright[nodejs]>=1.1.414,<1.2",
     "pytest>=9.2.0,<10",
     "pytest-asyncio>=1.5.0,<2",

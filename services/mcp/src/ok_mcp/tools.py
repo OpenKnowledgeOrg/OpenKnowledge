@@ -13,13 +13,14 @@ from urllib.parse import quote, urlencode
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
-from mcp.types import CallToolResult
-from pydantic import BaseModel, Field, JsonValue, TypeAdapter, ValidationError, WithJsonSchema
+from pydantic import Field, JsonValue, TypeAdapter, ValidationError, WithJsonSchema
+from starlette.concurrency import run_in_threadpool
 
+from ok_mcp.graph import ClusterPage, GraphCache, Overview, cluster_page, prepare
 from ok_mcp.limits import ToolLimiter
-from ok_mcp.models import Batch, Checked, Citation, Page, Record, public
+from ok_mcp.models import Batch, Checked, Citation, Page, Record, fit, public
 from ok_mcp.settings import Settings
-from ok_mcp.upstream import search
+from ok_mcp.upstream import explore, search
 from openknowledge_contracts.api import (
     MAX_PAGE,
     CorpusId,
@@ -29,6 +30,7 @@ from openknowledge_contracts.api import (
     SearchRequest,
     SearchResponse,
 )
+from openknowledge_contracts.graph import MAX_HOPS, MAX_LAYERS, Direction, GraphExploreRequest
 from openknowledge_contracts.resolve import (
     ARXIV,
     MAX_REFERENCES,
@@ -59,6 +61,10 @@ def _call(name: str) -> Generator[None]:
         raise
     except ValidationError:
         outcome = "invalid_parameter"
+        if name == "explore_graph":
+            raise ToolError(
+                "invalid_parameter: supply distinct Corpus IDs, at most max_nodes seeds."
+            ) from None
         raise ToolError(
             "invalid_parameter: check identifiers, query length and filter ranges."
         ) from None
@@ -67,17 +73,6 @@ def _call(name: str) -> Generator[None]:
         raise ToolError("internal_error: could not complete the request.") from None
     finally:
         _LOG.info("tool=%s outcome=%s elapsed_ms=%d", name, outcome, (monotonic() - start) * 1000)
-
-
-def _result(value: BaseModel, cap: int) -> ToolResult | None:
-    # Count both representations, including JSON escaping inside the text block.
-    result = ToolResult(
-        content=value.model_dump_json(), structured_content=value.model_dump(mode="json")
-    )
-    wire = CallToolResult(content=result.content, structured_content=result.structured_content)
-    if len(wire.model_dump_json(by_alias=True, exclude_none=True).encode()) > cap:
-        return None
-    return result
 
 
 def _fingerprint(req: SearchRequest, response: RankedSearchResponse) -> str:
@@ -117,7 +112,7 @@ def _page(
         more = page.truncated_for_size or meta.next_offset is not None
         page.window_exhausted = more and end >= _WINDOW
         page.next_cursor = f"{end}.{key}" if more and not preview and end < _WINDOW else None
-        if result := _result(page, cap):
+        if result := fit(page, cap):
             return result
         if len(page.papers) <= 1:
             raise ToolError("response_too_large: one search hit or the query exceeds the limit.")
@@ -271,7 +266,7 @@ def register_tools(mcp: FastMCP, config: Settings) -> None:
                 record.identifier_match_note = (
                     "Identifier matches several papers. Showing the top hit."
                 )
-            if result := _result(record, cap):
+            if result := fit(record, cap):
                 return result
             raise ToolError("response_too_large: use search_papers for compact metadata.")
 
@@ -310,6 +305,67 @@ def register_tools(mcp: FastMCP, config: Settings) -> None:
                 batch.snapshot = response.snapshot
                 for (i, ref), answer in zip(valid.items(), response.data, strict=True):
                     batch.results[i] = _check(i, ref, answer, hidden)
-            if result := _result(batch, cap):
+            if result := fit(batch, cap):
                 return result
             raise ToolError("response_too_large: split the batch into smaller groups.")
+
+    if not config.ok_graph_url:
+        return
+    cache = GraphCache()
+
+    @mcp.tool(output_schema=Overview.model_json_schema())
+    async def explore_graph(
+        seeds: Annotated[list[CorpusId], Field(min_length=1, max_length=10)],
+        k: Annotated[int, Field(ge=1, le=MAX_HOPS)] = 2,
+        layers: Annotated[int, Field(ge=1, le=MAX_LAYERS)] = 2,
+        direction: Direction = "both",
+        max_nodes: Annotated[int, Field(ge=1, le=2000)] = 500,
+    ) -> ToolResult:
+        """Map citations around distinct Corpus IDs from search_papers. Costs 10 units.
+
+        Follow k hops out to references, in to citing papers, or both. Layers are a maximum.
+        If nodes_truncated, hops kept only a subset. Its topics may not represent the full field.
+        Seeds absent from seed_nodes were missing. If edges_truncated, counts of links and
+        references within the graph are partial.
+        Depth 0 is coarsest. Each layer has cluster IDs 0 to total_clusters minus one, largest
+        first, even when only a sample fits. Use get_cluster with the handle, depth and ID.
+        Labels and keyphrases come from titles. Top papers map IDs to the graph service's
+        balanced OK-Score (0–5 ranking within this graph). Bridges map sibling IDs to counts
+        of citations in either direction. A handle lasts at most ten minutes in this session.
+        """
+        with _call("explore_graph"):
+            request = GraphExploreRequest(
+                seeds=tuple(seeds),
+                k=k,
+                layers=layers,
+                direction=direction,
+                max_nodes=max_nodes,
+                max_edges=10 * max_nodes,
+            )
+            with limiter.hold(10, graph=True) as token:
+                graph = await explore(config, request)
+                handle, data, result = await run_in_threadpool(prepare, request, graph, cap)
+                cache.put(token, handle, data)
+                return result
+
+    @mcp.tool(output_schema=ClusterPage.model_json_schema())
+    async def get_cluster(
+        graph_handle: Annotated[str, Field(min_length=1, max_length=100)],
+        cluster_id: Annotated[int, Field(ge=0)],
+        depth: Annotated[int, Field(ge=0, lt=MAX_LAYERS)] = 0,
+        offset: Annotated[int, Field(ge=0)] = 0,
+        limit: Annotated[int, Field(ge=1, le=50)] = 20,
+    ) -> ToolResult:
+        """Read a cluster in graph rank order. Pass next_offset unchanged until null.
+
+        child_ids lists up to ten largest subclusters at depth + 1. Each paper's cluster_path
+        gives its cluster ID at every depth.
+        cites samples outgoing Corpus IDs from this graph. Labels and titles may end in an
+        ellipsis. Use get_paper for details. Top papers, bridges and keyphrases are samples.
+        """
+        with _call("get_cluster"):
+            async with limiter.page() as token:
+                data = cache.get(token, graph_handle)
+                return await run_in_threadpool(
+                    cluster_page, data, depth, cluster_id, offset, limit, cap
+                )

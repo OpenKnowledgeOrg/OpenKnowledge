@@ -175,6 +175,7 @@ class Bearer(TokenVerifier):
         return AccessToken(
             token=token,
             subject=claims.sub,
+            claims={"sid": claims.sid},
             client_id=claims.client_id,
             scopes=claims.scope.split(),
             expires_at=claims.exp,

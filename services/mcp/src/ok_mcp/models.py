@@ -3,6 +3,8 @@
 from datetime import date
 from typing import Literal
 
+from fastmcp.tools import ToolResult
+from mcp.types import CallToolResult
 from pydantic import BaseModel
 
 from openknowledge_contracts.api import Flow, Paper
@@ -87,3 +89,14 @@ class Checked(BaseModel):
 class Batch(BaseModel):
     snapshot: str | None
     results: list[Checked]
+
+
+def fit(value: BaseModel, cap: int) -> ToolResult | None:
+    # Count both representations, including JSON escaping inside the text block.
+    result = ToolResult(
+        content=value.model_dump_json(), structured_content=value.model_dump(mode="json")
+    )
+    wire = CallToolResult(content=result.content, structured_content=result.structured_content)
+    if len(wire.model_dump_json(by_alias=True, exclude_none=True).encode()) > cap:
+        return None
+    return result
