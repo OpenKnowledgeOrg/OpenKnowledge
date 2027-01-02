@@ -176,7 +176,7 @@ jobs:
         run: |
           cache="type=registry,ref=$MCP_IMAGE:buildcache"
           docker buildx build -f services/mcp/Dockerfile --platform linux/amd64 --provenance=false --sbom=false \
-            --cache-from "$cache" --cache-to "$cache,image-manifest=true,oci-mediatypes=true" \
+            --cache-from "$cache" --cache-to "$cache,mode=max,image-manifest=true,oci-mediatypes=true" \
             --load -t "$MCP_IMAGE:$GITHUB_SHA" .
           .github/check-service-image.sh mcp "$MCP_IMAGE:$GITHUB_SHA"
       - name: Push the checked image and record its digest
