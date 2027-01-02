@@ -23,7 +23,7 @@ ARCHETYPE_PREFERENCES: Final[Mapping[str, float]] = MappingProxyType(
         "dataset_benchmark": 0.80,
         "empirical": 0.65,
         "theoretical": 0.65,
-        "artifact_system": 0.60,
+        "artifact": 0.60,
         "interpretive": 0.55,
         "opinion": 0.35,
         "non_research": 0.05,
