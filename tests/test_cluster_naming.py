@@ -436,7 +436,7 @@ async def test_a_broken_cache_does_not_matter() -> None:
     assert {name.label.label_source for name in named.values()} == {"llm"}
 
 
-async def test_cancelling_the_request_cancels_generation() -> None:
+async def test_cancelling_the_request_stops_generation_without_delaying_retry() -> None:
     started, stopped = asyncio.Event(), asyncio.Event()
 
     async def hang(cluster: ClusterNamingInput) -> ClusterLabel:
@@ -447,10 +447,15 @@ async def test_cancelling_the_request_cancels_generation() -> None:
             stopped.set()
         raise AssertionError
 
-    task = asyncio.create_task(CachedClusterNamer(Summarizer(hang)).name([LAYER], allow_llm=True))
+    provider = Summarizer(hang)
+    namer = CachedClusterNamer(provider)
+    task = asyncio.create_task(namer.name([LAYER], allow_llm=True))
     async with asyncio.timeout(5):
         await started.wait()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
     assert stopped.is_set()
+    provider.reply = generated
+    (retry,) = await namer.name([LAYER], allow_llm=True)
+    assert all(item.label.label_source == "llm" for item in retry.values())

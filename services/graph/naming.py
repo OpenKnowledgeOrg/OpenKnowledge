@@ -512,6 +512,12 @@ def label_cache_key(cluster_input: ClusterNamingInput, prompt_version: str) -> s
     return sha256(json.dumps(content).encode()).hexdigest()
 
 
+@dataclass(slots=True)
+class _Waiters:
+    count: int = 0
+    generating: bool = False
+
+
 class CachedClusterNamer:
     """Always names clusters from keyphrases, then replaces what a language model can improve.
 
@@ -546,8 +552,7 @@ class CachedClusterNamer:
         self._retry_after: OrderedDict[str, float] = OrderedDict()
         # Shared concurrency limit for upstream provider calls across all graphs on this worker.
         self._provider_slots = asyncio.Semaphore(concurrency)
-        # Coalesces concurrent misses for the same cache key: key -> (task, [waiter_count]).
-        self._inflight: dict[str, tuple[asyncio.Task[ClusterLabel | None], list[int]]] = {}
+        self._inflight: dict[str, tuple[asyncio.Task[ClusterLabel | None], _Waiters]] = {}
 
     @property
     def model_id(self) -> str | None:
@@ -787,7 +792,9 @@ class CachedClusterNamer:
                 if cached := await self._cached(key):
                     labels[key] = cached
 
-        async def run_one(key: str, cluster: ClusterNamingInput) -> ClusterLabel | None:
+        async def run_one(
+            key: str, cluster: ClusterNamingInput, waiters: _Waiters
+        ) -> ClusterLabel | None:
             try:
                 async with self._provider_slots:
                     # An earlier miss may have completed while this request was queued.
@@ -796,12 +803,14 @@ class CachedClusterNamer:
                         return cached
                     if self._retry_after.get(key, 0) > monotonic():
                         return None
+                    waiters.generating = True
                     try:
                         label = _usable(await summarizer.summarize(cluster))
-                    except (Exception, asyncio.CancelledError):
-                        # Includes an in-progress request cancelled when its last waiter times out.
+                    except Exception:
                         self._defer(key)
                         raise
+                    finally:
+                        waiters.generating = False
                     self._retry_after.pop(key, None)
             except Exception as error:
                 _warn("summarizer", error)
@@ -815,21 +824,24 @@ class CachedClusterNamer:
         async def generate(key: str, cluster: ClusterNamingInput) -> None:
             entry = self._inflight.get(key)
             if entry is None:
-                task = asyncio.create_task(run_one(key, cluster))
-                waiters = [1]
+                waiters = _Waiters()
+                task = asyncio.create_task(run_one(key, cluster, waiters))
                 self._inflight[key] = (task, waiters)
             else:
                 task, waiters = entry
-                waiters[0] += 1
+            waiters.count += 1
             try:
                 label = await asyncio.shield(task)
                 if label is not None:
                     labels[key] = label
             finally:
-                waiters[0] -= 1
-                if waiters[0] == 0:
+                waiters.count -= 1
+                if waiters.count == 0:
                     self._inflight.pop(key, None)
                     if not task.done():
+                        # Only a provider call that exhausted the last waiter's budget failed.
+                        if deadline.expired() and waiters.generating:
+                            self._defer(key)
                         task.cancel()
                         try:
                             await task
@@ -837,7 +849,7 @@ class CachedClusterNamer:
                             pass
 
         try:
-            async with asyncio.timeout(budget):
+            async with asyncio.timeout(budget) as deadline:
                 async with asyncio.TaskGroup() as group:
                     for key in wanted:
                         group.create_task(look_up(key))
