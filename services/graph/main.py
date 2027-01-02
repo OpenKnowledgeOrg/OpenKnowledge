@@ -27,6 +27,7 @@ from services.graph.clickhouse import (
 from services.graph.explore import GraphExplorePipeline, OKScorerAdapter
 from services.graph.main_path import Digest, GraphInput, MainPath
 from services.graph.naming import CachedClusterNamer, ClusterSummarizer
+from services.graph.similarity import COSINE_REFERENCES, PaperVectorLookup, SeedSimilarityScorer
 from services.graph.summarizers import (
     DEFAULT_QWEN_MODEL,
     DEFAULT_VERTEX_MODEL,
@@ -93,6 +94,8 @@ class Settings(BaseSettings):
     clickhouse_user: str | None = None
     clickhouse_password: SecretStr | None = None
     clickhouse_ca_pem: SecretStr | None = None
+    # Embedding run whose vectors rate relevance in the OK-Score. Off without one.
+    ok_graph_vector_run: str | None = None
     # Optional LLM cluster naming provider (off by default: pure deterministic c-TF-IDF).
     ok_naming_provider: Literal["none", "vertex_gemini", "openai_compat"] = "none"
     ok_naming_vertex_project: str | None = None
@@ -154,6 +157,13 @@ class Settings(BaseSettings):
             )
         elif self.clickhouse_ca_pem is not None:
             raise ValueError("CLICKHOUSE_CA_PEM requires CLICKHOUSE_URL")
+        if run := self.ok_graph_vector_run:
+            if run not in COSINE_REFERENCES:
+                raise ValueError(
+                    f"OK_GRAPH_VECTOR_RUN must be one of {', '.join(COSINE_REFERENCES)}"
+                )
+            if self.clickhouse_url is None:
+                raise ValueError("OK_GRAPH_VECTOR_RUN requires CLICKHOUSE_URL")
         if self.ok_naming_provider == "vertex_gemini":
             if not (self.ok_naming_vertex_project and self.ok_naming_vertex_project.strip()):
                 raise ValueError("vertex_gemini requires OK_NAMING_VERTEX_PROJECT")
@@ -320,9 +330,11 @@ def create_app(
             ch_http,
         )
         naming_http = httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(None, connect=5.0))
+        run = config.ok_graph_vector_run
         active_pipeline = GraphExplorePipeline(
             ClickHouseSubgraphLoader(ch_client),
-            scorer=OKScorerAdapter(),
+            vectors=PaperVectorLookup(ch_client, run) if run else None,
+            scorer=SeedSimilarityScorer(COSINE_REFERENCES[run]) if run else OKScorerAdapter(),
             namer=_build_namer(config, naming_http),
         )
 

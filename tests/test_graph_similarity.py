@@ -8,8 +8,10 @@ from pathlib import Path
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from openknowledge_contracts.graph import GraphExploreRequest, GraphExploreResponse
+from services.graph import main
 from services.graph.clickhouse import ClickHouseClient, ClickHouseConfig, ClickHouseError
 from services.graph.explore import (
     GraphExplorePipeline,
@@ -107,6 +109,40 @@ async def test_the_lookup_returns_unit_vectors_of_one_run() -> None:
             await lookup.get_vectors(["9"])
     assert sent[0].url.params["param_run"] == "granite-r2-v1"
     assert b"\r\n\r\n7\n\r\n" in sent[0].content
+
+
+@pytest.mark.parametrize("run", ["", "granite-r2-v1"])
+async def test_the_worker_compares_papers_only_with_a_run(
+    monkeypatch: pytest.MonkeyPatch, run: str
+) -> None:
+    async def query(*_: object) -> list[dict[str, object]]:
+        return [{"corpusid": 1, "vector": b64encode(bytes([1, 2])).decode()}]
+
+    def loader(_: object) -> Loader:
+        return Loader(Subgraph((LoadedPaper(id="1", hop=0),)))
+
+    token = "t" * 32
+    for name, value in {
+        "CLICKHOUSE_URL": "http://127.0.0.1:8123",
+        "CLICKHOUSE_USER": "graph",
+        "CLICKHOUSE_PASSWORD": "secret",
+        "OK_EXPLORE_TOKEN": token,
+        "OK_GRAPH_VECTOR_RUN": run,
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(ClickHouseClient, "query", query)
+    monkeypatch.setattr(main, "ClickHouseSubgraphLoader", loader)
+    transport = httpx.ASGITransport(main.create_app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://graph") as http:
+        headers = {"Authorization": f"Bearer {token}"}
+        response = await http.post("/v1/explore", json={"seeds": ["1"]}, headers=headers)
+    assert response.json()["provenance"]["embedding_model"] == (run or None)
+
+
+def test_an_unknown_run_stops_the_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OK_GRAPH_VECTOR_RUN", "granite-r3")
+    with pytest.raises(ValidationError, match="must be one of granite-r2-v1"):
+        main.Settings()
 
 
 @needs_clickhouse
