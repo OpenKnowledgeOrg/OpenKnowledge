@@ -507,9 +507,10 @@ async def test_retriever_implements_vector_search_verifies_and_pins_resolved_col
         assert [(h.corpusid, h.score) for h in hits] == [(100, 0.91), (200, 0.85)]
         assert seen[0][0] == f"/collections/{alias_target}/points/query"
         assert seen[0][1]["score_threshold"] == 0.5
-        assert seen[0][1]["params"]["quantization"] == {"rescore": True, "oversampling": 4.0}
+        assert seen[0][1]["params"] == {"quantization": {"rescore": True, "oversampling": 4.0}}
         assert seen[0][1]["filter"] == translate_filter(flt)
 
         recs = await qd.retriever.recommend([10, 10], [20], limit=2, filters=flt)
         assert len(recs) == 2
+        assert seen[1][1]["params"] == seen[0][1]["params"]
         assert seen[1][1]["query"] == {"recommend": {"positive": [10], "negative": [20]}}

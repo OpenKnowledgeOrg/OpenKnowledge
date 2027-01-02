@@ -18,7 +18,7 @@ from pydantic import (
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from openknowledge_contracts.manifests import BucketName, ImageDigest
-from openknowledge_contracts.vectors import PAPERS_VECTORS, CollectionSpec
+from openknowledge_contracts.vectors import PAPERS_VECTORS, CollectionSpec, MemoryTier
 from openknowledge_core.duplicates import DetectMachineType
 from openknowledge_core.ingestion.coordinator import SyncCommand
 from openknowledge_core.ingestion.models import ApiKey
@@ -244,7 +244,7 @@ class CitationIntentSettings(CommonSettings):
 
 
 class QdrantVectorSettings(CommonSettings):
-    """Qdrant-only settings for Cloud Batch shard workers (no ClickHouse credentials needed)."""
+    """Query and Batch worker settings without ClickHouse credentials."""
 
     qdrant_url: HttpUrl
     qdrant_ca_cert: SecretStr | None = None
@@ -252,6 +252,7 @@ class QdrantVectorSettings(CommonSettings):
     qdrant_timeout_seconds: PositiveFloat = 15.0
     qdrant_upsert_timeout_seconds: PositiveFloat = 120.0
     qdrant_snapshot_timeout_seconds: PositiveFloat = 1800.0
+    qdrant_hnsw_ef: PositiveInt | None = None
     qdrant_rescore_oversampling: PositiveFloat = 4.0
     vector_poll_interval_seconds: PositiveFloat = 5.0
     vector_wait_timeout_seconds: PositiveFloat = 14_400.0
@@ -288,6 +289,7 @@ class VectorIndexSettings(QdrantVectorSettings, VectorExportSettings):
     vector_quantization_mode: Literal["binary", "scalar", "turbo"]
     vector_quantization_bits: Literal["1bit", "1.5bit", "2bit", "int8"]
     vector_quantization_always_ram: bool
+    vector_id_tracker_memory: MemoryTier | None = None
     vector_use_memory_tiers: bool
     """Require Qdrant 1.20+ memory tiers when True (with vector_quantization_mode='turbo')."""
     vector_datatype: Literal["float16", "float32", "turbo8", "turbo4"]
@@ -302,6 +304,7 @@ class VectorIndexSettings(QdrantVectorSettings, VectorExportSettings):
             quantization_bits=self.vector_quantization_bits,
             quantization_always_ram=self.vector_quantization_always_ram,
             use_memory_tiers=self.vector_use_memory_tiers,
+            id_tracker_memory=self.vector_id_tracker_memory,
         )
 
     @model_validator(mode="after")
@@ -324,6 +327,7 @@ class VectorBatchSettings(VectorIndexSettings):
     vector_required_free_bytes: PositiveInt
     vector_target_free_bytes: PositiveInt
     """Free bytes measured on the Qdrant data volume before this submission or resume."""
+    vector_batch_zone: str = Field(pattern=r"^[a-z][a-z0-9-]*[0-9]-[a-z]$")
     vector_batch_service_account: str
     vector_batch_subnetwork: str
     vector_batch_image_repository: str
@@ -340,6 +344,13 @@ class VectorBatchSettings(VectorIndexSettings):
     vector_batch_boot_disk_gb: PositiveInt = 32
     vector_corpus_mean_key: str | None = None
     """GCS key inside vector_curated_bucket for the immutable .npy corpus mean artifact."""
+
+    @field_validator("vector_batch_zone")
+    @classmethod
+    def _builder_zone(cls, zone: str, info: ValidationInfo) -> str:
+        if zone.rpartition("-")[0] != info.data.get("batch_region"):
+            raise ValueError("use the builder zone in OKP_BATCH_REGION")
+        return zone
 
     @field_validator("vector_batch_qdrant_ca_cert_secret")
     @classmethod

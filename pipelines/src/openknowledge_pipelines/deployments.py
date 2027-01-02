@@ -565,12 +565,12 @@ async def watchdog() -> WatchdogResult:
 
 
 @flow(name="vector-index-submit", persist_result=False, retries=0)
-async def vector_index_submit() -> VectorIndexResult:
+async def vector_index_submit(only_shard: int | None = None) -> VectorIndexResult:
     """Thin control-VM flow: prepare Qdrant generation, submit Cloud Batch job, and exit."""
     settings = VectorBatchSettings()  # pyright: ignore[reportCallIssue]
     async with one_qdrant_writer():
         return await bootstrap.submit_vector_index(
-            settings, one_clickhouse_reader=one_clickhouse_reader
+            settings, one_clickhouse_reader=one_clickhouse_reader, only_shard=only_shard
         )
 
 

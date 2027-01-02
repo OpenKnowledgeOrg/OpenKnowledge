@@ -81,6 +81,7 @@ async def submit_vector_generation(
     required_free_bytes: int | None = None,
     export_metadata: Callable[[VectorGenerationManifest, int], Awaitable[None]] | None = None,
     target_free_bytes: int | None = None,
+    only_shard: int | None = None,
 ) -> VectorIndexResult:
     """Thin control-VM flow: plan, write pinned GCS manifest, prepare Qdrant, submit Batch."""
     contract = service.contract
@@ -111,6 +112,8 @@ async def submit_vector_generation(
 
         meta_prefix = _metadata_prefix(artifacts_prefix, plan.generation_id)
         all_shards = sorted(state.vector_manifest)
+        if only_shard is not None and only_shard not in state.vector_manifest:
+            raise VectorRejected(f"shard {only_shard} is absent from the vector manifest")
 
         if contract.transform_mode == "corpus_centered" and not corpus_mean_key:
             raise VectorRejected(
@@ -150,6 +153,7 @@ async def submit_vector_generation(
         await shard_reader.write_generation_manifest(curated_bucket, artifacts_prefix, gen_manifest)
 
     # GCS checks can span thousands of objects. Keep rollout admission free.
+    received = 0
     remaining_list: list[int] = []
     missing_meta: list[int] = []
     expected = 0
@@ -159,7 +163,11 @@ async def submit_vector_generation(
         )
         if existing is not None:
             gen_manifest.verify_receipt(shard, existing)
+            received += 1
             expected += existing.upserted
+            continue
+        # Limit the work, never the manifest or receipt checks for the full generation.
+        if only_shard is not None and shard != only_shard:
             continue
         remaining_list.append(shard)
         if not current and not await shard_reader.metadata_exists(
@@ -172,7 +180,7 @@ async def submit_vector_generation(
     remaining = tuple(remaining_list)
 
     async with execution("read" if current else "write"):
-        if current or len(remaining) < len(all_shards):
+        if current or received:
             found = await service.inspect(plan.collection)
             if found is None or found.points_count is None or found.points_count < expected:
                 raise VectorRejected(
@@ -180,7 +188,7 @@ async def submit_vector_generation(
                 )
             if current:
                 if (
-                    remaining
+                    received != len(all_shards)
                     or expected < 1
                     or found.points_count != expected
                     or found.alias_target != plan.collection
@@ -220,7 +228,7 @@ async def submit_vector_generation(
             )
         if not remaining:
             return VectorIndexResult(
-                outcome="ready_to_finalize",
+                outcome="shard_complete" if received < len(all_shards) else "ready_to_finalize",
                 collection=plan.collection,
                 generation_id=plan.generation_id,
             )

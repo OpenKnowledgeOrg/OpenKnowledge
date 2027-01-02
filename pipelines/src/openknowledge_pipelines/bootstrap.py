@@ -74,9 +74,11 @@ from openknowledge_core.ingestion.s2orc_contexts import S2orcContextsLoad
 from openknowledge_core.search import IndexPapers, SearchIndexService
 from openknowledge_core.search.commands import IndexPapersResult
 from openknowledge_core.vectors import (
+    CollectionName,
     VectorArray,
     VectorGenerationManifest,
     VectorIndexService,
+    VectorSearch,
     load_corpus_mean,
 )
 from openknowledge_pipelines.settings import (
@@ -874,6 +876,7 @@ def _qdrant(settings: QdrantVectorSettings) -> qdrant.QdrantConfig:
         timeout_seconds=settings.qdrant_timeout_seconds,
         upsert_timeout_seconds=settings.qdrant_upsert_timeout_seconds,
         snapshot_timeout_seconds=settings.qdrant_snapshot_timeout_seconds,
+        hnsw_ef=settings.qdrant_hnsw_ef,
         rescore_oversampling=settings.qdrant_rescore_oversampling,
     )
 
@@ -916,6 +919,7 @@ def _vector_batch(settings: VectorBatchSettings) -> batch.VectorBatchConfig:
     return batch.VectorBatchConfig(
         project=settings.batch_project,
         region=settings.batch_region,
+        zone=settings.vector_batch_zone,
         service_account=settings.vector_batch_service_account,
         network=settings.batch_network,
         subnetwork=settings.vector_batch_subnetwork,
@@ -948,6 +952,25 @@ async def open_vector_metadata_exporter(
         export_limits=_vector_export_limits(settings),
     ) as ch:
         yield ch.vectors
+
+
+@asynccontextmanager
+async def open_vector_retriever(
+    settings: QdrantVectorSettings,
+    *,
+    contract: VectorContract,
+    target: CollectionName,
+    corpus_mean: VectorArray | None = None,
+) -> AsyncGenerator[VectorSearch, None]:
+    """Verify the target before timing queries, without opening ClickHouse or GCS."""
+    async with qdrant.connect(
+        _qdrant(settings),
+        contract=contract,
+        target=target,
+        corpus_mean=corpus_mean,
+        verify_retriever=True,
+    ) as qd:
+        yield qd.retriever
 
 
 @asynccontextmanager
@@ -993,6 +1016,7 @@ async def open_vector_service(
 async def submit_vector_index(
     settings: VectorBatchSettings,
     *,
+    only_shard: int | None = None,
     one_clickhouse_reader: Callable[[], AbstractAsyncContextManager[None]],
 ) -> VectorIndexResult:
     from openknowledge_pipelines import admission
@@ -1055,6 +1079,7 @@ async def submit_vector_index(
             corpus_mean_key=settings.vector_corpus_mean_key,
             validation_report=report,
             export_metadata=export_metadata,
+            only_shard=only_shard,
             target_free_bytes=settings.vector_target_free_bytes,
             min_expected_vectors=settings.vector_min_expected_papers,
             required_free_bytes=settings.vector_required_free_bytes,

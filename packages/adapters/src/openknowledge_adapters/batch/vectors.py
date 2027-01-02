@@ -26,6 +26,7 @@ class VectorBatchConfig(BaseModel):
 
     project: str
     region: str
+    zone: str
     service_account: str
     network: str
     subnetwork: str
@@ -110,6 +111,7 @@ def vector_spec(config: VectorBatchConfig, job: VectorLoadJob) -> dict[str, Any]
             }
         ],
         "allocationPolicy": {
+            "location": {"allowedLocations": [f"zones/{config.zone}"]},
             "serviceAccount": {"email": config.service_account},
             "instances": [
                 {

@@ -167,12 +167,6 @@ class QdrantRetriever:
             "limit": limit,
             "with_payload": False,
             "with_vector": False,
-            "params": {
-                "quantization": {
-                    "rescore": True,
-                    "oversampling": self._config.rescore_oversampling,
-                }
-            },
         }
         if translated := translate_filter(filters):
             body["filter"] = translated
@@ -199,12 +193,6 @@ class QdrantRetriever:
             "limit": limit,
             "with_payload": False,
             "with_vector": False,
-            "params": {
-                "quantization": {
-                    "rescore": True,
-                    "oversampling": self._config.rescore_oversampling,
-                }
-            },
         }
         if translated := translate_filter(filters):
             body["filter"] = translated
@@ -214,6 +202,12 @@ class QdrantRetriever:
         if self._path is None:
             await self.verify_contract()
         assert self._path is not None
+        params: dict[str, object] = {
+            "quantization": {"rescore": True, "oversampling": self._config.rescore_oversampling}
+        }
+        if self._config.hnsw_ef is not None:
+            params["hnsw_ef"] = self._config.hnsw_ef
+        body["params"] = params
         answer = await self._transport.post_json(self._path, body)
         try:
             points = _QueryResponse.model_validate(answer).result.points
