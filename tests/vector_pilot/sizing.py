@@ -165,6 +165,38 @@ def _qdrant_sizing(
     )
 
 
+def _lance_sizing(
+    bits: Literal["ivf_rq_2bit", "ivf_rq_4bit"], *, code_bytes: int, disk_gb: int, compute_usd: int
+) -> ArchitectureSizing:
+    # Hypothetical int8 table plus its index and metadata, not the float32 pilot.
+    size = round(_gb(FULL_CORPUS_PAPERS, 772 + code_bytes + 60), 1)
+    storage = round(size * PRICE_GCS_STANDARD_GB_MO, 1)
+    return ArchitectureSizing(
+        name=f"lancedb_{bits}_gcs",
+        engine="lancedb",
+        machine_type="Cloud Run / tiny NVMe cache node",
+        disk_spec="GCS Standard + small local NVMe/RAM cache",
+        ram_gib=8.0,
+        disk_gb=disk_gb,
+        code_bits=bits,
+        codes_tier="object_store",
+        original_format="int8_gcs",
+        pinned_gb=0.5,
+        page_cache_gb=7.5,
+        id_tracker_gb=0.0,
+        index_disk_gb=size,
+        index_with_merge_headroom_gb=size,
+        fits_ram_without_code_eviction=True,
+        fits_disk_with_merges=size <= disk_gb,
+        fits_full_local_snapshot=True,
+        monthly_compute_usd=compute_usd,
+        monthly_storage_usd=storage,
+        monthly_total_usd=round(compute_usd + storage, 1),
+        status="unmeasured_hypothesis",
+        notes="Estimated compute and storage only. Excludes object reads and network charges.",
+    )
+
+
 def all_architecture_sizings() -> list[ArchitectureSizing]:
     """Compare 32 GiB Qdrant, 64 GiB Qdrant, 128 GiB Qdrant, and LanceDB IVF_RQ for 242.16M."""
     gcs_snapshot_321gb = 321.0 * PRICE_GCS_STANDARD_GB_MO
@@ -300,63 +332,8 @@ def all_architecture_sizings() -> list[ArchitectureSizing]:
             monthly_storage_usd=boot_20g + gcs_snapshot_321gb,
             notes="Fallback only if 32 GiB and 64 GiB fail latency or recall gates at full scale.",
         ),
-        ArchitectureSizing(
-            name="lancedb_ivf_rq_2bit_gcs",
-            engine="lancedb",
-            machine_type="Cloud Run / tiny NVMe cache node",
-            disk_spec="GCS Standard + small local NVMe/RAM cache",
-            ram_gib=8.0,
-            disk_gb=300.0,
-            code_bits="ivf_rq_2bit",
-            codes_tier="object_store",
-            original_format="int8_gcs",
-            pinned_gb=0.5,  # IVF centroids (~0.2 GB) + runtime
-            page_cache_gb=7.5,
-            id_tracker_gb=0.0,
-            index_disk_gb=round(_gb(FULL_CORPUS_PAPERS, 200.0 + 772.0 + 60.0), 1),
-            index_with_merge_headroom_gb=round(_gb(FULL_CORPUS_PAPERS, 200.0 + 772.0 + 60.0), 1),
-            fits_ram_without_code_eviction=True,
-            fits_disk_with_merges=True,
-            fits_full_local_snapshot=True,
-            monthly_compute_usd=10.0,
-            monthly_storage_usd=round(_gb(FULL_CORPUS_PAPERS, 260.0) * PRICE_GCS_STANDARD_GB_MO, 1),
-            monthly_total_usd=15.0,
-            monthly_total_max_usd=55.0,
-            status="unmeasured_hypothesis",
-            notes=(
-                "Hypothesis only ($15-$55/mo on Cloud Run; ~$70-$150/mo with dedicated NVMe cache "
-                "VM). Unmeasured at 10M+ with real Granite anisotropy and selective metadata "
-                "filters; test in 5-10M pilot before trusting latency or cost claims."
-            ),
-        ),
-        ArchitectureSizing(
-            name="lancedb_ivf_rq_4bit_gcs",
-            engine="lancedb",
-            machine_type="Cloud Run / tiny NVMe cache node",
-            disk_spec="GCS Standard + small local NVMe/RAM cache",
-            ram_gib=8.0,
-            disk_gb=380.0,
-            code_bits="ivf_rq_4bit",
-            codes_tier="object_store",
-            original_format="int8_gcs",
-            pinned_gb=0.5,
-            page_cache_gb=7.5,
-            id_tracker_gb=0.0,
-            index_disk_gb=round(_gb(FULL_CORPUS_PAPERS, 392.0 + 772.0 + 60.0), 1),
-            index_with_merge_headroom_gb=round(_gb(FULL_CORPUS_PAPERS, 392.0 + 772.0 + 60.0), 1),
-            fits_ram_without_code_eviction=True,
-            fits_disk_with_merges=True,
-            fits_full_local_snapshot=True,
-            monthly_compute_usd=15.0,
-            monthly_storage_usd=round(_gb(FULL_CORPUS_PAPERS, 452.0) * PRICE_GCS_STANDARD_GB_MO, 1),
-            monthly_total_usd=25.0,
-            monthly_total_max_usd=65.0,
-            status="unmeasured_hypothesis",
-            notes=(
-                "4-bit Extended RaBitQ hypothesis: higher recall without refine step, ~2x code "
-                "bytes vs 2-bit. Must measure cold GCS partition reads and selective filter p95."
-            ),
-        ),
+        _lance_sizing("ivf_rq_2bit", code_bytes=200, disk_gb=300, compute_usd=10),
+        _lance_sizing("ivf_rq_4bit", code_bytes=392, disk_gb=380, compute_usd=15),
     ]
 
 

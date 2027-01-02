@@ -676,9 +676,8 @@ def _summarize_slice(
             ndcgs.append(ndcg_at_k(item.ranked_ids, int_grades, k=10))
             top10 = item.ranked_ids[:10]
             gs = [int_grades.get(cid, 0) for cid in top10]
-            denom = max(1, len(top10))
-            p10s.append(sum(g > 0 for g in gs) / denom)
-            grade10s.append(sum(gs) / denom)
+            p10s.append(sum(g > 0 for g in gs) / 10)
+            grade10s.append(sum(gs) / 10)
             unjudged += sum(cid not in int_grades for cid in top10)
             relevant = {cid for cid, g in int_grades.items() if g > 0}
             if relevant:
@@ -778,6 +777,8 @@ def evaluate_stop_gate(
             reasons.append(
                 f"known_all hit@1 delta {known_delta:+.3f} < -{thresholds.max_known_hit1_drop:.3f}"
             )
+    else:
+        reasons.append("missing known-item hit@1")
 
     de_now = slices.get("topic_non_english")
     de_base = baseline_slices.get("topic_non_english")
@@ -788,6 +789,8 @@ def evaluate_stop_gate(
                 f"topic_non_english nDCG@10 delta {non_en_delta:+.3f} < "
                 f"-{thresholds.max_non_english_ndcg_drop:.3f}"
             )
+    else:
+        reasons.append("missing judged non-English topic slice")
 
     if latency.stage2_overhead_p95_ms > thresholds.max_stage2_p95_ms:
         reasons.append(
@@ -924,6 +927,9 @@ class GraniteQueryEncoder:
         )
 
     async def encode_query(self, text: str) -> tuple[npt.NDArray[np.float32], float]:
+        device, _ = await self._encoder.device()
+        if device != "cpu":
+            raise RuntimeError("CPU benchmark requires a CPU encoder. Hide CUDA devices first.")
         cleaned = prepare_query_text(text)
         t0 = time.perf_counter()
         raw = await self._encoder.encode([cleaned])
@@ -1271,13 +1277,13 @@ def main(argv: Sequence[str]) -> None:
         case ["eval", pools_file]:
             judgments_file = Path(__file__).parent / "judgments.json"
             print(run_eval_cli(Path(pools_file), judgments_file))
-        case ["eval", pools_file, mean_file]:
+        case ["eval", pools_file, mean_file, mean_sha256]:
             judgments_file = Path(__file__).parent / "judgments.json"
-            print(run_eval_cli(Path(pools_file), judgments_file, Path(mean_file)))
+            print(run_eval_cli(Path(pools_file), judgments_file, Path(mean_file), mean_sha256))
         case _:
             raise SystemExit(
                 "usage: python -m tests.search_quality.semantic "
-                "[synthetic | eval <pools.jsonl> [corpus_mean.npy]]"
+                "[synthetic | eval <pools.jsonl> [corpus_mean.npy mean_sha256]]"
             )
 
 

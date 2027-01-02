@@ -1617,7 +1617,10 @@ def vector() -> None:
 def vector_export_metadata(
     shard: int, shard_width: int, output_path: Path, include_live_abstract: bool
 ) -> None:
+    from openknowledge_pipelines import admission, deployments
+
     settings = _settings(VectorExportSettings)
+    _require_managed_server((deployments.LOAD_LIMIT,))
     low = shard * shard_width
     high = (shard + 1) * shard_width - 1
 
@@ -1628,7 +1631,11 @@ def vector_export_metadata(
         output: str
 
     async def run() -> BaseModel:
-        async with bootstrap.open_vector_metadata_exporter(settings) as exporter:
+        async with (
+            deployments.one_clickhouse_reader(),
+            admission.execution(release_on_exception=True, release_on_cancel=True),
+            bootstrap.open_vector_metadata_exporter(settings) as exporter,
+        ):
             await exporter.export_metadata(
                 low=low,
                 high=high,
@@ -1637,7 +1644,7 @@ def vector_export_metadata(
             )
         return _Exported(shard=shard, low=low, high=high, output=str(output_path))
 
-    _run_load(run)
+    _run_managed(run)
 
 
 @vector.command(

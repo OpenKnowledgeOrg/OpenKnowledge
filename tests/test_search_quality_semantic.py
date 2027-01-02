@@ -14,6 +14,8 @@ from services.graph.scoring.models import PaperSignalInput
 from services.graph.scoring.signals import RelevanceSignalProvider
 from tests.search_quality.semantic import (
     RESCORE_VARIANTS,
+    Candidate,
+    QueryPool,
     StopGateThresholds,
     build_synthetic_benchmark,
     calibrate_cosine_references,
@@ -119,6 +121,23 @@ def test_synthetic_stage2_benchmark_improves_ndcg_and_calibrates_ok_score(tmp_pa
     )
     assert readings["1"].available and readings["1"].normalized == pytest.approx(0.0)
     assert readings["2"].available and readings["2"].normalized == pytest.approx(1.0)
+
+
+def test_short_topic_results_and_missing_safety_slices() -> None:
+    pool = QueryPool(
+        q="topic", kind="topic", query_vector=[1.0], candidates=[Candidate(corpusid=1)]
+    )
+    baseline, variant = evaluate_pools(
+        [pool],
+        {"topic": {"1": 2}},
+        variants=["bm25", "rrf_raw"],
+        thresholds=StopGateThresholds(min_topic_ndcg_gain=0),
+    )
+    topic = baseline.slices["topic_english"]
+    assert topic.p10 == 0.1 and topic.grade10 == 0.2
+    assert not variant.stop_gate.passed
+    assert "missing known-item hit@1" in variant.stop_gate.reasons
+    assert "missing judged non-English topic slice" in variant.stop_gate.reasons
 
 
 def test_stop_gate_rejects_slow_or_regressing_variant() -> None:

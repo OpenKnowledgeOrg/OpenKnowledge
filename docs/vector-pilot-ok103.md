@@ -102,7 +102,8 @@ collection. The control VM cannot measure remote free space.
   receipt returns 404. Set `OKP_QDRANT_URL` to the private HTTPS loader endpoint on port 8443.
   Set `OKP_QDRANT_CA_CERT` on control to the PEM root and
   `OKP_VECTOR_BATCH_QDRANT_CA_CERT_SECRET` to its pinned Secret Manager version for workers.
-  Centered builds need `OKP_VECTOR_CORPUS_MEAN_PATH` on control and the
+  For centered builds, set `OKP_VECTOR_TRANSFORM_MODE=corpus_centered` and
+  `OKP_VECTOR_CORPUS_MEAN_PATH` on control. Provide the
   same artifact at `OKP_VECTOR_CORPUS_MEAN_KEY` in GCS, pinned by `OKP_VECTOR_CORPUS_MEAN_SHA256`.
 - After Batch finishes, `okp vector finalize --collection <name>` checks coverage, enables
   indexing, probes retrieval and publishes the alias. Use `--take-snapshot` only with space

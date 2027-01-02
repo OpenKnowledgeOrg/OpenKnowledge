@@ -430,9 +430,14 @@ class QdrantSink:
         consecutive_ready = 0
         needed_ready = 2 if exact_count > 0 else 1
         latest = updated
-        bytes_per_vec = (
-            4 if contract.collection_spec.vector_datatype == "float32" else 2
-        ) * contract.dim
+        # Qdrant thresholds use stored originals, not the separate search codes.
+        # Turbo dot/cosine rows include one float32 scale after the packed values.
+        bytes_per_vec = {
+            "float32": contract.dim * 4,
+            "float16": contract.dim * 2,
+            "turbo8": contract.dim + 4,
+            "turbo4": (contract.dim + 1) // 2 + 4,
+        }[contract.collection_spec.vector_datatype]
         while True:
             latest = await self._require(collection)
             opt_ok, opt_err = _parse_optimizer_status(latest.optimizer_status)
@@ -447,7 +452,7 @@ class QdrantSink:
             # collection; a small 4-shard pilot can stay legitimately green with indexed == 0.
             segment_divisor = max(contract.collection_spec.shards, latest.segments_count or 1)
             # Allow at most one below-threshold tail per segment.
-            unindexed_budget = segment_divisor * (threshold * 1024 // bytes_per_vec)
+            unindexed_budget = segment_divisor * ((threshold * 1024 - 1) // bytes_per_vec)
             coverage_ok = indexed + unindexed_budget >= exact_count
             if status == "green" and opt_ok and coverage_ok:
                 consecutive_ready += 1

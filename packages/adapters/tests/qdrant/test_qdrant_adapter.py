@@ -366,7 +366,14 @@ async def test_sink_refuses_non_completed_write_status() -> None:
 
 
 async def test_sink_checks_count_before_patch_and_handles_small_4shard_collection() -> None:
-    contract = replace(PAPERS_VECTORS, dim=768)
+    # 20k turbo8 rows per segment fit below 20,000 KiB, unlike float16 rows.
+    spec = replace(
+        PAPERS_VECTORS.collection_spec,
+        vector_datatype="turbo8",
+        quantization_mode="turbo",
+        use_memory_tiers=True,
+    )
+    contract = replace(PAPERS_VECTORS, collection_spec=spec)
     col = "papers-vec-v1-small"
     calls: list[tuple[str, str]] = []
 
@@ -380,7 +387,7 @@ async def test_sink_checks_count_before_patch_and_handles_small_4shard_collectio
                         "status": "green",
                         "optimizer_status": "ok",
                         "segments_count": 4,
-                        "points_count": 20_000,
+                        "points_count": 80_000,
                         "indexed_vectors_count": 0,
                         "config": _held_config_for(contract, threshold=20_000),
                         "payload_schema": {
@@ -393,7 +400,7 @@ async def test_sink_checks_count_before_patch_and_handles_small_4shard_collectio
                 },
             )
         if request.method == "POST" and request.url.path.endswith("/points/count"):
-            return httpx.Response(200, json={"result": {"count": 20_000}})
+            return httpx.Response(200, json={"result": {"count": 80_000}})
         if request.method == "PATCH":
             return httpx.Response(200, json={"result": True})
         if request.method == "GET" and request.url.path == "/aliases":
@@ -405,14 +412,18 @@ async def test_sink_checks_count_before_patch_and_handles_small_4shard_collectio
 
     async with HttpxQdrantTransport(_config(), transport=httpx.MockTransport(handler)) as tr:
         sink = QdrantSink(tr, _config(), sleep=no_sleep)
-        with pytest.raises(VectorRejected, match="exact point count 20000 does not match"):
+        with pytest.raises(VectorRejected, match="exact point count 80000 does not match"):
             await sink.finalize(col, contract, expected_points=25_000)
         assert not any(m == "PATCH" for m, _ in calls)
 
         inspected = await sink.finalize(
-            col, contract, expected_points=20_000, poll_interval_seconds=0.01
+            col,
+            contract,
+            expected_points=80_000,
+            poll_interval_seconds=0.01,
+            wait_timeout_seconds=1,
         )
-        assert inspected.status == "green" and inspected.points_count == 20_000
+        assert inspected.status == "green" and inspected.points_count == 80_000
 
 
 async def test_retriever_implements_vector_search_verifies_and_pins_resolved_collection() -> None:

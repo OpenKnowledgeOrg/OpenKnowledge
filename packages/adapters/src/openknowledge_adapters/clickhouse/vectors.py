@@ -137,6 +137,8 @@ class ClickHouseVectorSource:
             else ("papers",)
         )
         guard = ClickHouseExportGuard(self._client, tables, what="vector metadata")
+        if include_live_abstract and await guard.pending_deltas():
+            raise VectorRejected("unfinished OpenAlex update before vector metadata export")
         before = await guard.live_tables()
         if set(before) != set(tables):
             raise VectorRejected("missing live tables for vector metadata export")
@@ -166,6 +168,8 @@ class ClickHouseVectorSource:
                 or await applied_papers_release(self._client, papers.uuid) != release
             ):
                 raise VectorRejected("source tables changed during vector metadata export")
+            if include_live_abstract and await guard.pending_deltas():
+                raise VectorRejected("unfinished OpenAlex update during vector metadata export")
             stamped = Path(tmp) / "metadata.parquet"
             try:
                 table = pq.ParquetFile(raw).read()

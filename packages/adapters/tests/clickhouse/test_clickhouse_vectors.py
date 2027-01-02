@@ -83,6 +83,19 @@ async def test_clickhouse_vector_source_bounds_export_and_stream(tmp_path: Path)
         assert rows[0].resolved_has_abstract("embedding_text_source") is True
 
 
+async def test_live_abstract_export_rejects_unfinished_update(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        sql = request.url.params.get("query") or request.content.decode()
+        assert "SELECT name FROM system.tables" in sql
+        return httpx.Response(200, json={"name": "openalex_delta"})
+
+    async with connect(_config(), transport=httpx.MockTransport(handler)) as ch:
+        with pytest.raises(VectorRejected, match="unfinished OpenAlex update"):
+            await ch.vectors.export_metadata(
+                low=0, high=100, file=tmp_path / "meta.parquet", include_live_abstract=True
+            )
+
+
 async def test_clickhouse_vector_indexed_uses_vector_indexed_table_only() -> None:
     queries: list[str] = []
     papers_uuid = UUID(int=77)

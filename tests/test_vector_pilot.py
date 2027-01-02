@@ -44,6 +44,9 @@ def test_architecture_sizings_and_hypothesis_labels() -> None:
     assert q64.fits_full_local_snapshot
     assert 420.0 <= q64.monthly_total_usd <= 460.0
     assert lance2.status == "unmeasured_hypothesis"
+    assert (lance2.monthly_storage_usd, lance2.monthly_total_usd) == (5.0, 15.0)
+    lance4 = sizings["lancedb_ivf_rq_4bit_gcs"]
+    assert (lance4.monthly_storage_usd, lance4.monthly_total_usd) == (5.9, 20.9)
 
     table = format_sizing_table(list(sizings.values()))
     assert "qdrant_32g_c4a_lssd_1bit_turbo8" in table
