@@ -40,7 +40,7 @@ class QdrantConfig(BaseModel):
                 raise VectorRejected("HTTPS requires OKP_QDRANT_CA_CERT")
             try:
                 context.load_verify_locations(cadata=self.ca_cert.get_secret_value())
-            except (ValueError, ssl.SSLError):
+            except (TypeError, ValueError, ssl.SSLError):
                 raise VectorRejected("OKP_QDRANT_CA_CERT must be a PEM CA certificate") from None
             if not context.cert_store_stats()["x509_ca"]:
                 raise VectorRejected("OKP_QDRANT_CA_CERT has no CA certificate")

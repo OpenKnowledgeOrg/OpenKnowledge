@@ -137,7 +137,10 @@ class HttpxQdrantTransport:
         try:
             response = await self._http.send(request)
         except httpx.TransportError as exc:
-            error = VectorUnavailable(f"{call} failed ({type(exc).__name__}); rerun")
+            hint = "rerun"
+            if isinstance(exc, httpx.ConnectError) and request.url.scheme == "https":
+                hint = "check connectivity, the CA certificate and the server hostname"
+            error = VectorUnavailable(f"{call} failed ({type(exc).__name__}); {hint}")
         if error is not None:
             raise error from None
         assert response is not None

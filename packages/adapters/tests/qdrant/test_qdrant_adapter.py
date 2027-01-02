@@ -73,7 +73,7 @@ def test_qdrant_config_rejects_url_credentials() -> None:
 async def test_remote_qdrant_requires_tls_and_a_valid_private_ca() -> None:
     with pytest.raises(ValueError, match="requires HTTPS"):
         QdrantConfig(url=HttpUrl("http://qdrant.example:6333"))
-    for ca in (None, SecretStr("broken")):
+    for ca in (None, SecretStr("broken"), SecretStr("invalid ☃")):
         with pytest.raises(VectorRejected, match="CA_CERT"):
             async with connect(
                 QdrantConfig(url=HttpUrl("https://qdrant.example:8443"), ca_cert=ca)
@@ -82,7 +82,7 @@ async def test_remote_qdrant_requires_tls_and_a_valid_private_ca() -> None:
 
 
 def test_https_trusts_only_the_configured_ca() -> None:
-    root = ssl.create_default_context().get_ca_certs(binary_form=True)[0]
+    root = httpx.create_ssl_context(trust_env=False).get_ca_certs(binary_form=True)[0]
     config = QdrantConfig(
         url=HttpUrl("https://qdrant.example:8443"),
         ca_cert=SecretStr(ssl.DER_cert_to_PEM_cert(root)),

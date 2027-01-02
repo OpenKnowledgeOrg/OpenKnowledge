@@ -128,7 +128,9 @@ SETTING_RULES = {
     "OKP_OPENSEARCH_URL": (
         "OKP_OPENSEARCH_URL must be an http or https URL without a user or password"
     ),
-    "OKP_QDRANT_URL": ("OKP_QDRANT_URL must be an http or https URL without a user or password"),
+    "OKP_QDRANT_URL": (
+        "OKP_QDRANT_URL requires HTTPS outside localhost and must not contain credentials"
+    ),
 }
 MISSING_KEY = (
     "S2_API_KEY is not set; keep it in ~/.config/openknowledge/.env and run okp through "

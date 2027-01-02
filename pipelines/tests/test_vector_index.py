@@ -497,11 +497,13 @@ def test_export_to_batch_worker_round_trip(monkeypatch: pytest.MonkeyPatch) -> N
         image_repository="image",
     )
     spec = batch.vector_spec(config, job)["taskGroups"][0]["taskSpec"]
-    result = CliRunner().invoke(
-        cli.main,
-        spec["runnables"][0]["container"]["commands"][1:],
-        env={**spec["environment"]["variables"], "BATCH_TASK_INDEX": "0"},
+    args = spec["runnables"][0]["container"]["commands"][1:]
+    env = {**spec["environment"]["variables"], "BATCH_TASK_INDEX": "0"}
+    rejected = CliRunner().invoke(
+        cli.main, args, env={**env, "OKP_QDRANT_URL": "http://qdrant.example:6333"}
     )
+    assert rejected.exit_code != 0 and "HTTPS outside localhost" in rejected.output
+    result = CliRunner().invoke(cli.main, args, env=env)
     assert result.exit_code == 0, (result.output, result.exception)
     assert sink.points[job.collection][42].payload == {
         "year": 2025,
