@@ -107,9 +107,14 @@ def _parse_metadata_parquet(
     except (OSError, ValueError, pa.ArrowException) as exc:
         raise VectorRejected(f"invalid metadata Parquet shard: {exc}") from None
     required = {"corpusid", "year", "citation_count", "is_open_access"}
+    live = expected.contract.get("has_abstract_source") == "live_paper_abstract_best"
+    if live:
+        required.add("live_has_abstract")
     missing = required - set(table.column_names)
     if missing:
         raise VectorRejected(f"metadata Parquet lacks required columns: {sorted(missing)}")
+    if live and table["live_has_abstract"].null_count:
+        raise VectorRejected("metadata Parquet contains null live_has_abstract values")
     tags = table.schema.metadata or {}
     if (
         tags.get(b"low") != str(shard * width).encode()
@@ -315,7 +320,7 @@ class VectorIndexService:
                         skipped_zero += 1
                         continue
                     if contract.has_abstract_source == "live_paper_abstract_best":
-                        has_abs = bool(meta_row.get("live_has_abstract", False))
+                        has_abs = bool(meta_row["live_has_abstract"])
                     else:
                         has_abs = str(text_src_obj) in ABSTRACT_TEXT_SOURCES
                     year_raw = meta_row.get("year")
@@ -371,6 +376,11 @@ class VectorIndexService:
         """Stream one corpus ID slice from ``VectorSource`` and flush bounded point batches."""
         if self._source is None:
             raise VectorRejected("no streaming VectorSource is configured")
+        if self._contract.has_abstract_source == "live_paper_abstract_best":
+            raise VectorRejected(
+                "streaming indexing uses embedding-time abstracts. "
+                "Use a metadata export and shard loading for live abstracts."
+            )
         if command.corpus_mean_sha256 != self._contract.corpus_mean_sha256:
             raise VectorRejected(
                 f"command corpus_mean_sha256 {command.corpus_mean_sha256!r} does not match "

@@ -88,7 +88,9 @@ class VectorRow(BaseModel):
     ) -> bool:
         """Distinguish embedding-time abstract provenance from live ``paper_abstract_best``."""
         if source == "live_paper_abstract_best":
-            return bool(self.live_has_abstract)
+            if self.live_has_abstract is None:
+                raise VectorRejected("live abstract metadata requires live_has_abstract")
+            return self.live_has_abstract
         return self.text_source in ABSTRACT_TEXT_SOURCES
 
 
@@ -266,6 +268,8 @@ def transform_vector(
         mean = np.asarray(corpus_mean, dtype=np.float32)
         if mean.shape != (dim,):
             raise VectorRejected(f"corpus mean shape {mean.shape} does not match dim {dim}")
+        if not np.isfinite(mean).all():
+            raise VectorRejected("corpus mean contains NaN or infinite values")
         centered = l2_normalize((unit - mean).reshape(1, dim))[0]
         if not np.any(centered):
             return None

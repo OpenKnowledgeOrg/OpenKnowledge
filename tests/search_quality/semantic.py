@@ -15,7 +15,6 @@ import math
 import statistics
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol, cast
 
@@ -167,8 +166,9 @@ class StopGateDecision(BaseModel):
     total_p95_ms: float = 0.0
 
 
-@dataclass(frozen=True)
-class RankedQueryResult:
+class RankedQueryResult(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
     q: str
     kind: str
     group: Literal["famous", "ordinary", "topic"]

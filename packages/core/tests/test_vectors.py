@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import numpy as np
@@ -31,6 +32,7 @@ from openknowledge_core.embedding_runs.models import (
 from openknowledge_core.vectors import (
     FinalizeVectorGeneration,
     GenerationInspection,
+    IndexVectors,
     LoadVectorShard,
     SnapshotDescription,
     SnapshotVectorGeneration,
@@ -95,6 +97,7 @@ class FakeVectorSink:
         poll_interval_seconds: float = 5.0,
         wait_timeout_seconds: float = 3600.0,
     ) -> GenerationInspection:
+        assert (collection, contract) in self.prepared
         self.finalized.append(collection)
         found = self.status_by_collection[collection]
         if expected_points is not None and found.points_count != expected_points:
@@ -108,6 +111,8 @@ class FakeVectorSink:
     async def inspect(
         self, collection: str, contract: VectorContract
     ) -> GenerationInspection | None:
+        if collection in self.status_by_collection:
+            assert (collection, contract) in self.prepared
         return self.status_by_collection.get(collection)
 
     async def publish(self, alias: str, collection: str) -> None:
@@ -254,6 +259,12 @@ def test_transform_vector_matches_evaluation_centering_order(tmp_path: Path) -> 
     with pytest.raises(VectorRejected, match="NaN"):
         transform_vector(bad, dim=dim)
 
+    for invalid in (np.nan, np.inf):
+        bad_mean = mean.copy()
+        bad_mean[0] = invalid
+        with pytest.raises(VectorRejected, match="corpus mean contains"):
+            transform_vector(raw, dim=dim, transform_mode="corpus_centered", corpus_mean=bad_mean)
+
     with pytest.raises(VectorRejected, match="digest"):
         load_corpus_mean(mean_path, dim=dim, expected_sha256="0" * 64)
 
@@ -287,6 +298,8 @@ def test_decode_int8_and_row_to_point_handles_missing_and_has_abstract_provenanc
     live_contract = replace(contract, has_abstract_source="live_paper_abstract_best")
     _, live_point = row_to_point(row_emb, contract=live_contract)
     assert live_point is not None and live_point.payload["has_abstract"] is False
+    with pytest.raises(VectorRejected, match="live_has_abstract"):
+        row_to_point(row_emb.model_copy(update={"live_has_abstract": None}), contract=live_contract)
 
     zero_row = VectorRow(corpusid=11, text_source="title_only", vector_int8=bytes(dim), scale=1.0)
     assert row_to_point(zero_row, contract=contract) == ("missing_vector", None)
@@ -383,6 +396,17 @@ def test_plan_vector_generation_watermarks_on_shard_generations_and_preflight_fa
     assert p2_plan.plan.collection != planned.plan.collection
 
 
+async def test_streaming_refuses_live_abstracts_before_preparing_collection() -> None:
+    sink = FakeVectorSink()
+    contract = replace(PAPERS_VECTORS, has_abstract_source="live_paper_abstract_best")
+    service = VectorIndexService(source=AsyncMock(), sink=sink, contract=contract)
+    with pytest.raises(VectorRejected, match="metadata export"):
+        await service.index(
+            IndexVectors(collection="papers", generation_id="test", part=1, parts=1)
+        )
+    assert not sink.prepared
+
+
 async def test_load_shard_recovers_centered_contract_and_corpus_mean_from_manifest() -> None:
     """Batch worker recovers centered contract, GCS mean, and pinned shard gen from plan.json."""
     dim = 4
@@ -397,6 +421,7 @@ async def test_load_shard_recovers_centered_contract_and_corpus_mean_from_manife
     submitted_contract = replace(
         PAPERS_VECTORS,
         dim=dim,
+        has_abstract_source="live_paper_abstract_best",
         transform_mode="corpus_centered",
         corpus_mean_sha256=mean_sha,
         collection_spec=replace(PAPERS_VECTORS.collection_spec, shards=8),
@@ -415,6 +440,7 @@ async def test_load_shard_recovers_centered_contract_and_corpus_mean_from_manife
             {
                 "corpusid": 1,
                 "year": 2023,
+                "live_has_abstract": False,
                 "citation_count": 10,
                 "is_open_access": True,
                 "is_deleted": False,
@@ -422,6 +448,7 @@ async def test_load_shard_recovers_centered_contract_and_corpus_mean_from_manife
             {
                 "corpusid": 2,
                 "year": 2021,
+                "live_has_abstract": True,
                 "citation_count": 0,
                 "is_open_access": False,
                 "is_deleted": False,
@@ -429,6 +456,7 @@ async def test_load_shard_recovers_centered_contract_and_corpus_mean_from_manife
             {
                 "corpusid": 3,
                 "year": 2022,
+                "live_has_abstract": True,
                 "citation_count": 5,
                 "is_open_access": False,
                 "is_deleted": True,
@@ -493,6 +521,7 @@ async def test_load_shard_recovers_centered_contract_and_corpus_mean_from_manife
     expected_vec = np.array([0.6, 0.3, 0.0, 0.0], dtype=np.float32)
     expected_vec /= np.linalg.norm(expected_vec)
     assert np.allclose(written.vector, expected_vec, atol=1e-3)
+    assert written.payload["has_abstract"] is False
 
     # Durable per-shard receipt was written to GCS!
     receipt = await reader.read_shard_receipt(
@@ -508,12 +537,20 @@ async def test_load_shard_recovers_centered_contract_and_corpus_mean_from_manife
         await service.load_shard(command)
     del reader.receipts[generation_id, 0]
 
+    table = pq.ParquetFile(BytesIO(meta_bytes)).read().drop(["live_has_abstract"])
+    for extra in ({}, {"live_has_abstract": None}):
+        rows = [dict(row, **extra) for row in table.to_pylist()]
+        reader.metadata[0] = _make_metadata_parquet_bytes(rows, papers_uuid=papers_uuid)
+        with pytest.raises(VectorRejected, match="live_has_abstract"):
+            await service.load_shard(command)
+
     # Metadata Parquet with wrong papers_uuid is refused.
     bad_meta = _make_metadata_parquet_bytes(
         [
             {
                 "corpusid": 1,
                 "year": 2023,
+                "live_has_abstract": False,
                 "citation_count": 10,
                 "is_open_access": True,
                 "is_deleted": False,
@@ -525,11 +562,14 @@ async def test_load_shard_recovers_centered_contract_and_corpus_mean_from_manife
     with pytest.raises(VectorRejected, match="papers_uuid"):
         await service.load_shard(command)
 
-    fin = await service.finalize(
+    control = VectorIndexService(
+        sink=sink, contract=submitted_contract, corpus_mean=mean, snapshots=sink
+    )
+    fin = await control.finalize(
         FinalizeVectorGeneration(collection=gen_manifest.collection, expected_points=1)
     )
     assert fin.points_count == 1
-    snap = await service.snapshot(SnapshotVectorGeneration(collection=gen_manifest.collection))
+    snap = await control.snapshot(SnapshotVectorGeneration(collection=gen_manifest.collection))
     assert snap.snapshot_name.endswith(".snapshot")
-    await service.publish("papers_vectors", gen_manifest.collection, expected_points=1)
+    await control.publish("papers_vectors", gen_manifest.collection, expected_points=1)
     assert sink.published == [("papers_vectors", gen_manifest.collection)]
