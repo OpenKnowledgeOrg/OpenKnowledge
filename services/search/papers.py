@@ -18,7 +18,6 @@ from openknowledge_contracts.api import (
     CONCURRENT_READS,
     MAX_ABSTRACT,
     MAX_CITED_AUTHORS,
-    MAX_PAGE,
     MAX_SEARCH_BODY,
     MAX_TLDR,
     READ_SECONDS,
@@ -41,7 +40,6 @@ from openknowledge_contracts.resolve import (
 )
 from openknowledge_contracts.search.papers import PAPERS
 from services.http import (
-    DEFAULT_MAX_BYTES,
     Origin,
     Problem,
     RateLimited,
@@ -75,6 +73,22 @@ _RESOLVE_SECONDS = 3
 # If a browser leaves, the app gives its slot to the next search at once, but the one here is free
 # only when the disconnect arrives.
 _HANDOVER_SECONDS = 1
+
+
+def _store_tls(
+    url: Origin | None, certificate: SecretStr | None, name: str
+) -> ssl.SSLContext | None:
+    if certificate is None:
+        return None
+    if not url or url.scheme != "https":
+        raise ValueError(f"{name} requires HTTPS")
+    pem = certificate.get_secret_value()
+    if "PRIVATE KEY" in pem:
+        raise ValueError(f"Only CA certificates belong in {name}")
+    try:
+        return ssl.create_default_context(cadata=pem)
+    except (ssl.SSLError, ValueError):
+        raise ValueError(f"Invalid {name}") from None
 
 
 class Settings(CallerSettings):
@@ -115,12 +129,7 @@ class Settings(CallerSettings):
             ok_search_token=self.ok_encoder_token,
             ok_search_audience=self.ok_encoder_url if cloud else None,
         )
-        tls = None
-        if self.ok_vectors_ca_pem:
-            pem = self.ok_vectors_ca_pem.get_secret_value()
-            if self.ok_vectors_url.scheme != "https" or "PRIVATE KEY" in pem:
-                raise ValueError("OK_VECTORS_CA_PEM requires HTTPS and a CA certificate")
-            tls = ssl.create_default_context(cadata=pem)
+        tls = _store_tls(self.ok_vectors_url, self.ok_vectors_ca_pem, "OK_VECTORS_CA_PEM")
         return rerank.Reranker(
             self.ok_encoder_url,
             outbound,
@@ -131,17 +140,7 @@ class Settings(CallerSettings):
         )
 
     def store_tls(self) -> ssl.SSLContext | None:
-        if self.opensearch_ca_pem is None:
-            return None
-        if not self.opensearch_url or self.opensearch_url.scheme != "https":
-            raise ValueError("A store CA requires an HTTPS OpenSearch URL")
-        pem = self.opensearch_ca_pem.get_secret_value()
-        if "PRIVATE KEY" in pem:
-            raise ValueError("Only CA certificates belong in OPENSEARCH_CA_PEM")
-        try:
-            return ssl.create_default_context(cadata=pem)
-        except (ssl.SSLError, ValueError):
-            raise ValueError("Invalid OPENSEARCH_CA_PEM") from None
+        return _store_tls(self.opensearch_url, self.opensearch_ca_pem, "OPENSEARCH_CA_PEM")
 
     @model_validator(mode="after")
     def private_search(self) -> Self:
@@ -193,13 +192,7 @@ def routes(config: Settings, ranker: rerank.Reranker | None = None) -> APIRouter
         finally:
             slots.release()
 
-    async def send(
-        body: dict[str, JsonValue],
-        auth: httpx.BasicAuth,
-        deadline: float,
-        *,
-        max_bytes: int = DEFAULT_MAX_BYTES,
-    ) -> Reply:
+    async def send(body: dict[str, JsonValue], auth: httpx.BasicAuth, deadline: float) -> Reply:
         """Search the store once. Any failure is a Problem."""
         left = deadline - asyncio.get_running_loop().time()
         if left < _SHORTEST_SECONDS:
@@ -213,7 +206,7 @@ def routes(config: Settings, ranker: rerank.Reranker | None = None) -> APIRouter
             params={"allow_partial_search_results": "true"},
             json=body | {"timeout": f"{left * _STORE_SHARE * 1000:.0f}ms"},
         )
-        payload = await fetch(request, seconds=left, auth=auth, tls=tls, max_bytes=max_bytes)
+        payload = await fetch(request, seconds=left, auth=auth, tls=tls)
         try:
             return Reply.model_validate_json(payload, strict=True)
         except ValidationError:
@@ -236,38 +229,26 @@ def routes(config: Settings, ranker: rerank.Reranker | None = None) -> APIRouter
             empty_retry=empty_retry,
             authors=config.ok_cited_authors,
         )
-        fused = False
+        # Bind to the successful attempt, including spelling fixes, independent of paging.
+        order = [body.get(key) for key in ("query", "sort", "rescore")]
+        ranking = sha256(json.dumps(order, sort_keys=True).encode()).hexdigest()
         if ranker and is_topic(query):
-            if query.offset >= rerank.WINDOW:
-                reply = await send(body, auth, deadline)
-                caller.state.outcome = "keyword_tail"
-                # A cursor past the fused window still belongs to the same search.
-                fused = True
-            elif not ranker.ready():
-                reply = await send(body, auth, deadline)
-                caller.state.outcome = "keyword_warming"
-            else:
 
-                async def prefix(size: int) -> Reply:
-                    return await send(
-                        body | {"from": 0, "size": size},
-                        auth,
-                        deadline,
-                        max_bytes=DEFAULT_MAX_BYTES * ((size + MAX_PAGE - 1) // MAX_PAGE),
-                    )
+            async def search(payload: dict[str, JsonValue]) -> Reply:
+                return await send(payload, auth, deadline)
 
-                reply, outcome = await ranker.search(query, deadline, prefix)
-                caller.state.outcome = outcome
-                fused = outcome == "granite_rrf"
+            # Leave time to project the selected papers even after a vector timeout.
+            reply, caller.state.outcome, fused = await ranker.search(
+                query, ranking, body, deadline - _SHORTEST_SECONDS - _FALLBACK_SECONDS, search
+            )
+            if fused:
+                ranking = sha256(
+                    f"{ranking}:granite-r2-v1-raw-rrf60-{rerank.WINDOW}".encode()
+                ).hexdigest()
         else:
             reply = await send(body, auth, deadline)
         try:
             page = reply.page(query, interpretation)
-            # Bind to the successful attempt, including spelling fixes, independent of paging.
-            order = [body.get(key) for key in ("query", "sort", "rescore")]
-            if fused:
-                order.append(f"granite-r2-v1-raw-rrf60-{rerank.WINDOW}")
-            ranking = sha256(json.dumps(order, sort_keys=True).encode()).hexdigest()
             return reply, RankedSearchResponse(
                 data=page.data, meta=page.meta, links=page.links, ranking=ranking
             )

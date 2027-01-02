@@ -106,6 +106,8 @@ def is_topic(request: SearchRequest) -> bool:
         and request.sort == "relevance"
         and not request.q.isdecimal()
         and not _ARXIV.fullmatch(request.q)
+        and not re.fullmatch(r"[a-z]\d{2}-\d{4}|\d{4}\.[\w-]+\.\d+", request.q, re.I)
+        and not re.fullmatch(r"(?:dblp:)?[a-z]+/\S+/\S+", request.q, re.I)
         and identifier(request.q) is None
     )
 

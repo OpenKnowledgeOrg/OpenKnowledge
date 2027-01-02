@@ -9,11 +9,16 @@ with `OK_SEARCH_AUTH=cloud_run`, `OK_SEARCH_AUDIENCE` set to the encoder origin 
 
 Enable with `OK_TOPIC_RERANK=true` on search only after setting `OK_ENCODER_URL`,
 `OK_VECTORS_URL`, `OK_VECTORS_USER`, `OK_VECTORS_PASSWORD` and, for a private CA,
-`OK_VECTORS_CA_PEM`. The reader needs SELECT on `openknowledge.paper_vectors`.
+`OK_VECTORS_CA_PEM`. Grant SELECT on `openknowledge.paper_vectors` and pin `readonly=1` and
+`cancel_http_readonly_queries_on_client_close=1` in the reader profile. Limit
+execution time, memory and concurrent reads there too.
 For local bearer auth, match search's `OK_ENCODER_TOKEN` to the encoder's `OK_SEARCH_TOKEN`.
 The private `X-OK-Search-Order` header and request log distinguish `granite_rrf` from
 keyword order, including warm-up and timeout fallbacks.
 
-A two-CPU trial of ONNX Runtime cut container-to-vector time from 13.9 to 7.5 s
-(maximum unit-vector component difference 4.5e-7). Both exceed the 500 ms budget,
-so the service uses the existing locked Torch encoder.
+Search starts one background warm-up at startup and after an encoder failure.
+Request-based CPU can pause that work between calls. While warming, searches
+keep keyword order. The next topic retries a failed or stalled warm-up after at
+most 60 seconds. Page order is remembered for three minutes (256 searches)
+within one search process. Restarts, eviction or multiple instances can change
+the order between pages.

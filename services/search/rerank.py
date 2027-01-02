@@ -7,18 +7,19 @@ import ssl
 import struct
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from time import monotonic
 from typing import Annotated, Literal
 
 import httpx
 from fastapi import FastAPI
-from pydantic import BaseModel, Field, FiniteFloat, SecretStr
+from pydantic import BaseModel, Field, FiniteFloat, JsonValue, SecretStr
 
 from openknowledge_contracts.api import SearchRequest
 from services.http import Origin, Problem, fetch
-from services.search.result import Hit, Reply
+from services.search.result import Reply, Total
 from services.service_auth import CallerSettings, authorization
 
-WINDOW = 200
+WINDOW = 100
 SECONDS = 0.5
 _RUN = "granite-r2-v1"
 _ROW = struct.Struct("<Qf768s")
@@ -28,6 +29,16 @@ _SQL = (
     "ORDER BY corpusid, loaded_at DESC, source_generation DESC LIMIT 1 BY corpusid "
     "FORMAT RowBinary"
 )
+
+
+class Order(BaseModel):
+    snapshot: str | None
+    total: Total
+    ids: list[str] | None = None
+    expires: float = Field(default_factory=lambda: monotonic() + 180)
+
+
+type Search = Callable[[dict[str, JsonValue]], Awaitable[Reply]]
 
 
 class Encoding(BaseModel):
@@ -40,19 +51,25 @@ class Encoding(BaseModel):
 
 def fuse(ids: list[int], rows: bytes, query: list[float]) -> list[int]:
     """Return original positions in reciprocal rank order, resolving ties by keyword rank."""
-    if len(rows) != len(ids) * _ROW.size or len(set(ids)) != len(ids):
-        raise ValueError("incomplete vector window")
+    expected = set(ids)
+    if len(rows) % _ROW.size or len(expected) != len(ids):
+        raise ValueError("invalid vector window")
     cosine: dict[int, float] = {}
     for paper, scale, data in _ROW.iter_unpack(rows):
-        if not math.isfinite(scale) or scale <= 0:
-            raise ValueError("invalid vector scale")
+        if paper not in expected or not math.isfinite(scale) or scale <= 0:
+            raise ValueError("unexpected paper or invalid scale")
+        expected.remove(paper)
         # A positive per-row scale cancels in cosine. The query is already a unit vector.
         vector = memoryview(data).cast("b")
-        cosine[paper] = math.sumprod(query, vector) / math.sqrt(math.sumprod(vector, vector))
-    semantic = sorted(range(len(ids)), key=lambda i: -cosine[ids[i]])
-    scores = [0.0] * len(ids)
-    for rank, i in enumerate(semantic, 1):
-        scores[i] = 1 / (60 + rank) + 1 / (60 + i + 1)
+        norm = math.sqrt(math.sumprod(vector, vector))
+        if norm:
+            cosine[paper] = math.sumprod(query, vector) / norm
+    # Reserve the original rank of every missing or zero vector in both lists.
+    present = [i for i, paper in enumerate(ids) if paper in cosine]
+    semantic = sorted(present, key=lambda i: -cosine[ids[i]])
+    scores = [2 / (61 + i) for i in range(len(ids))]
+    for rank, i in zip(present, semantic, strict=True):
+        scores[i] = 1 / (61 + rank) + 1 / (61 + i)
     return sorted(range(len(ids)), key=scores.__getitem__, reverse=True)
 
 
@@ -71,7 +88,9 @@ class Reranker:
         self.store = store
         self.credentials = httpx.BasicAuth(user, password.get_secret_value())
         self.tls = tls
-        self._warmup: asyncio.Task[None] | None = None
+        self._warmup: asyncio.Task[bool] | None = None
+        self._warm_until = 0.0
+        self._orders: dict[str, Order] = {}
 
     @asynccontextmanager
     async def lifespan(self, app: FastAPI) -> AsyncGenerator[None]:
@@ -83,18 +102,26 @@ class Reranker:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
 
-    def ready(self) -> bool:
-        # Start once per process. After a failure the next topic can try again.
-        if self._warmup is None:
-            self._warmup = asyncio.create_task(self._warm())
-        return self._warmup.done()
+    def ready(self, *, restart: bool = False) -> bool:
+        # CPU may have been suspended between requests, including during a warm-up.
+        task = self._warmup
+        if task and not task.done():
+            if monotonic() < self._warm_until:
+                return False
+            task.cancel()
+        elif task and not restart and not task.cancelled() and task.result():
+            return True
+        self._warm_until = monotonic() + 60
+        self._warmup = asyncio.create_task(self._warm())
+        return False
 
-    async def _warm(self) -> None:
+    async def _warm(self) -> bool:
         try:
             await self.encode("warmup")
+            return True
         except Exception:
-            self._warmup = None
             logging.getLogger("openknowledge.http").warning("Encoder warmup failed")
+            return False
 
     async def encode(self, text: str) -> list[float]:
         token = await authorization(self.auth, self.encoder)
@@ -114,7 +141,12 @@ class Reranker:
         request = httpx.Request(
             "POST",
             str(self.store),
-            params={"readonly": "1", "param_run": _RUN, "param_ids": str(ids)},
+            params={
+                "readonly": "1",
+                "cancel_http_readonly_queries_on_client_close": "1",
+                "param_run": _RUN,
+                "param_ids": str(ids),
+            },
             content=_SQL,
         )
         return await fetch(
@@ -125,53 +157,147 @@ class Reranker:
             max_bytes=len(ids) * _ROW.size,
         )
 
+    def cached(self, key: str) -> Order | None:
+        entry = self._orders.get(key)
+        if entry and entry.expires <= monotonic():
+            del self._orders[key]
+            return None
+        return entry
+
+    def remember(self, key: str, order: Order) -> Order:
+        # Concurrent first pages must agree even when only one encoder call succeeds.
+        current = self.cached(key)
+        if current and current.snapshot == order.snapshot:
+            return current
+        if len(self._orders) >= 256:
+            del self._orders[next(iter(self._orders))]
+        self._orders[key] = order
+        return order
+
     async def search(
         self,
         query: SearchRequest,
+        key: str,
+        body: dict[str, JsonValue],
         deadline: float,
-        keywords: Callable[[int], Awaitable[Reply]],
-    ) -> tuple[Reply, str]:
+        send: Search,
+    ) -> tuple[Reply, str, bool]:
+        cached = self.cached(key)
+        ready = self.ready()
+        if query.offset >= WINDOW or (cached and cached.ids is None) or (not cached and not ready):
+            reply = await send(body)
+            snapshot = reply.check_window(query.limit, query.offset)
+            saved = self.remember(key, Order(snapshot=snapshot, total=reply.hits.total))
+            if query.offset >= WINDOW:
+                return reply, "keyword_tail", saved.ids is not None
+            if saved.ids is None:
+                return reply, "keyword_cached" if cached else "keyword_warming", False
+            cached = saved
+
         end = query.offset + query.limit
-        size = max(WINDOW, end)
-        encoding = asyncio.create_task(self.encode(query.q))
+        outcome = "granite_rrf"
         try:
-            reply = await keywords(size)
-            hits = reply.hits.hits
-            reply.check_window(size)
-            first = hits[:WINDOW]
-            if len(first) < 2:
-                outcome = "keyword_small"
+            if cached and cached.ids and end <= WINDOW:
+                order, ids = cached, cached.ids
             else:
-                first, outcome = await self.order(first, encoding, deadline)
-            reply.hits.hits = (first + hits[WINDOW:])[query.offset : end]
-            return reply, outcome
+                order, ids, outcome = await self.prefix(query, key, body, deadline, send, cached)
+            selected = ids[query.offset : end]
+            if not selected:
+                return await send(body), outcome, order.ids is not None
+            page: dict[str, JsonValue] = {
+                "query": {"bool": {"filter": [{"terms": {"corpusid": list[JsonValue](selected)}}]}},
+                "size": len(selected),
+                "track_total_hits": True,
+                "_source": False,
+                "script_fields": body["script_fields"],
+            }
+            reply = await send(page)
+            snapshot = reply.check_window(len(selected))
+            found = {str(hit.source.corpusid): hit for hit in reply.hits.hits}
+            if (
+                snapshot != order.snapshot
+                or found.keys() != set(selected)
+                or reply.hits.total != Total(value=len(selected), relation="eq")
+            ):
+                raise Problem(503, "upstream_unavailable")
+            reply.hits.hits = [found[i] for i in selected]
+            reply.hits.total = order.total
+            return reply, outcome, order.ids is not None
+        except Problem:
+            # Alias rollover or a missing projected paper: restart with one normal search.
+            self._orders.pop(key, None)
+            reply = await send(body)
+            snapshot = reply.check_window(query.limit, query.offset)
+            self.remember(key, Order(snapshot=snapshot, total=reply.hits.total))
+            return reply, "keyword_snapshot", False
+
+    async def prefix(
+        self,
+        query: SearchRequest,
+        key: str,
+        body: dict[str, JsonValue],
+        deadline: float,
+        send: Search,
+        cached: Order | None,
+    ) -> tuple[Order, list[str], str]:
+        size = max(WINDOW, query.offset + query.limit)
+        encoding = None if cached else asyncio.create_task(self.encode(query.q))
+        try:
+            prefix: dict[str, JsonValue] = {
+                **body,
+                "from": 0,
+                "size": size,
+                "_source": False,
+                "script_fields": {
+                    "paper": {"script": {"source": "return ['corpusid': doc['corpusid'].value];"}}
+                },
+            }
+            reply = await send(prefix)
+            snapshot = reply.check_window(size)
+            ids = [str(hit.source.corpusid) for hit in reply.hits.hits]
+            first = ids[:WINDOW]
+            if cached and snapshot != cached.snapshot:
+                raise Problem(503, "upstream_unavailable")
+            outcome = "keyword_small"
+            proposed = Order(snapshot=snapshot, total=reply.hits.total)
+            if encoding and len(first) >= 2:
+                proposed.ids, outcome = await self.order(first, encoding, deadline)
+            order = self.remember(key, proposed)
+            if order is not proposed:
+                outcome = "granite_rrf" if order.ids else "keyword_cached"
+            return order, (order.ids or first) + ids[WINDOW:], outcome
         finally:
-            encoding.cancel()
-            await asyncio.gather(encoding, return_exceptions=True)
+            if encoding:
+                encoding.cancel()
+                await asyncio.gather(encoding, return_exceptions=True)
 
     async def order(
-        self, hits: list[Hit], encoding: asyncio.Task[list[float]], deadline: float
-    ) -> tuple[list[Hit], str]:
+        self, papers: list[str], encoding: asyncio.Task[list[float]], deadline: float
+    ) -> tuple[list[str] | None, str]:
         loop = asyncio.get_running_loop()
-        stop = min(loop.time() + SECONDS, deadline - 0.5)
+        stop = min(loop.time() + SECONDS, deadline)
         if stop <= loop.time():
-            return hits, "keyword_deadline"
+            return None, "keyword_deadline"
         stage = "encoder"
+        reason = "timeout"
         try:
             async with asyncio.timeout_at(stop):
                 vector = await encoding
                 stage = "vectors"
-                ids = [int(hit.source.corpusid) for hit in hits]
+                ids = [int(paper) for paper in papers]
                 rows = await self.vectors(ids)
+                if not rows:
+                    return None, "keyword_vectors_empty"
                 order = fuse(ids, rows, vector)
                 if loop.time() < stop:
-                    return [hits[i] for i in order], "granite_rrf"
+                    return [papers[i] for i in order], "granite_rrf"
         except TimeoutError:
             pass
         except Problem as exc:
             if exc.status != 504:
-                return hits, f"keyword_{stage}"
+                reason = "unavailable"
         except Exception:
-            # Optional upstream data must never turn a valid keyword page into an error.
-            return hits, f"keyword_{stage}"
-        return hits, f"keyword_{stage}_timeout"
+            reason = "invalid"
+        if stage == "encoder":
+            self.ready(restart=True)
+        return None, f"keyword_{stage}_{reason}"

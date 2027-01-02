@@ -130,10 +130,10 @@ layers = [
 ]
 
 [[tool.importlinter.contracts]]
-name = "Only bootstrap imports adapters"
+name = "Only pipeline bootstrap and the encoder entry point import adapters"
 type = "protected"
 protected_modules = ["openknowledge_adapters"]
-allowed_importers = ["openknowledge_pipelines.bootstrap"]
+allowed_importers = ["openknowledge_pipelines.bootstrap", "services.encoder.main"]
 
 [[tool.importlinter.contracts]]
 name = "Core and contracts import no framework and no client"
@@ -341,7 +341,7 @@ forbidden_modules = ["services"]
 [[tool.importlinter.contracts]]
 name = "Services communicate through their external interfaces"
 type = "independence"
-modules = ["services.app", "services.search", "services.graph"]
+modules = ["services.app", "services.search", "services.graph", "services.encoder"]
 
 [[tool.importlinter.contracts]]
 name = "Only user accounts and the graph worker reach Postgres, and only accounts reach WorkOS"
