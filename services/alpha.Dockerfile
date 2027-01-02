@@ -1,9 +1,12 @@
 # Build from the repository root with --target search, app or graph.
 FROM python:3.12.16-slim-trixie@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14 AS python
+# Compile the standard library here and the dependencies below. Services never write bytecode at run time.
+RUN python -m compileall -q /usr/local/lib/python3.12
 
 FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
 FROM python AS builder
 COPY --from=uv /uv /usr/local/bin/uv
+ENV UV_COMPILE_BYTECODE=1
 WORKDIR /app
 COPY pyproject.toml uv.lock .python-version ./
 COPY packages/contracts/pyproject.toml packages/contracts/
