@@ -11,12 +11,11 @@ from collections import Counter, defaultdict
 from collections.abc import Awaitable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from functools import partial
-from hashlib import sha256
 from math import fsum, inf, isfinite, log1p
 from time import perf_counter
 from typing import Annotated, Any, Protocol, cast, get_args
 
+from graspologic_native import leiden
 from pydantic import (
     ConfigDict,
     Field,
@@ -306,19 +305,22 @@ class NoArchetypes:
         return Archetypes()
 
 
-class LabelPropagationEngine:
-    """Deterministic clusters from citations alone, whichever method was requested.
+class NestedLeidenEngine:
+    """Nested clusters from citations alone, whichever method was requested.
 
-    The first layer holds the connected components. Each further layer splits every cluster by
-    label propagation. A citation weighs 1 plus the neighbours that its two papers share, so that a
-    lone link between two dense groups does not merge them.
-
-    A hash of the paper and the label settles ties. If the same label won all of them, it would
-    spread through the graph and merge dense groups into one cluster. That can still happen where
-    almost half of the citations lead out of their group.
+    A stopgap until OK-38 decides on the method. The first layer holds the Leiden communities of
+    the graph, and each further layer splits every cluster above ``split_above`` papers again. A
+    citation weighs 1 plus the neighbours that its two papers share.
     """
 
-    rounds = 20
+    # With 40, the second layer of five real graphs of 300 papers has 12 to 20 clusters.
+    split_above = 40
+    # A part with fewer than 3 papers, or 1/200 of the graph, joins the part it is linked to most.
+    # Those without links share one cluster. With about 200 clusters per layer at most, the largest
+    # answer stays below the limit of ok-app.
+    most_clusters = 200
+    # A layer needs this many times the clusters of the one above, or the hierarchy ends there.
+    growth = 1.25
     uses_vectors = False
 
     async def cluster(
@@ -335,69 +337,69 @@ class LabelPropagationEngine:
             (c.citing, c.cited): 1.0 + len(neighbours[c.citing] & neighbours[c.cited])
             for c in subgraph.citations
         }
+        # Sorted, since Leiden's result depends on the order of its input.
+        papers = sorted(neighbours, key=int)
         links: dict[str, dict[str, float]] = {
-            paper: {other: weights.get((paper, other)) or weights[other, paper] for other in others}
-            for paper, others in neighbours.items()
+            paper: {
+                other: weights.get((paper, other)) or weights[other, paper]
+                for other in sorted(neighbours[paper], key=int)
+            }
+            for paper in papers
         }
-        paths: dict[str, tuple[int, ...]] = dict.fromkeys(links, ())
-        groups = [sorted(links, key=int)]
+        paths: dict[str, tuple[int, ...]] = dict.fromkeys(papers, ())
+        groups = [papers]
+        smallest = max(3, len(papers) // self.most_clusters)
         for layer in range(request.layers):
-            split = self._components if layer == 0 else self._propagate
-            parts = [part for group in groups for part in split(group, links)]
-            if layer > 0 and len(parts) == len(groups):
-                break  # Another round would split nothing either.
+            above = self.split_above if layer else 0
+            parts: list[list[str]] = []
+            for group in groups:
+                parts += self._split(group, links, smallest) if len(group) > above else [group]
+            if layer and len(parts) < self.growth * len(groups):
+                break
             groups = parts
             for label, group in enumerate(groups):
                 for paper in group:
                     paths[paper] = (*paths[paper], label)
-        return Clustering("label-propagation-v1", paths, weights)
+        return Clustering("nested-leiden-v1", paths, weights)
 
-    def _components(
-        self, group: Sequence[str], links: Mapping[str, Mapping[str, float]]
+    def _split(
+        self, group: Sequence[str], links: Mapping[str, Mapping[str, float]], smallest: int
     ) -> list[list[str]]:
-        parts: list[list[str]] = []
-        seen: set[str] = set()
-        for root in group:
-            if root in seen:
-                continue
-            seen.add(root)
-            part = [root]
-            for paper in part:  # Grows while it is read.
-                fresh = links[paper].keys() - seen
-                seen |= fresh
-                part.extend(fresh)
-            parts.append(sorted(part, key=int))
-        return parts
-
-    def _propagate(
-        self, group: Sequence[str], links: Mapping[str, Mapping[str, float]]
-    ) -> list[list[str]]:
-        labels = {paper: paper for paper in group}
-        for _ in range(self.rounds):
-            changed = False
-            for paper in group:
-                votes: defaultdict[str, float] = defaultdict(float)
-                for other, weight in links[paper].items():
-                    if other in labels:
-                        votes[labels[other]] += weight
-                if not votes:
-                    continue
-                best = max(votes.values())
-                if votes.get(labels[paper]) != best:
-                    tied = [label for label, vote in votes.items() if vote == best]
-                    labels[paper] = min(tied, key=partial(_tie_break, paper))
-                    changed = True
-            if not changed:
-                break
-        parts: defaultdict[str, list[str]] = defaultdict(list)
+        unlinked = -1
+        members = set(group)
+        edges = [
+            (paper, other, weight)
+            for paper in group
+            for other, weight in links[paper].items()
+            if other in members and int(paper) < int(other)
+        ]
+        home: dict[str, int] = {}
+        if edges:  # Leiden refuses a graph without any.
+            _, home = leiden(
+                edges,
+                starting_communities=None,
+                resolution=1.0,
+                randomness=0.001,
+                iterations=2,
+                use_modularity=True,
+                seed=1,
+                trials=1,
+            )
+        parts: defaultdict[int, list[str]] = defaultdict(list)
         for paper in group:
-            parts[labels[paper]].append(paper)
+            parts[home.setdefault(paper, unlinked)].append(paper)
+        for label in list(parts):
+            if label == unlinked or len(parts[label]) >= smallest:
+                continue
+            votes: defaultdict[int, float] = defaultdict(float)
+            for paper in parts[label]:
+                for other, weight in links[paper].items():
+                    if other in members and home[other] != label:
+                        votes[home[other]] += weight
+            target = max(votes, key=lambda part: (votes[part], -part), default=unlinked)
+            home.update(dict.fromkeys(parts[label], target))
+            parts[target] += parts.pop(label)
         return list(parts.values())
-
-
-def _tie_break(paper: str, label: str) -> bytes:
-    """Return a sort key that is the same in every process, unlike ``hash``."""
-    return sha256(f"{paper} {label}".encode()).digest()
 
 
 class BaselineScorer:
@@ -607,7 +609,7 @@ class GraphExplorePipeline:
         self._loader = loader
         self._expander = expander or NullSemanticCandidateExpander()
         self._intents = intents or NoIntents()
-        self._engine = engine or LabelPropagationEngine()
+        self._engine = engine or NestedLeidenEngine()
         self._archetypes = archetypes or NoArchetypes()
         self._scorer = scorer or BaselineScorer()
         self._namer = namer or CachedClusterNamer()

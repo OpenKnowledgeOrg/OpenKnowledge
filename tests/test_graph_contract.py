@@ -6,6 +6,7 @@ import random
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import fields, replace
+from itertools import pairwise
 from typing import Any, Never, cast, get_args
 
 import pytest
@@ -30,9 +31,9 @@ from services.graph.explore import (
     GraphExplorePipeline,
     Intent,
     Intents,
-    LabelPropagationEngine,
     LoadedCitation,
     LoadedPaper,
+    NestedLeidenEngine,
     SeedLoader,
     Subgraph,
     export_json_schema,
@@ -162,8 +163,21 @@ def test_fingerprint_pins_meaning_and_not_spelling() -> None:
     assert len({item.fingerprint() for item in [REQUEST, *others]}) == 5
 
 
+class TwoLayerEngine:
+    """Parts paper 11 from the two cliques, and then the cliques from each other."""
+
+    uses_vectors = False
+
+    async def cluster(
+        self, request: GraphExploreRequest, subgraph: Subgraph, intents: Intents
+    ) -> Clustering:
+        return Clustering(
+            "two-layers", {p.id: (int(p.id) // 11, (int(p.id) - 1) // 5) for p in subgraph.papers}
+        )
+
+
 async def explored() -> dict[str, Any]:
-    response = await GraphExplorePipeline(Loader()).run(REQUEST)
+    response = await GraphExplorePipeline(Loader(), engine=TwoLayerEngine()).run(REQUEST)
     return json.loads(response.model_dump_json())
 
 
@@ -409,31 +423,30 @@ async def test_pipeline_without_any_model() -> None:
     # The requested method did not run, and the response says so.
     assert (made.clustering_method, made.clustering_engine) == (
         "hybrid_leiden",
-        "label-propagation-v1",
+        "nested-leiden-v1",
     )
     assert made.naming_model is None and made.degraded == ()
 
-    top, fine = response.hierarchy
-    assert [c.size for c in top.clusters] == [10, 1]
-    assert [set(c.member_ids) for c in fine.clusters] == [
+    # The clusters are too small to split again, so there is no second layer.
+    (layer,) = response.hierarchy
+    assert [set(c.member_ids) for c in layer.clusters] == [
         set(map(str, range(1, 6))),
         set(map(str, range(6, 11))),
         {"11"},
     ]
-    assert [c.parent_id for c in fine.clusters] == [0, 0, 1]
-    assert fine.clusters[0].label.startswith("Graph Neural Networks")
-    assert fine.clusters[1].label.startswith("Protein Folding")
-    assert {c.label_source for c in fine.clusters} == {"ctfidf"}
-    assert all(c.role_counts is None for c in fine.clusters)
-    (bridge,) = fine.clusters[0].bridges
+    assert layer.clusters[0].label.startswith("Graph Neural Networks")
+    assert layer.clusters[1].label.startswith("Protein Folding")
+    assert {c.label_source for c in layer.clusters} == {"ctfidf"}
+    assert all(c.role_counts is None for c in layer.clusters)
+    (bridge,) = layer.clusters[0].bridges
     assert (bridge.target_cluster_id, bridge.edge_count, bridge.weight) == (1, 1, 1.0)
-    assert fine.clusters[1].bridges[0].target_cluster_id == 0
+    assert layer.clusters[1].bridges[0].target_cluster_id == 0
 
     assert len(response.edges) == 21
     joint = next(e for e in response.edges if (e.citing, e.cited) == ("6", "5"))
     assert joint.is_influential  # Either repeat may carry the mark.
     # Seeds and well-cited papers come first. A missing count hands its weight to relevance.
-    assert response.nodes[0].id == fine.clusters[1].representative_ids[0] == "6"
+    assert response.nodes[0].id == layer.clusters[1].representative_ids[0] == "6"
     lone = next(node for node in response.nodes if node.id == "11").ok_score
     assert lone.active_signals == ("relevance",) and lone.total == 0.5
     assert lone.display_score == 2.5
@@ -753,7 +766,7 @@ async def test_vectors_of_all_papers_reach_the_engine_and_scorer() -> None:
             assert len(corpusids) == 12
             return {"1": (1.0, 0.0), "20": (0.6, 0.8)}
 
-    class Engine(LabelPropagationEngine):
+    class Engine(NestedLeidenEngine):
         uses_vectors = True
 
         async def cluster(
@@ -1035,7 +1048,7 @@ async def test_a_hop_outside_the_request_is_an_error() -> None:
 
 @pytest.mark.parametrize("depth", [0, 3])
 async def test_an_engine_must_return_the_requested_layers(depth: int) -> None:
-    class Engine(LabelPropagationEngine):
+    class Engine(NestedLeidenEngine):
         async def cluster(
             self, request: GraphExploreRequest, subgraph: Subgraph, intents: Intents
         ) -> Clustering:
@@ -1137,8 +1150,11 @@ async def test_a_measured_zero_ranks_before_an_unknown_score_and_citations_break
     assert response.hierarchy[0].clusters[0].representative_ids == ("1", "30", "3", "20")
 
 
-async def test_label_propagation_finds_planted_communities() -> None:
-    """20 groups of 200 papers, 14,000 citations within them and 6,000 between any two papers."""
+async def test_leiden_finds_planted_communities_in_any_order() -> None:
+    """20 groups of 200 papers, 14,000 citations within them and 6,000 between any two papers.
+
+    This is the largest request. The response checks that the layers are nested and complete.
+    """
     rng = random.Random(1)
     papers = [str(i) for i in range(1, 4097)]
     groups = [papers[i * 200 : (i + 1) * 200] for i in range(20)]
@@ -1147,29 +1163,45 @@ async def test_label_propagation_finds_planted_communities() -> None:
         pairs.add(tuple(rng.sample(rng.choice(groups), 2)))
     while len(pairs) < 20_000:
         pairs.add(tuple(rng.sample(papers, 2)))
-    graph = Subgraph(
-        tuple(LoadedPaper(id=i, hop=0 if i == "1" else 1) for i in papers),
-        tuple(LoadedCitation(citing, cited) for citing, cited in sorted(pairs)),
-    )
-    response = await GraphExplorePipeline(Loader(graph)).run(
-        request(seeds=["1"], max_nodes=4096, max_edges=20_000, layers=4)
-    )
-    sizes = [max(c.size for c in layer.clusters) for layer in response.hierarchy]
-    # The papers are connected. If the lowest label wins every tie, they also stay one cluster.
-    assert sizes[0] > 4000 and sizes[1] < 400
+    nodes = [LoadedPaper(id=i, hop=0 if i == "1" else 1) for i in papers]
+    citations = [LoadedCitation(citing, cited) for citing, cited in sorted(pairs)]
+
+    async def run() -> GraphExploreResponse:
+        return await GraphExplorePipeline(Loader(Subgraph(tuple(nodes), tuple(citations)))).run(
+            request(seeds=["1"], max_nodes=4096, max_edges=20_000, layers=4)
+        )
+
+    response = await run()
+    first = response.hierarchy[0]
+    assert max(c.size for c in first.clusters) < 400
     home = {paper: i for i, group in enumerate(groups) for paper in group}
     kept = sum(
-        max(Counter(home.get(paper) for paper in c.member_ids).values())
-        for c in response.hierarchy[1].clusters
+        max(Counter(home.get(paper) for paper in c.member_ids).values()) for c in first.clusters
     )
     assert kept > 0.8 * 4096
+    # Every layer is worth showing, and the answer stays small enough for ok-app.
+    counts = [len(layer.clusters) for layer in response.hierarchy]
+    assert len(counts) > 1 and max(counts) <= 200
+    assert all(finer >= 1.25 * coarser for coarser, finer in pairwise(counts))
+    rng.shuffle(nodes)
+    rng.shuffle(citations)
+    assert (await run()).model_dump(exclude={"provenance"}) == response.model_dump(
+        exclude={"provenance"}
+    )
+
+
+async def test_small_parts_join_a_neighbour_and_papers_without_links_share_a_cluster() -> None:
+    # Leiden halves the chain 1 to 4. Papers 5 and 6 are linked to each other only, 7 to none.
+    graph = Subgraph(
+        tuple(LoadedPaper(id=str(i), hop=0 if i == 1 else 1) for i in range(1, 8)),
+        tuple(LoadedCitation(*pair) for pair in (("2", "1"), ("3", "2"), ("4", "3"), ("6", "5"))),
+    )
+    (layer,) = (await GraphExplorePipeline(Loader(graph)).run(request(seeds=["1"]))).hierarchy
+    assert [set(c.member_ids) for c in layer.clusters] == [set("1234"), set("567")]
 
 
 async def test_a_layer_that_splits_no_cluster_is_left_out() -> None:
-    response = await GraphExplorePipeline(Loader()).run(request(layers=4))
-    assert [len(layer.clusters) for layer in response.hierarchy] == [2, 3]
-
-    class Engine(LabelPropagationEngine):
+    class Engine(NestedLeidenEngine):
         async def cluster(
             self, request: GraphExploreRequest, subgraph: Subgraph, intents: Intents
         ) -> Clustering:
