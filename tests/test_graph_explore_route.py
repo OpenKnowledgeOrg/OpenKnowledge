@@ -127,7 +127,7 @@ class FakeSummarizer:
         self.calls += 1
         return ClusterLabel(
             label=f"LLM Topic {self.calls}",
-            summary="A generated summary for the cluster.",
+            long_label=f"A longer name for topic number {self.calls}",
             label_source="llm",
         )
 
@@ -354,6 +354,11 @@ async def test_llm_labels_require_server_flag_and_degrade_when_budget_spent() ->
         assert g1.provenance.naming_model == "test-llm-v1"
         assert g2.provenance.naming_model == "test-llm-v1"
         assert g3.provenance.naming_model == "test-llm-v1"
+        assert g3.hierarchy == g1.hierarchy
+        generated = next(
+            c for layer in g3.hierarchy for c in layer.clusters if c.label_source == "llm"
+        )
+        assert generated.keyword_label and generated.long_label and generated.summary is None
         assert g4.provenance.naming_model is None
         assert all(
             cluster.label_source == "ctfidf" for layer in g4.hierarchy for cluster in layer.clusters
@@ -378,7 +383,7 @@ async def test_slow_naming_bounds_admission_and_leaves_preparation_free(
         async def summarize(self, cluster_input: ClusterNamingInput) -> ClusterLabel:
             naming_started.set()
             await release_naming.wait()
-            return ClusterLabel(label="Slow Topic", summary="Explained.", label_source="llm")
+            return ClusterLabel(label="Slow Topic", label_source="llm")
 
     _clear_env(monkeypatch)
     token = secrets.token_urlsafe(32)

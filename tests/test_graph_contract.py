@@ -558,7 +558,11 @@ async def test_pipeline_with_every_model() -> None:
             assert list(cluster_input.member_ids) == sorted(
                 cluster_input.member_ids, key=int, reverse=True
             )
-            return ClusterLabel(label="Generated", summary="Why.", label_source="llm")
+            return ClusterLabel(
+                label=f"Generated {cluster_input.member_ids[0]}",
+                long_label=f"Long name {cluster_input.member_ids[0]}",
+                label_source="llm",
+            )
 
     pipeline = GraphExplorePipeline(
         Loader(),
@@ -589,7 +593,12 @@ async def test_pipeline_with_every_model() -> None:
     first = next(c for c in top.clusters if "1" in c.member_ids)
     assert first.role_counts == {"empirical": 2, "survey": 2}
     assert next(c for c in top.clusters if "6" in c.member_ids).role_counts == {}
-    assert (first.label, first.summary, first.label_source) == ("Generated", "Why.", "llm")
+    assert (first.label, first.summary, first.label_source) == (
+        f"Generated {first.member_ids[0]}",
+        None,
+        "llm",
+    )
+    assert first.long_label == f"Long name {first.member_ids[0]}" and first.keyword_label
     joint = next(e for e in response.edges if (e.citing, e.cited) == ("6", "5"))
     assert (joint.intent_label, joint.intent_confidence, joint.weight) == ("background", 0.75, 0.25)
     assert first.bridges[0].weight == 0.25

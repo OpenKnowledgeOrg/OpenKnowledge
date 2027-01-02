@@ -11,18 +11,19 @@ from dataclasses import dataclass
 from hashlib import sha256
 from heapq import heapify, heappop
 from math import inf, log
+from time import monotonic
 from typing import Annotated, Literal, Protocol, Self
 
-from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, StringConstraints, model_validator
 
 from openknowledge_contracts.api import CorpusId
-from openknowledge_contracts.graph import MAX_LABEL, MAX_SUMMARY, LabelSource
+from openknowledge_contracts.graph import MAX_LABEL, LabelSource
 from services.http import run_blocking
 
 logger = logging.getLogger("openknowledge.graph")
 
 EvidenceTier = Literal["public_metadata", "restricted_internal"]
-NamingPreset = Literal["compact", "descriptive", "detailed"]
+_FAILURE_TTL = 60.0
 
 _STOPWORDS = frozenset(
     """a about above after again against all also although am among an and any are as at be because
@@ -255,15 +256,10 @@ class _Frozen(BaseModel):
 class ClusterLabel(_Frozen):
     # Empty if the cluster has no keyphrase.
     label: Annotated[str, StringConstraints(strip_whitespace=True, max_length=MAX_LABEL)]
-    summary: (
-        Annotated[str, StringConstraints(strip_whitespace=True, max_length=MAX_SUMMARY)] | None
+    long_label: (
+        Annotated[str, StringConstraints(strip_whitespace=True, max_length=MAX_LABEL)] | None
     ) = None
     label_source: LabelSource
-
-    @field_validator("summary")
-    @classmethod
-    def drop_blank(cls, summary: str | None) -> str | None:
-        return summary or None
 
 
 class PaperEvidence(_Frozen):
@@ -387,6 +383,7 @@ class ClusterNamingInput(_Frozen):
 
     member_ids: tuple[CorpusId, ...]
     keyphrases: tuple[str, ...]
+    parent_id: int | None = None
     # Diverse representative titles (central, distinct, recent).
     titles: tuple[str, ...]
     evidence_tier: EvidenceTier = "public_metadata"
@@ -546,6 +543,7 @@ class CachedClusterNamer:
         self._concurrency = concurrency
         self._max_titles = max_titles
         self._max_calls = max_calls
+        self._retry_after: OrderedDict[str, float] = OrderedDict()
         # Shared concurrency limit for upstream provider calls across all graphs on this worker.
         self._provider_slots = asyncio.Semaphore(concurrency)
         # Coalesces concurrent misses for the same cache key: key -> (task, [waiter_count]).
@@ -581,15 +579,24 @@ class CachedClusterNamer:
     ) -> tuple[dict[int, NamedCluster], ...]:
         """Resolve labels for pre-extracted naming inputs (pure async I/O, no CPU blocking)."""
         labels: dict[str, ClusterLabel] = {}
+
+        def unchanged(depth: int, cluster: ClusterNamingInput) -> bool:
+            parent = cluster.parent_id
+            return (
+                depth > 0
+                and parent is not None
+                and cluster.member_ids == inputs[depth - 1][parent].member_ids
+            )
+
         effective_budget = self._budget if budget is None else min(self._budget, budget)
         if self._summarizer is not None and (allow_llm or use_cache) and effective_budget > 0:
             # Coarse layers first, in case the budget or the calls run out. One label serves a
             # cluster that a finer layer leaves whole, and a lone paper is not worth a model call.
             wanted = {
                 self._key(cluster, self._summarizer): cluster
-                for layer in inputs
+                for depth, layer in enumerate(inputs)
                 for cluster in layer.values()
-                if cluster.titles and len(cluster.member_ids) > 1
+                if cluster.titles and len(cluster.member_ids) > 1 and not unchanged(depth, cluster)
             }
             if wanted:
                 await self._resolve(
@@ -600,13 +607,24 @@ class CachedClusterNamer:
                     budget=effective_budget,
                 )
         named: list[dict[int, NamedCluster]] = []
-        for layer in inputs:
+        for depth, layer in enumerate(inputs):
             names: dict[int, NamedCluster] = {}
+            siblings: dict[int | None, set[str]] = {}
             for cluster_id, cluster in layer.items():
+                parent = cluster.parent_id
+                if parent is not None and unchanged(depth, cluster):
+                    names[cluster_id] = named[-1][parent]
+                    continue
                 label = labels.get(self._key(cluster, self._summarizer)) if labels else None
-                names[cluster_id] = NamedCluster(
-                    cluster.keyphrases, label or await self._instant.summarize(cluster)
-                )
+                if label:
+                    used = siblings.setdefault(parent, set())
+                    if parent is not None:
+                        used.update(_names(named[-1][parent].label))
+                    if used.intersection(_names(label)):
+                        label = None
+                resolved = label or await self._instant.summarize(cluster)
+                siblings.setdefault(parent, set()).update(_names(resolved))
+                names[cluster_id] = NamedCluster(cluster.keyphrases, resolved)
             named.append(names)
         return tuple(named)
 
@@ -687,6 +705,7 @@ class CachedClusterNamer:
                 layer_inputs[cid] = ClusterNamingInput(
                     member_ids=docs.member_ids,
                     keyphrases=phrases_by_id[cid],
+                    parent_id=docs.parent_id,
                     titles=titles,
                     evidence_tier=docs.evidence_tier,
                     year_range=docs.year_range,
@@ -731,7 +750,17 @@ class CachedClusterNamer:
                     # An earlier miss may have completed while this request was queued.
                     if cached := await self._cached(key):
                         return cached
-                    label = _usable(await summarizer.summarize(cluster))
+                    if self._retry_after.get(key, 0) > monotonic():
+                        return None
+                    try:
+                        label = _usable(await summarizer.summarize(cluster))
+                    except (Exception, asyncio.CancelledError):
+                        # Includes an in-progress request cancelled when its last waiter times out.
+                        self._retry_after[key] = monotonic() + _FAILURE_TTL
+                        self._retry_after.move_to_end(key)
+                        if len(self._retry_after) > 10_000:
+                            self._retry_after.popitem(last=False)
+                        raise
             except Exception as error:
                 _warn("summarizer", error)
                 return None
@@ -773,7 +802,12 @@ class CachedClusterNamer:
                 if not allow_generate:
                     return
                 # Only now is it known which clusters come first among those without a label.
-                missing = [key for key in wanted if key not in labels][: self._max_calls]
+                now = monotonic()
+                missing = [
+                    key
+                    for key in wanted
+                    if key not in labels and self._retry_after.get(key, 0) <= now
+                ][: self._max_calls]
                 async with asyncio.TaskGroup() as group:
                     for key in missing:
                         group.create_task(generate(key, wanted[key]))
@@ -789,12 +823,16 @@ class CachedClusterNamer:
             return None
 
 
+def _names(label: ClusterLabel) -> set[str]:
+    return {name.casefold() for name in (label.label, label.long_label) if name}
+
+
 def _usable(label: ClusterLabel) -> ClusterLabel:
     """Check what a model or a store returned, whatever its type says."""
     checked = ClusterLabel.model_validate(dict(label))
     if checked.label_source != "llm" or not checked.label:
         raise ValueError("no generated label")
-    if _MARKUP.search(checked.label) or (checked.summary and _MARKUP.search(checked.summary)):
+    if _MARKUP.search(checked.label) or (checked.long_label and _MARKUP.search(checked.long_label)):
         raise ValueError("markup is not allowed in generated labels")
     return checked
 

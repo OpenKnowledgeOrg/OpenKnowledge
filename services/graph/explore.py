@@ -53,6 +53,7 @@ from services.graph.naming import (
     ClusterNamingInput,
     NamedCluster,
     PaperEvidence,
+    instant_label,
 )
 from services.graph.scoring import (
     OKScorer,
@@ -1197,7 +1198,11 @@ def _summaries(
             representative_ids=tuple(cluster.members[:REPRESENTATIVES]),
             keyphrases=name.keyphrases,
             label=name.label.label,
-            summary=name.label.summary,
+            keyword_label=instant_label(name.keyphrases)
+            if name.label.label_source == "llm"
+            else None,
+            long_label=name.label.long_label,
+            summary=None,
             label_source=name.label.label_source,
             role_counts=None if archetypes is None else _roles(cluster.members, archetypes),
             bridges=bridges[cluster_id],

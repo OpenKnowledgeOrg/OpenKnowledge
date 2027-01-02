@@ -316,6 +316,9 @@ class ClusterSummary(_Response):
     keyphrases: tuple[str, ...]
     # Empty if labels were not requested or no member has a usable title.
     label: Annotated[str, Field(max_length=MAX_LABEL)]
+    # For generated labels, label is the short name. Older servers omit these alternatives.
+    keyword_label: Annotated[str, Field(max_length=MAX_LABEL)] | None = None
+    long_label: Annotated[str, Field(max_length=MAX_LABEL)] | None = None
     summary: Annotated[str, Field(max_length=MAX_SUMMARY)] | None
     label_source: LabelSource
     # Papers per tag, leaving out those the model was unsure about. Null without archetypes.

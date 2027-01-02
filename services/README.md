@@ -468,9 +468,10 @@ paper search first and use its top results as seeds.
   switching to `X-OK-Generate-Labels: cache` once that budget is spent (serving cached LLM labels
   without spending new model calls and falling back to c-TF-IDF on cache misses). `0` disables both
   generation and cache reads. `CachedClusterNamer` caps model calls at 20 per graph and shares one
-  provider concurrency limit across the worker. Optional provider settings on `ok-graph` are
-  `OK_NAMING_PROVIDER` (`none`, `vertex_gemini`, `openai_compat`), `OK_NAMING_PRESET` (`compact`
-  default), `OK_NAMING_VERTEX_PROJECT`, `OK_NAMING_VERTEX_REGION` (`eu` default; EU-only pairs
+  provider concurrency limit across the worker. One call supplies both short and long names.
+  The worker waits a minute before retrying a failed name. Optional provider settings are
+  `OK_NAMING_PROVIDER` (`none`, `vertex_gemini`, `openai_compat`), `OK_NAMING_VERTEX_PROJECT`,
+  `OK_NAMING_VERTEX_REGION` (`eu` default; EU-only pairs
   validated at startup), `OK_NAMING_MODEL`, `OK_NAMING_BASE_URL` (HTTPS or loopback `Origin`), and
   `OK_NAMING_API_KEY`.
 - **Naming privacy:** the graph worker uses titles, title-derived phrases, counts, year and citation
