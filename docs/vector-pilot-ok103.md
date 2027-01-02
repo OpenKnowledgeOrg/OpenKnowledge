@@ -1,8 +1,8 @@
-# Semantic Search & Vector Retrieval Plan (OK-103)
+# Semantic search and vector retrieval (OK-103)
 
-This document defines the execution plan, stop-gates, sizing math, and pilot harness for:
-1. **Workstream A:** Stage-2 Granite R2 rescoring over ClickHouse `paper_vectors` ($0 new VM).
-2. **Workstream B:** Cheaper/slower 32 GiB Qdrant vs. 64 GiB Qdrant vs. LanceDB `IVF_RQ` 5–10M pilot.
+Keep BM25 live. Treat the choice of serving engine separately from the evidence
+needed to change ranking. The January 2027 experiments used frozen paper data.
+No production vector generation was published.
 
 ## 1. Workstream A: Bounded Granite Stage-2 Rescoring
 
@@ -65,6 +65,22 @@ data (including human-verified topic judgments):
    and total p95 stays `<= 1200 ms`.
 4. Rankings are deterministic across repeated runs.
 
+### Ranking results on 2 January 2027
+
+Reranking failed the launch criteria. Of 60 queries, 30 sought known items and 30 were topics. Only 20 English and
+two German topics had grades. Adding citation neighbours improved judged English
+candidate recall from 43.9% to 59.5%. English nDCG@10 fell from .358 for BM25 to
+.277 for raw fusion with citations and .280 for centered fusion with citations.
+Known first hits fell from 15/30 to 13/30 and 11/30. Estimated total p95 rose from
+2.93 s to 4.48 and 4.51 s. These sum measured components per query and exclude
+service transport. CPU encoding alone took 40 ms p95.
+
+Ungraded English results increased from 113 to 152 of 200. Exact raw and centered
+retrieval shared 271/300 topic slots on the 10M sample. Judge the pooled candidates
+before choosing a transform. The in-sample unrelated p90 and related p95 were
+.861/.927 raw and .566/.767 centered for query–paper pairs, .729/.931 and
+.145/.782 for paper–paper pairs. Validate on new pairs before enabling semantic scoring.
+
 ### Building a frozen generation
 
 Apply ClickHouse migration 00059 before enabling the manual Prefect flows. Include
@@ -92,37 +108,126 @@ collection. The control VM cannot measure remote free space.
   indexing, probes retrieval and publishes the alias. Use `--take-snapshot` only with space
   for a full node-local copy. Restore a lost collection before reusing its receipts.
 
-## 2. Workstream B: Cheaper/Slower Qdrant vs. 64 GiB Qdrant vs. LanceDB `IVF_RQ`
+## 2. Serving choice and measurements
 
-### 242.16M x 768d sizing and `europe-west4` monthly cost
-Computed in `tests/vector_pilot/sizing.py` (730 h/mo on-demand GCP credits):
+### Why keep a separate service?
 
-Run `python -m tests.vector_pilot.runner` for the estimates. Compare pinned and
-evictable codes, including the persistent 500 GiB SSD on both E2 memory sizes.
-The sizing model excludes build time and query traffic. Measure recall, cache
-pressure and filtered latency before choosing a storage profile.
+[Qdrant](https://qdrant.tech/documentation/manage-data/collections/) gives search
+workers a common cache and one published collection behind an atomic alias.
+The service can scale independently of the API, but indexing on the same node
+competes with searches. It adds a network dependency and a VM to patch, monitor
+and recover. One node has no failover.
+Publication still needs space for a new generation or a separate builder.
 
-### 5–10M pilot protocol and host disk constraint
-- **Container memory caps (10M papers = 4.13% of 242.16M):**
-  - 32 GiB equivalent: `1.32 GiB` proportional (`~1.57 GiB` with 0.25 GiB fixed process overhead).
-  - 64 GiB equivalent: `2.64 GiB` proportional (`~2.89 GiB` with 0.25 GiB fixed process overhead).
-  - (For 5M papers: `0.66 GiB` / `~0.91 GiB` and `1.32 GiB` / `~1.57 GiB`.)
-- Use a temporary 8-vCPU Arm VM with local NVMe for the 10M pilot.
-- Measure each profile against the same sample.
-  1. `Recall@10` vs. exact brute-force search across 6 filter scenarios (`unfiltered`,
-     `has_abstract=true`, `year >= 2021`, `field`, `archetype`, combined ~2–5% selectivity).
-  2. Cold p50/p95 (after cache drop / restart) and warm p50/p95.
-  3. Peak cgroup RSS, disk footprint (index + merge peak), and read IOPS/bytes.
-  4. Container restart survival and shard snapshot backup/restore drill without OOM.
+[LanceDB Embedded](https://docs.lancedb.com/oss/v0-42-0/basics/lancedb-embedded)
+runs in the caller and can read the same versioned files from GCS across processes.
+Each process budgets its own cache and compute. A shared LanceDB reader service
+could also isolate resources and share a cache. We would own its admission,
+health checks and version management. We tested one reader process.
+Compare the cost of serving queries as well as storage.
 
-## 3. Pre-242M Ingestion Gate and Two-Phase Payload Plan
+### What changed between tests
 
-1. **Sole hard gate before Phase 1 242M build (Gate A — Ranking mode settled):** Workstream A
-   settles **raw vs. corpus-centered** Granite R2 vectors on real topic queries (and calibrates
-   `CosineReference` for `OK-Score`). Once settled, Phase 1 ingestion can proceed immediately.
-2. **Phase 1 payload schema (ready today):** Index the four payload fields already available across
-   the corpus: `year`, `has_abstract`, `citation_count`, `is_open_access`.
-3. **Phase 2 planned rebuild (non-blocking, ~$15–$50 one-shot):** When `fields` (OK-29) and
-   `archetypes` (Hub #198/#199) are finalized, run a clean one-shot rebuild + GCS snapshot
-   (e.g., on a temporary `c4a-highmem-64-lssd` build VM at ~$4.87/h for ~3–10 h) and swap onto the
-   serving VM.
+The 10M pilots scaled 32 and 64 GiB by 10M / 242,155,097, giving serving caps
+of 1.32 and 2.64 GiB. The three original searches used all papers, publication
+year ≥2021 and papers with abstracts. Recall means overlap with the exact ten
+nearest vectors. It does not measure relevance to a reader.
+
+- On 10M papers with local NVMe, 2-bit LanceDB at the smaller cap and 4-bit
+  LanceDB at the larger cap reached 95% recall@10 and stayed below 300 ms p95
+  for all three scenarios. Pinned 1.5-bit Qdrant at the larger cap averaged
+  92.8% recall at 31 ms pooled warm p95 with ef 320 and 16× rescoring. It met
+  the recall target with ef 1280 and 128× rescoring in our sweep. Its first
+  recent-paper pass took 339 ms p95. Pinned 1-bit ran out of memory counting
+  points at the smaller cap, including a retry with 256 MiB extra.
+- With 46,249 RAM-resident papers, four clients and 316 queries, Qdrant 4-bit
+  with pinned codes, float32 originals and 2× rescoring achieved 98.8% recall
+  and 5.3 ms p95. LanceDB 7-bit without refinement achieved 96.5% and 3.9 ms.
+  A separate local object-store trace
+  averaged 276 requests per query for 2-bit with 32× refinement and 1.25 for
+  7-bit without refinement. The trace used 40 unfiltered queries and a warm
+  index. It motivated the cloud test.
+
+### Real storage, 2 January 2027
+
+**Prefer Qdrant for the shared service.** The existing loader, publication checks
+and recovery path reduce integration work. Neither deployment should be sized
+from the small in-memory test. The pilot used Qdrant directly. The current loader
+defaults to float16 originals and pinned 1.5-bit binary codes without memory
+tiers. It supports TurboQuant up to 2 bits. Adopting the tested 4-bit profile
+requires changing the contract, settings and adapter, testing them and building
+a fresh generation. Do not apply the 4-bit disk estimates to float16 originals.
+
+On x86 in europe-west4 we reused the Arm NVMe pilot’s 10M raw Granite vectors
+from 123 frozen shards (seed 103). We added 30 held-out paper vectors to the
+60 existing text queries and a fourth filter for recent papers without abstracts
+(3.76% of rows). Each pass shuffled 360 requests. First pass after restart,
+one repeat and four concurrent clients used the same queries. Each reader
+had eight logical CPUs. Qdrant ran over localhost HTTP with its client outside
+the memory limit. LanceDB ran in process, on separate cores from the graph build.
+
+- Qdrant 1.21.0 used a dedicated 500 GiB zonal pd-ssd, four shards, cold HNSW
+  (M 16, ef_construct 100), cached 4-bit codes, turbo8 originals, ef 128 and
+  4× rescoring. Year, abstract presence and citation count were indexed before
+  graph construction. Open access, field and archetype were unavailable.
+- LanceDB 0.42.1 read from regional GCS Standard with 7-bit IVF_RQ, 4,096
+  partitions, no refinement and 160 probes unless specified. The 64 and
+  128 GiB equivalents used memory limits of 2.64 and 5.29 GiB and LanceDB
+  index caches of 1,664 and 4,096 MiB respectively.
+
+Each cell lists four scenarios in order — all papers, year ≥2021, with abstract,
+then year ≥2021 without an abstract. The target was ≥95% recall and <300 ms p95
+in every scenario. Latencies exclude query encoding and API transport.
+
+| Engine and RAM equivalent | Recall@10 (%) | Repeat p95 (ms) |
+|---|---|---|
+| Qdrant 64 GiB | 96.4 / 96.7 / 91.6 / 90.9 | 837 / 440 / 693 / 227 |
+| Qdrant 128 GiB | 96.4 / 96.7 / 91.6 / 90.9 | 4 / 11 / 4 / 17 |
+| LanceDB 64 GiB | 96.0 / 95.8 / 95.0 / 93.6 | 782 / 817 / 780 / 808 |
+| LanceDB 128 GiB | 96.0 / 95.8 / 95.0 / 93.6 | 606 / 648 / 584 / 638 |
+| LanceDB 64 GiB, 48 probes | 92.9 / 91.4 / 89.6 / 87.1 | 252 / 312 / 255 / 302 |
+
+No profile passed every scenario. At the 128 GiB equivalent Qdrant had 77 ms
+pooled p95 on the first pass and 27 ms with four clients repeating the queries.
+The repeats recorded no SSD reads. At 64 GiB those figures were 926 and 974 ms.
+A separate four-client first pass at 128 GiB with ef 320 and 16× rescoring
+raised recall to 98.1 / 98.3 / 94.9 / 94.9%, but pooled p95 reached 926 ms.
+Giving credit for ties at rank ten raised standard Qdrant recall from 93.9%
+to 94.8% overall. Filtered recall still fell short.
+
+### Cost and recovery
+
+- Qdrant occupied 16.8 GB settled and at least 26.6 GB during optimization.
+  Linear projection gives about 379 and 599 GiB at 242M. A 500 GiB disk could
+  serve the settled index but would lack room for the observed build peak or
+  a full local snapshot. Use a separate builder and verify restore capacity.
+  The earlier 10M NVMe snapshot restored the exact count and five ordered top
+  tens. The SSD experiment tested process restarts. Allow roughly one settled
+  index per staged snapshot, plus temporary restore space. The 10M optimizer
+  took 31 min 32 s on 8–16 vCPUs. The four-hour finalize timeout is unverified
+  at full scale. Set `OKP_VECTOR_WAIT_TIMEOUT_SECONDS` for the actual builder
+  and monitor progress before retrying.
+- LanceDB’s float32 table and indexes occupied 37.84 GB. That projects to
+  about 853 GiB, or $17/month at $0.02/GiB before compute and requests.
+  Cloud Monitoring counted 183 and 65 successful object reads per search at
+  the two cache sizes, including startup. At [Standard Class B rates](https://cloud.google.com/storage/pricing)
+  that adds about $73 or $26 per million searches at the observed rates.
+  The number and size of partitions read will change with corpus size.
+- Using the [64 GiB](https://vmprices.com/gcp/e2-highmem-8/) and
+  [128 GiB](https://vmprices.com/gcp/e2-highmem-16/) E2 list prices and
+  $0.187/GiB-month for pd-ssd gives roughly $393 or $683/month for Qdrant
+  with one external snapshot. Equivalent always-on reader compute and GCS
+  storage would cost around $309 or $599/month before requests. These are
+  estimates. The pilot ran on N2 hardware.
+
+## 3. Before a full build
+
+1. Settle raw versus centered ranking on comparable judgments. Validate cosine
+   references separately before enabling semantic scoring.
+2. Select a serving profile with enough memory, disk, recovery space and measured
+   headroom for traffic. Scaling the memory cap alone cannot predict the cost
+   of a larger graph or how many partitions a 242M search must probe.
+3. Start with year, abstract presence, citation count and open access. Adding
+   field and archetype later is acceptable. Plan a single rebuild with their
+   payload indexes created before HNSW construction, then verify and publish
+   the new generation.
