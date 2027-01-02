@@ -94,10 +94,16 @@ async def test_topic_window_and_fallback(monkeypatch: pytest.MonkeyPatch) -> Non
         hits: list[dict[str, Any]] = [
             {"_index": index, "fields": {"paper": [{"corpusid": i}]}} for i in ids
         ]
-        if _mode == "title" and "post_filter" in body:
-            match = body["post_filter"]["bool"]["should"]["match"]["title.exact"]
-            assert match["operator"] == "and" and match["query"] == "partial title"
-            hits[0]["matched_queries"] = [match["_name"]]
+        if "post_filter" in body:
+            q = body["query"]["bool"]["should"][0]["multi_match"]["query"]
+            title = {"query": q, "operator": "and", "_name": "title"}
+            assert body["post_filter"] == {
+                "bool": {"must": {"match_all": {}}, "should": {"match": {"title.exact": title}}}
+            }
+            if q == "partial title":
+                hits[0]["matched_queries"] = ["title"]
+            if q == "second title":
+                hits[1]["matched_queries"] = ["title"]
         start = body.get("from", 0)
         return {
             "timed_out": False,
@@ -176,8 +182,9 @@ async def test_topic_window_and_fallback(monkeypatch: pytest.MonkeyPatch) -> Non
             assert a["ranking"] == b["ranking"] == (await page("hot", 3))["ranking"]
             assert calls.count("hot") == 1
 
-            _mode = "title"
+            _mode = "normal"
             assert (await page("partial title", expected="keyword_title"))["data"] == first["data"]
+            await page("second title", expected="granite_rrf")
             _mode = "partial"
             await page("retry", expected="keyword_vectors_invalid")
             _mode = "normal"
@@ -219,6 +226,10 @@ async def test_topic_window_and_fallback(monkeypatch: pytest.MonkeyPatch) -> Non
                     warm.clear()
                 result = await page(_mode, expected=f"keyword_{reason}")
                 assert result["data"] == first["data"]
+                if _mode == "missing":
+                    _mode = "normal"
+                    now += 60
+                    await page("missing", expected="granite_rrf")
                 if _mode == "slow_encode":
                     await page("restarting", expected="keyword_warming")
                     warm.set()

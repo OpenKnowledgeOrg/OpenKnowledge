@@ -14,7 +14,8 @@ Enable with `OK_TOPIC_RERANK=true` on search only after setting `OK_ENCODER_URL`
 execution time, memory and concurrent reads there too.
 For local bearer auth, match search's `OK_ENCODER_TOKEN` to the encoder's `OK_SEARCH_TOKEN`.
 The private `X-OK-Search-Order` header and request log distinguish `granite_rrf` from
-keyword order, including warm-up and timeout fallbacks.
+keyword order, including warm-up and timeout fallbacks. `keyword_title` means the
+first keyword hit's title contains every query term, so the keyword order stays unchanged.
 
 Search starts one background warm-up at startup and after an encoder failure.
 Request-based CPU can pause that work between calls. While warming, searches
