@@ -91,7 +91,13 @@ async def test_topic_window_and_fallback(monkeypatch: pytest.MonkeyPatch) -> Non
                 ids.pop()
         else:
             assert filters == [{"term": {"isopenaccess": True}}]
-        hits = [{"_index": index, "fields": {"paper": [{"corpusid": i}]}} for i in ids]
+        hits: list[dict[str, Any]] = [
+            {"_index": index, "fields": {"paper": [{"corpusid": i}]}} for i in ids
+        ]
+        if _mode == "title" and "post_filter" in body:
+            match = body["post_filter"]["bool"]["should"]["match"]["title.exact"]
+            assert match["operator"] == "and" and match["query"] == "partial title"
+            hits[0]["matched_queries"] = [match["_name"]]
         start = body.get("from", 0)
         return {
             "timed_out": False,
@@ -167,6 +173,10 @@ async def test_topic_window_and_fallback(monkeypatch: pytest.MonkeyPatch) -> Non
             assert a["meta"]["total"] == 4 and a["meta"]["next_offset"] == 2
             assert a["ranking"] == b["ranking"] == (await page("hot", 3))["ranking"]
             assert calls.count("hot") == 1
+
+            _mode = "title"
+            assert (await page("partial title", expected="keyword_title"))["data"] == first["data"]
+            await page("partial title", 2, "keyword_cached")
 
             _mode = "parallel"
             pending = asyncio.create_task(page("race"))

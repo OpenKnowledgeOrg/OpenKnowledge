@@ -263,6 +263,11 @@ class Reranker:
                     "paper": {"script": {"source": "return ['corpusid': doc['corpusid'].value];"}}
                 },
             }
+            # Tag titles containing every query word without scoring them or fetching _source.
+            title: JsonValue = {"query": query.q, "operator": "and", "_name": "title"}
+            prefix["post_filter"] = {
+                "bool": {"must": {"match_all": {}}, "should": {"match": {"title.exact": title}}}
+            }
             reply = await send(prefix)
             snapshot = reply.check_window(size)
             ids = [str(hit.source.corpusid) for hit in reply.hits.hits]
@@ -278,7 +283,9 @@ class Reranker:
                 return cached, cached.ids + ids[WINDOW:], "granite_rrf"
             outcome = "keyword_small"
             proposed = Order(snapshot=snapshot, total=reply.hits.total)
-            if encoding and len(first) >= 2:
+            if first and "title" in reply.hits.hits[0].matched_queries:
+                outcome = "keyword_title"
+            elif encoding and len(first) >= 2:
                 proposed.ids, outcome = await self.order(first, encoding, deadline)
             order = self.remember(key, proposed)
             if order is not proposed:

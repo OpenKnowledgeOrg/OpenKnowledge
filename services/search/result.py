@@ -79,6 +79,7 @@ def _author_ids(ids: list[str | None] | None) -> list[str | None] | None:
 class Hit(BaseModel):
     index: str = Field(alias="_index", pattern=r"^[a-z0-9][a-z0-9_.-]{0,254}$")
     fields: Fields
+    matched_queries: list[str] = []
 
     @property
     def source(self) -> Source:
