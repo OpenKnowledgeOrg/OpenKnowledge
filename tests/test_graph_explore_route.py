@@ -734,7 +734,9 @@ async def test_clickhouse_loader_frontier_truncation_unicode_and_errors() -> Non
                 for n in (sorted(citers - visited)[:limit] + sorted(refs - visited)[:limit])
             ]
             if "FROM papers_slim" in query:
-                rows = [r for r in rows if r["neighbor"] in papers_slim][:1]
+                rows = [{"corpusid": r["neighbor"]} for r in rows if r["neighbor"] in papers_slim][
+                    :1
+                ]
         elif "FROM papers_slim" in query:
             ids = set(tables.get("ids", []))
             rows = [papers_slim[i] for i in sorted(ids) if i in papers_slim]
@@ -817,6 +819,12 @@ async def test_clickhouse_loader_frontier_truncation_unicode_and_errors() -> Non
         assert len(attached.citations) == 1
         assert attached.citations[0].citing == "5"
         assert attached.edges_truncated is True
+
+        # A long run of missing IDs must not trigger unbounded queries or skip to hop two.
+        edges_out.extend((1, cid, False) for cid in range(1000, 2000))
+        partial = await loader.load(GraphExploreRequest(seeds=("1",), direction="out", max_nodes=3))
+        assert [p.id for p in partial.papers] == ["1", "3"]
+        assert partial.nodes_truncated
 
     # Compressed ClickHouse response is refused before decompression.
     def gzip_handler(request: httpx.Request) -> httpx.Response:
@@ -950,6 +958,16 @@ def test_clickhouse_graph_sql_against_real_migrations(tmp_path: Path) -> None:
         rows = clickhouse_local(hop_sql, tmp_path / f"hop_{direction}", limit="10")
         assert sorted(r["neighbor"] for r in rows) == expected
 
+    probe = (
+        setup
+        + "CREATE TEMPORARY TABLE frontier (id UInt64); INSERT INTO frontier VALUES (1);"
+        + "CREATE TEMPORARY TABLE visited (id UInt64); INSERT INTO visited VALUES (1);"
+    )
+    probe_sql = f"{neighbors_sql('out', 'probe')} FORMAT JSONEachRow;\n"
+    assert clickhouse_local(probe + probe_sql, tmp_path / "live") == [{"corpusid": 3}]
+    missing = probe + "INSERT INTO visited VALUES (3);"
+    assert clickhouse_local(missing + probe_sql, tmp_path / "missing") == []
+
     # 4 links to both frontier papers. 3 beats 2 on peer links. Neither duplicates nor
     # links to peers alone (8) make a paper more eligible.
     ranking = (
@@ -963,10 +981,12 @@ def test_clickhouse_graph_sql_against_real_migrations(tmp_path: Path) -> None:
         CREATE TEMPORARY TABLE visited (id UInt64); INSERT INTO visited VALUES (1),(7),(99);
         CREATE TEMPORARY TABLE peers (id UInt64); INSERT INTO peers VALUES (2),(3),(4);
         """
-        + f"{neighbors_sql('both', 'rank')} FORMAT JSONEachRow;\n"
     )
-    ranked = clickhouse_local(ranking, tmp_path / "rank", limit="2")
-    assert [(r["neighbor"], r["is_reference"]) for r in ranked] == [(4, 0), (3, 1), (2, 0)]
+    directions = (("both", [4, 3]), ("out", [3]), ("in", [4]))
+    for direction, expected in directions:
+        sql = ranking + f"{neighbors_sql(direction, 'rank')} FORMAT JSONEachRow;\n"
+        ranked = clickhouse_local(sql, tmp_path / f"rank_{direction}", limit="1")
+        assert [r["neighbor"] for r in ranked] == expected
 
     # 3. Induced edges query (excludes self-loop 1->1, orders influential first)
     edges_sql = (
