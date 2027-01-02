@@ -723,17 +723,20 @@ async def test_clickhouse_loader_frontier_truncation_unicode_and_errors() -> Non
                 {"target": "citation_edges_out", "release": "2026-12-08"},
                 {"target": "citation_edges_in", "release": "2026-12-08"},
             ]
-        elif "WHERE corpusid IN (SELECT DISTINCT neighbor" in query:
-            frontier = set(tables.get("frontier", []))
-            visited = set(tables.get("visited", []))
-            nbrs: set[int] = set()
-            for citing, cited, _ in edges_out:
-                if "citation_edges_out" in query and citing in frontier:
-                    nbrs.add(cited)
-                if "citation_edges_in" in query and cited in frontier:
-                    nbrs.add(citing)
-            live = sorted(n for n in nbrs if n not in visited and n in papers_slim)
-            rows = [papers_slim[n] for n in live[:limit]]
+        elif "frontier" in tables:
+            frontier = set(tables["frontier"])
+            visited = set(tables["visited"])
+            refs = {b for a, b, _ in edges_out if a in frontier and "citing IN frontier" in query}
+            citers = {a for a, b, _ in edges_out if b in frontier and "cited IN frontier" in query}
+            # Both citers outrank the references, including the missing one.
+            rows = [
+                {"neighbor": n, "is_reference": n in refs}
+                for n in (sorted(citers - visited)[:limit] + sorted(refs - visited)[:limit])
+            ]
+            if "FROM papers_slim" in query:
+                rows = [{"corpusid": r["neighbor"]} for r in rows if r["neighbor"] in papers_slim][
+                    :1
+                ]
         elif "FROM papers_slim" in query:
             ids = set(tables.get("ids", []))
             rows = [papers_slim[i] for i in sorted(ids) if i in papers_slim]
@@ -800,6 +803,11 @@ async def test_clickhouse_loader_frontier_truncation_unicode_and_errors() -> Non
         assert sg3.citations == ()
         assert sg3.edges_truncated is True
 
+        # Even with a tombstone ahead of it, the live reference gets half the two slots.
+        cut = await loader.load(GraphExploreRequest(seeds=("1",), max_nodes=3))
+        assert [p.id for p in cut.papers] == ["1", "3", "5"]
+        assert cut.nodes_truncated
+
         # 4. attach() selects only retained candidates (node_room=1 -> keeps 5, drops 6) before
         #    loading edges, and reports edges_truncated accurately when edge_room=1 vs 2 edges.
         req4 = GraphExploreRequest(seeds=("1",), k=1, direction="out", max_nodes=3, max_edges=2)
@@ -811,6 +819,12 @@ async def test_clickhouse_loader_frontier_truncation_unicode_and_errors() -> Non
         assert len(attached.citations) == 1
         assert attached.citations[0].citing == "5"
         assert attached.edges_truncated is True
+
+        # A long run of missing IDs must not trigger unbounded queries or skip to hop two.
+        edges_out.extend((1, cid, False) for cid in range(1000, 2000))
+        partial = await loader.load(GraphExploreRequest(seeds=("1",), direction="out", max_nodes=3))
+        assert [p.id for p in partial.papers] == ["1", "3"]
+        assert partial.nodes_truncated
 
     # Compressed ClickHouse response is refused before decompression.
     def gzip_handler(request: httpx.Request) -> httpx.Response:
@@ -928,10 +942,10 @@ def test_clickhouse_graph_sql_against_real_migrations(tmp_path: Path) -> None:
     assert [r["corpusid"] for r in meta_rows] == [1, 2]
     assert meta_rows[0]["title"] == "Seed paper"
 
-    # 2. Neighbors query excludes missing/tombstoned paper 99 and returns live papers_slim rows.
+    # The sample includes raw IDs. Only the subsequent metadata lookup can admit a paper.
     directions: tuple[tuple[Direction, list[int]], ...] = (
-        ("both", [2, 3, 4]),
-        ("out", [3]),
+        ("both", [2, 3, 4, 99]),
+        ("out", [3, 99]),
         ("in", [2, 4]),
     )
     for direction, expected in directions:
@@ -942,7 +956,37 @@ def test_clickhouse_graph_sql_against_real_migrations(tmp_path: Path) -> None:
             + f"{neighbors_sql(direction)} FORMAT JSONEachRow;\n"
         )
         rows = clickhouse_local(hop_sql, tmp_path / f"hop_{direction}", limit="10")
-        assert [r["corpusid"] for r in rows] == expected
+        assert sorted(r["neighbor"] for r in rows) == expected
+
+    probe = (
+        setup
+        + "CREATE TEMPORARY TABLE frontier (id UInt64); INSERT INTO frontier VALUES (1);"
+        + "CREATE TEMPORARY TABLE visited (id UInt64); INSERT INTO visited VALUES (1);"
+    )
+    probe_sql = f"{neighbors_sql('out', 'probe')} FORMAT JSONEachRow;\n"
+    assert clickhouse_local(probe + probe_sql, tmp_path / "live") == [{"corpusid": 3}]
+    missing = probe + "INSERT INTO visited VALUES (3);"
+    assert clickhouse_local(missing + probe_sql, tmp_path / "missing") == []
+
+    # 4 links to both frontier papers. 3 beats 2 on peer links. Neither duplicates nor
+    # links to peers alone (8) make a paper more eligible.
+    ranking = (
+        setup
+        + """
+        INSERT INTO citation_edges_out (citing, cited, isinfluential, intents)
+        VALUES (2,1,0,0),(3,2,0,0),(3,4,0,0),(3,8,0,0),(4,7,0,0);
+        INSERT INTO citation_edges_in (citing, cited, isinfluential, intents)
+        VALUES (2,1,0,0),(3,2,0,0),(3,4,0,0),(3,8,0,0),(4,7,0,0);
+        CREATE TEMPORARY TABLE frontier (id UInt64); INSERT INTO frontier VALUES (1),(7);
+        CREATE TEMPORARY TABLE visited (id UInt64); INSERT INTO visited VALUES (1),(7),(99);
+        CREATE TEMPORARY TABLE peers (id UInt64); INSERT INTO peers VALUES (2),(3),(4);
+        """
+    )
+    directions = (("both", [4, 3]), ("out", [3]), ("in", [4]))
+    for direction, expected in directions:
+        sql = ranking + f"{neighbors_sql(direction, 'rank')} FORMAT JSONEachRow;\n"
+        ranked = clickhouse_local(sql, tmp_path / f"rank_{direction}", limit="1")
+        assert [r["neighbor"] for r in ranked] == expected
 
     # 3. Induced edges query (excludes self-loop 1->1, orders influential first)
     edges_sql = (

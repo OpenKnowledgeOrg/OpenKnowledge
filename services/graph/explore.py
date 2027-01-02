@@ -184,9 +184,10 @@ class SubgraphLoader(Protocol):
     async def load(self, request: GraphExploreRequest) -> Subgraph:
         """Expand the seeds within the request's hop, node and edge limits.
 
-        Mark the result as truncated if the node or edge limit left something out. A hop that does
-        not fit keeps the papers with the lowest IDs, as ``frontier_selection`` states. With
-        duplicate groups, every paper is the one that represents its group.
+        Mark the result as truncated if the node or edge limit left something out. For a hop
+        that does not fit, give references first claim on half the room. Rank by links to the
+        frontier, then links among neighbors. With duplicate groups, every paper is the one that
+        represents its group.
         """
         ...
 

@@ -26,8 +26,9 @@ from openknowledge_contracts.api import CorpusId
 from openknowledge_contracts.datasets import ReleaseId
 
 Direction = Literal["out", "in", "both"]
-# Which papers a hop keeps when max_nodes cuts it: those with the lowest IDs. A ranking can join
-# once the traversal supports it.
+# The name is historical and no longer means lowest IDs. References have first claim on
+# half a truncated hop. Rank by links to the frontier, then to a stable sample of neighbors,
+# breaking ties by corpus ID hash and ID.
 FrontierSelection = Literal["corpusid"]
 # The listings that share a node: those of one version of a paper, or of all versions of a work.
 DuplicateLayer = Literal["version", "work"]

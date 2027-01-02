@@ -1,6 +1,7 @@
 """Private graph worker: Cloud Tasks main-path dispatch and interactive graph exploration."""
 
 import asyncio
+import logging
 import subprocess
 import sys
 from collections.abc import AsyncGenerator
@@ -47,6 +48,8 @@ from services.http import (
 )
 from services.service_auth import GOOGLE_KEYS, require_google_caller
 from services.signing import SigningKeys
+
+logger = logging.getLogger("openknowledge.graph")
 
 DEADLINE = 10.0
 # Fits ClickHouse loading, optional stages (up to 8 s) and optional LLM naming (up to 5 s).
@@ -402,6 +405,8 @@ def create_app(
         except TimeoutError:
             raise Problem(504, "upstream_timeout") from None
         except ClickHouseError as error:
+            if error.code and error.code.isdecimal():
+                logger.warning("ClickHouse error code %s", error.code)
             if error.status == 504:
                 raise Problem(504, "upstream_timeout") from None
             raise Problem(503, "upstream_unavailable") from None
