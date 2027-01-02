@@ -76,6 +76,13 @@ def test_a_pair_replaces_its_words_but_not_a_more_frequent_one() -> None:
     assert found[0] == ("genomes", "fungi", "yeast")
 
 
+def test_contractions_end_phrases_but_names_keep_their_apostrophes() -> None:
+    text = "O'Reilly I'm we're don't can't let's they've I'll he'd Parkinson's"
+    found = extract_ctfidf_keyphrases({0: [text], 1: [text.replace("'", "’")]})
+    assert set(found[0]) == {"O'Reilly", "parkinson's"}
+    assert set(found[1]) == {"O’Reilly", "parkinson’s"}
+
+
 def test_order_does_not_matter_and_unusable_text_gets_no_phrase() -> None:
     shuffled = {key: TOPICS[key][::-1] for key in reversed(TOPICS)}
     assert extract_ctfidf_keyphrases(shuffled) == extract_ctfidf_keyphrases(TOPICS)

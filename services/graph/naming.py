@@ -62,7 +62,7 @@ type _Run = list[tuple[str, str]]
 
 def _fold(word: str) -> str:
     """Give the singular and plural of a regular noun one key. Keys are never shown."""
-    word = word.lower().replace("’", "'").removesuffix("'s")
+    word = word.removesuffix("'s")
     if len(word) > 4 and word.endswith("ies"):
         return word[:-3] + "y"
     if len(word) > 4 and word.endswith(("sses", "ches", "shes", "xes")):
@@ -79,9 +79,12 @@ def _content(match: str) -> tuple[str, str, bool] | None:
     cut = bool(word) and suffix.lower() == "based"
     if not cut:
         word = match
-    key = _fold(word)
+    lower = word.lower().replace("’", "'")
+    key = _fold(lower)
     if (
-        word.lower() in _STOPWORDS
+        lower in _STOPWORDS
+        or lower == "let's"
+        or lower.endswith(("n't", "'m", "'re", "'ve", "'ll", "'d"))
         # Such as "it's".
         or key in _STOPWORDS
         or key in _BOILERPLATE
