@@ -314,7 +314,7 @@ jobs:
             echo "An embedding run's first \`okp embeddings embed\` takes \`--image-digest ${DIGEST}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # Every run on main publishes ok-app, ok-search and ok-graph, so a run replaced in the queue only
+  # Every run on main publishes all service images, so a run replaced in the queue only
   # skips the images of its own commit. Pull requests build and check them in alpha.yml.
   publish-services:
     if: github.event_name == 'push' && github.repository == 'OpenKnowledgeOrg/OpenKnowledge'
@@ -323,7 +323,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [app, search, graph]
+        target: [app, search, graph, encoder]
     env:
       TARGET: ${{ matrix.target }}
       SERVICE_IMAGE: europe-west4-docker.pkg.dev/openknowledge-508216/openknowledge/ok-${{ matrix.target }}:${{ github.sha }}
@@ -334,12 +334,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build service image
-        run: >-
-          docker build -f services/alpha.Dockerfile --target "$TARGET" --platform linux/amd64
-          --provenance=false --sbom=false -t "$SERVICE_IMAGE" .
-      - name: Check isolated startup, access defaults
-        run: .github/check-service-image.sh "$TARGET" "$SERVICE_IMAGE"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: matrix.target == 'encoder'
       - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         id: auth
         with:
@@ -353,6 +349,18 @@ jobs:
         run: >-
           printf '%s' "$ACCESS_TOKEN" |
           docker login --username oauth2accesstoken --password-stdin europe-west4-docker.pkg.dev
+      - name: Build service image
+        run: |
+          args=(-f services/alpha.Dockerfile --target "$TARGET")
+          if [[ "$TARGET" == encoder ]]; then
+            cache="${SERVICE_IMAGE%:*}:buildcache"
+            args=(-f services/encoder/Dockerfile
+                  --cache-from "type=registry,ref=$cache"
+                  --cache-to "type=registry,ref=$cache,mode=max,image-manifest=true,oci-mediatypes=true")
+          fi
+          docker buildx build --load "${args[@]}" --platform linux/amd64 --provenance=false --sbom=false -t "$SERVICE_IMAGE" .
+      - name: Check isolated startup, access defaults
+        run: .github/check-service-image.sh "$TARGET" "$SERVICE_IMAGE"
       # Pushes the image that was just checked, without a second build.
       - name: Push and write the digest to the summary
         run: |

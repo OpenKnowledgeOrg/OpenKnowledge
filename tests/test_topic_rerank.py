@@ -91,7 +91,19 @@ async def test_topic_window_and_fallback(monkeypatch: pytest.MonkeyPatch) -> Non
                 ids.pop()
         else:
             assert filters == [{"term": {"isopenaccess": True}}]
-        hits = [{"_index": index, "fields": {"paper": [{"corpusid": i}]}} for i in ids]
+        hits: list[dict[str, Any]] = [
+            {"_index": index, "fields": {"paper": [{"corpusid": i}]}} for i in ids
+        ]
+        if "post_filter" in body:
+            q = body["query"]["bool"]["should"][0]["multi_match"]["query"]
+            title = {"query": q, "operator": "and", "_name": "title"}
+            assert body["post_filter"] == {
+                "bool": {"must": {"match_all": {}}, "should": {"match": {"title.exact": title}}}
+            }
+            if q == "partial title":
+                hits[0]["matched_queries"] = ["title"]
+            if q == "second title":
+                hits[1]["matched_queries"] = ["title"]
         start = body.get("from", 0)
         return {
             "timed_out": False,
@@ -149,6 +161,8 @@ async def test_topic_window_and_fallback(monkeypatch: pytest.MonkeyPatch) -> Non
                             return
                 pytest.fail("encoder did not recover")
 
+            now = rerank.monotonic()
+            monkeypatch.setattr(rerank, "monotonic", lambda: now)
             first, _ = await asyncio.gather(page("cold"), page("cold"))
             assert calls == ["warmup"]
             warm.set()
@@ -168,6 +182,20 @@ async def test_topic_window_and_fallback(monkeypatch: pytest.MonkeyPatch) -> Non
             assert a["ranking"] == b["ranking"] == (await page("hot", 3))["ranking"]
             assert calls.count("hot") == 1
 
+            _mode = "normal"
+            assert (await page("partial title", expected="keyword_title"))["data"] == first["data"]
+            await page("second title", expected="granite_rrf")
+            _mode = "partial"
+            await page("retry", expected="keyword_vectors_invalid")
+            _mode = "normal"
+            now += 59
+            for q in ("cold", "retry"):
+                await page(q, 2, "keyword_cached")
+            now += 1
+            for q in ("cold", "retry"):
+                await page(q, expected="granite_rrf")
+            await page("partial title", 2, "keyword_cached")
+
             _mode = "parallel"
             pending = asyncio.create_task(page("race"))
             await asyncio.wait_for(blocked.wait(), 2)
@@ -176,8 +204,6 @@ async def test_topic_window_and_fallback(monkeypatch: pytest.MonkeyPatch) -> Non
             assert await pending == winner
 
             _mode = "normal"
-            now = rerank.monotonic()
-            monkeypatch.setattr(rerank, "monotonic", lambda: now)
             await page("renew")
             now += 14 * 60
             await page("renew", 2)
@@ -200,6 +226,10 @@ async def test_topic_window_and_fallback(monkeypatch: pytest.MonkeyPatch) -> Non
                     warm.clear()
                 result = await page(_mode, expected=f"keyword_{reason}")
                 assert result["data"] == first["data"]
+                if _mode == "missing":
+                    _mode = "normal"
+                    now += 60
+                    await page("missing", expected="granite_rrf")
                 if _mode == "slow_encode":
                     await page("restarting", expected="keyword_warming")
                     warm.set()

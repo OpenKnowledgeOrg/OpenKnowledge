@@ -14,11 +14,13 @@ Enable with `OK_TOPIC_RERANK=true` on search only after setting `OK_ENCODER_URL`
 execution time, memory and concurrent reads there too.
 For local bearer auth, match search's `OK_ENCODER_TOKEN` to the encoder's `OK_SEARCH_TOKEN`.
 The private `X-OK-Search-Order` header and request log distinguish `granite_rrf` from
-keyword order, including warm-up and timeout fallbacks.
+keyword order, including warm-up and timeout fallbacks. `keyword_title` means the
+first keyword hit's title contains every query term, so the keyword order stays unchanged.
 
 Search starts one background warm-up at startup and after an encoder failure.
 Request-based CPU can pause that work between calls. While warming, searches
 keep keyword order. The next topic retries a failed or stalled warm-up after at
-most 60 seconds. One search process remembers up to 256 page orders. Each
-page refreshes the 15-minute timeout. Restarts, eviction or multiple instances
-can change the order between pages.
+most 60 seconds. One search process remembers up to 256 page orders. Keyword
+fallbacks during warm-up or failures expire after 60 seconds even if the query
+stays popular. Other orders expire 15 minutes after the last page. Expiry,
+restarts, eviction or multiple instances can change the order between pages.
