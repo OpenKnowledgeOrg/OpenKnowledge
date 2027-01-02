@@ -76,6 +76,13 @@ def test_a_pair_replaces_its_words_but_not_a_more_frequent_one() -> None:
     assert found[0] == ("genomes", "fungi", "yeast")
 
 
+def test_contractions_end_phrases_but_names_keep_their_apostrophes() -> None:
+    text = "O'Reilly I'm we're don't can't let's they've I'll he'd Parkinson's"
+    found = extract_ctfidf_keyphrases({0: [text], 1: [text.replace("'", "’")]})
+    assert set(found[0]) == {"O'Reilly", "parkinson's"}
+    assert set(found[1]) == {"O’Reilly", "parkinson’s"}
+
+
 def test_order_does_not_matter_and_unusable_text_gets_no_phrase() -> None:
     shuffled = {key: TOPICS[key][::-1] for key in reversed(TOPICS)}
     assert extract_ctfidf_keyphrases(shuffled) == extract_ctfidf_keyphrases(TOPICS)
@@ -118,7 +125,9 @@ class Summarizer:
 
 async def generated(cluster: ClusterNamingInput) -> ClusterLabel:
     return ClusterLabel(
-        label=f"About {cluster.keyphrases[0]}", summary="One line.", label_source="llm"
+        label=f"About {cluster.keyphrases[0]}",
+        long_label="Long name for " + cluster.keyphrases[0],
+        label_source="llm",
     )
 
 
@@ -133,13 +142,16 @@ async def test_generated_labels_are_opt_in_and_cached_by_content() -> None:
     namer = CachedClusterNamer(summarizer, cache)
     (instant,) = await namer.name([LAYER])
     assert not summarizer.seen
-    assert instant[1].label.label_source == "ctfidf" and instant[1].label.summary is None
+    assert instant[1].label.label_source == "ctfidf" and instant[1].label.long_label is None
     # Both layers hold the same clusters, so each needs only one label.
-    first = await namer.name([LAYER, LAYER], allow_llm=True)
+    unchanged = {i: docs.model_copy(update={"parent_id": i}) for i, docs in LAYER.items()}
+    first = await namer.name([LAYER, unchanged], allow_llm=True)
     assert len(summarizer.seen) == 3
     assert first[0] == first[1]
     assert first[0][1].label == ClusterLabel(
-        label="About citation intent", summary="One line.", label_source="llm"
+        label="About citation intent",
+        long_label="Long name for citation intent",
+        label_source="llm",
     )
     assert first[0][1].keyphrases == instant[1].keyphrases
     # Another process with the same cache, and members in another order.
@@ -154,6 +166,68 @@ async def test_generated_labels_are_opt_in_and_cached_by_content() -> None:
     summarizer.model_id = "newer-model"
     await namer.name([LAYER], allow_llm=True)
     assert len(summarizer.seen) == 9
+
+
+async def test_children_cannot_reuse_parent_or_sibling_names_even_from_cache() -> None:
+    async def reply(cluster: ClusterNamingInput) -> ClusterLabel:
+        short, long = {
+            "1": ("Parent", "Parent topic"),
+            "2": ("PARENT", "Distinct long name"),
+            "4": ("Child", "First child topic"),
+            "6": ("Another", "First Child Topic"),
+        }[cluster.member_ids[0]]
+        return ClusterLabel(label=short, long_label=long, label_source="llm")
+
+    provider = Summarizer(reply)
+    namer = CachedClusterNamer(provider)
+    parent = ClusterDocuments(member_ids=tuple("1234567"), titles=("Citation analysis",))
+    children = {
+        i: ClusterDocuments(
+            member_ids=(str(i), str(i + 1)), parent_id=0, titles=("Citation networks",)
+        )
+        for i in (2, 4, 6)
+    }
+    for generate in (True, False):
+        top, fine = await namer.name([{0: parent}, children], allow_llm=generate)
+        assert top[0].label.label == "Parent"
+        assert [x.label.label_source for x in fine.values()] == ["ctfidf", "llm", "ctfidf"]
+    assert len(provider.seen) == 4
+
+
+async def test_fallback_collisions_expire_only_where_the_pair_conflicts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def reply(cluster: ClusterNamingInput) -> ClusterLabel:
+        return ClusterLabel(
+            label="Graph Neural Networks" if len(provider.seen) <= 2 else "Message Passing",
+            label_source="llm",
+        )
+
+    now = 100.0
+    monkeypatch.setattr("services.graph.naming.monotonic", lambda: now)
+    provider = Summarizer(reply)
+    namer = CachedClusterNamer(provider)
+
+    def topic(ids: str, text: str, parent: int | None = None) -> ClusterNamingInput:
+        return ClusterNamingInput(
+            member_ids=tuple(ids), titles=(text,), keyphrases=(text,), parent_id=parent
+        )
+
+    parent = {0: topic("123", "networks")}
+    children = {0: topic("12", "graphs", 0), 1: topic("3", "graph neural networks", 0)}
+    for generate in (True, False, True):
+        top, fine = await namer.name_prepared([parent, children], allow_llm=generate)
+        assert top[0].label.label == "Networks"
+        assert [x.label.label for x in fine.values()] == ["Graphs", "Graph Neural Networks"]
+    assert len(provider.seen) == 2
+
+    now += 61.0
+    # Same evidence without the conflicting child is still a valid cache hit.
+    (solo,) = await namer.name_prepared([parent], allow_llm=True)
+    assert solo[0].label.label == "Graph Neural Networks" and len(provider.seen) == 2
+    top, fine = await namer.name_prepared([parent, children], allow_llm=True)
+    assert len(provider.seen) == 4 and top[0].label.label == "Message Passing"
+    assert fine[0].label.label == "Graphs"
 
 
 async def test_a_null_summarizer_only_gives_instant_labels() -> None:
@@ -244,7 +318,9 @@ async def test_a_full_cache_drops_the_least_recently_used_label() -> None:
     assert await cache.get("b") is None and await cache.get("a") == label
 
 
-async def test_a_failed_or_late_label_falls_back_alone(caplog: pytest.LogCaptureFixture) -> None:
+async def test_a_failed_or_late_label_falls_back_alone(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
     async def reply(cluster: ClusterNamingInput) -> ClusterLabel:
         if "citation intent" in cluster.keyphrases:
             raise RuntimeError("secret upstream body")
@@ -253,17 +329,20 @@ async def test_a_failed_or_late_label_falls_back_alone(caplog: pytest.LogCapture
         return await generated(cluster)
 
     cache = InMemoryLabelCache()
-    namer = CachedClusterNamer(Summarizer(reply), cache, budget=0.2)
+    provider = Summarizer(reply)
+    namer = CachedClusterNamer(provider, cache, budget=0.2)
     async with asyncio.timeout(5):
         (named,) = await namer.name([LAYER], allow_llm=True)
     assert [named[key].label.label_source for key in (0, 1, 2)] == ["llm", "ctfidf", "ctfidf"]
     assert named[1].label.label == instant_label(named[1].keyphrases)
     assert "RuntimeError" in caplog.text and "TimeoutError" in caplog.text
     assert "secret" not in caplog.text
-    # The failures were not cached, so the next graph tries them again.
-    retry = Summarizer(generated)
-    (named,) = await CachedClusterNamer(retry, cache).name([LAYER], allow_llm=True)
-    assert len(retry.seen) == 2
+    provider.reply = generated
+    assert (await namer.name([LAYER], allow_llm=True))[0] == named
+    assert len(provider.seen) == 3
+    monkeypatch.setattr("services.graph.naming.monotonic", lambda: float("inf"))
+    (named,) = await namer.name([LAYER], allow_llm=True)
+    assert len(provider.seen) == 5
     assert {name.label.label_source for name in named.values()} == {"llm"}
 
 
@@ -285,14 +364,14 @@ def test_limits_that_allow_no_label_are_refused(limits: dict[str, Any]) -> None:
 
 async def test_a_generated_label_is_stored_without_outer_spaces() -> None:
     async def padded(cluster: ClusterNamingInput) -> ClusterLabel:
-        return ClusterLabel(label="  Citation intent\n", summary=" \n", label_source="llm")
+        return ClusterLabel(label="  Citation intent\n", label_source="llm")
 
     cache = InMemoryLabelCache()
     for summarizer in (Summarizer(padded), Summarizer(generated)):
         # The second summarizer is not asked, so its label comes from the cache.
         namer = CachedClusterNamer(summarizer, cache)
         (named,) = await namer.name([{1: LAYER[1]}], allow_llm=True)
-        assert (named[1].label.label, named[1].label.summary) == ("Citation intent", None)
+        assert (named[1].label.label, named[1].label.long_label) == ("Citation intent", None)
     assert not summarizer.seen
 
 
@@ -304,9 +383,9 @@ async def test_a_generated_label_is_stored_without_outer_spaces() -> None:
         {"label": "Citation intent"},
         {"label": "  ", "label_source": "llm"},
         {"label": "x" * 201, "label_source": "llm"},
-        {"label": "Citation intent", "summary": "x" * 1001, "label_source": "llm"},
-        ClusterLabel.model_construct(label="x" * 201, summary=None, label_source="llm"),
-        ClusterLabel.model_construct(label=None, summary=None, label_source="llm"),
+        {"label": "Citation intent", "long_label": "x" * 201, "label_source": "llm"},
+        ClusterLabel.model_construct(label="x" * 201, long_label=None, label_source="llm"),
+        ClusterLabel.model_construct(label=None, long_label=None, label_source="llm"),
     ],
 )
 async def test_unusable_output_falls_back_to_keyphrases(output: object) -> None:
@@ -364,7 +443,7 @@ async def test_a_broken_cache_does_not_matter() -> None:
     assert {name.label.label_source for name in named.values()} == {"llm"}
 
 
-async def test_cancelling_the_request_cancels_generation() -> None:
+async def test_cancelling_the_request_stops_generation_without_delaying_retry() -> None:
     started, stopped = asyncio.Event(), asyncio.Event()
 
     async def hang(cluster: ClusterNamingInput) -> ClusterLabel:
@@ -375,10 +454,15 @@ async def test_cancelling_the_request_cancels_generation() -> None:
             stopped.set()
         raise AssertionError
 
-    task = asyncio.create_task(CachedClusterNamer(Summarizer(hang)).name([LAYER], allow_llm=True))
+    provider = Summarizer(hang)
+    namer = CachedClusterNamer(provider)
+    task = asyncio.create_task(namer.name([LAYER], allow_llm=True))
     async with asyncio.timeout(5):
         await started.wait()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
     assert stopped.is_set()
+    provider.reply = generated
+    (retry,) = await namer.name([LAYER], allow_llm=True)
+    assert all(item.label.label_source == "llm" for item in retry.values())

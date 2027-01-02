@@ -6,23 +6,24 @@ import json
 import logging
 import re
 from collections import Counter, OrderedDict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 from heapq import heapify, heappop
 from math import inf, log
+from time import monotonic
 from typing import Annotated, Literal, Protocol, Self
 
-from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, StringConstraints, model_validator
 
 from openknowledge_contracts.api import CorpusId
-from openknowledge_contracts.graph import MAX_LABEL, MAX_SUMMARY, LabelSource
+from openknowledge_contracts.graph import MAX_LABEL, LabelSource
 from services.http import run_blocking
 
 logger = logging.getLogger("openknowledge.graph")
 
 EvidenceTier = Literal["public_metadata", "restricted_internal"]
-NamingPreset = Literal["compact", "descriptive", "detailed"]
+_FAILURE_TTL = 60.0
 
 _STOPWORDS = frozenset(
     """a about above after again against all also although am among an and any are as at be because
@@ -61,7 +62,7 @@ type _Run = list[tuple[str, str]]
 
 def _fold(word: str) -> str:
     """Give the singular and plural of a regular noun one key. Keys are never shown."""
-    word = word.lower().replace("’", "'").removesuffix("'s")
+    word = word.removesuffix("'s")
     if len(word) > 4 and word.endswith("ies"):
         return word[:-3] + "y"
     if len(word) > 4 and word.endswith(("sses", "ches", "shes", "xes")):
@@ -78,9 +79,12 @@ def _content(match: str) -> tuple[str, str, bool] | None:
     cut = bool(word) and suffix.lower() == "based"
     if not cut:
         word = match
-    key = _fold(word)
+    lower = word.lower().replace("’", "'")
+    key = _fold(lower)
     if (
-        word.lower() in _STOPWORDS
+        lower in _STOPWORDS
+        or lower == "let's"
+        or lower.endswith(("n't", "'m", "'re", "'ve", "'ll", "'d"))
         # Such as "it's".
         or key in _STOPWORDS
         or key in _BOILERPLATE
@@ -255,15 +259,10 @@ class _Frozen(BaseModel):
 class ClusterLabel(_Frozen):
     # Empty if the cluster has no keyphrase.
     label: Annotated[str, StringConstraints(strip_whitespace=True, max_length=MAX_LABEL)]
-    summary: (
-        Annotated[str, StringConstraints(strip_whitespace=True, max_length=MAX_SUMMARY)] | None
+    long_label: (
+        Annotated[str, StringConstraints(strip_whitespace=True, max_length=MAX_LABEL)] | None
     ) = None
     label_source: LabelSource
-
-    @field_validator("summary")
-    @classmethod
-    def drop_blank(cls, summary: str | None) -> str | None:
-        return summary or None
 
 
 class PaperEvidence(_Frozen):
@@ -387,12 +386,14 @@ class ClusterNamingInput(_Frozen):
 
     member_ids: tuple[CorpusId, ...]
     keyphrases: tuple[str, ...]
+    parent_id: int | None = None
     # Diverse representative titles (central, distinct, recent).
     titles: tuple[str, ...]
     evidence_tier: EvidenceTier = "public_metadata"
     year_range: tuple[int, int] | None = None
     citation_spread: tuple[int, int] | None = None
     archetype_counts: tuple[tuple[str, int], ...] = ()
+    parent_topic: str | None = None
     sibling_keyphrases: tuple[str, ...] = ()
     child_keyphrases: tuple[str, ...] = ()
     # Restricted / internal-only fields (never populated on public_metadata tier).
@@ -490,9 +491,8 @@ class NullClusterSummarizer:
         return ClusterLabel(label=instant_label(cluster_input.keyphrases), label_source="ctfidf")
 
 
-# Part of every cache key. Raised to 3 for diverse representatives, evidence tiers, and
-# hierarchy/metadata contrast context.
-_INPUT_VERSION = 3
+# Invalidate previous names when prompt evidence or validation changes.
+_INPUT_VERSION = 4
 
 
 def label_cache_key(cluster_input: ClusterNamingInput, prompt_version: str) -> str:
@@ -507,12 +507,19 @@ def label_cache_key(cluster_input: ClusterNamingInput, prompt_version: str) -> s
         cluster_input.year_range,
         cluster_input.citation_spread,
         cluster_input.archetype_counts,
+        cluster_input.parent_topic,
         cluster_input.sibling_keyphrases,
         cluster_input.child_keyphrases,
         cluster_input.abstract_excerpts,
         cluster_input.intent_counts,
     ]
     return sha256(json.dumps(content).encode()).hexdigest()
+
+
+@dataclass(slots=True)
+class _Waiters:
+    count: int = 0
+    generating: bool = False
 
 
 class CachedClusterNamer:
@@ -546,10 +553,10 @@ class CachedClusterNamer:
         self._concurrency = concurrency
         self._max_titles = max_titles
         self._max_calls = max_calls
+        self._retry_after: OrderedDict[str, float] = OrderedDict()
         # Shared concurrency limit for upstream provider calls across all graphs on this worker.
         self._provider_slots = asyncio.Semaphore(concurrency)
-        # Coalesces concurrent misses for the same cache key: key -> (task, [waiter_count]).
-        self._inflight: dict[str, tuple[asyncio.Task[ClusterLabel | None], list[int]]] = {}
+        self._inflight: dict[str, tuple[asyncio.Task[ClusterLabel | None], _Waiters]] = {}
 
     @property
     def model_id(self) -> str | None:
@@ -581,34 +588,95 @@ class CachedClusterNamer:
     ) -> tuple[dict[int, NamedCluster], ...]:
         """Resolve labels for pre-extracted naming inputs (pure async I/O, no CPU blocking)."""
         labels: dict[str, ClusterLabel] = {}
+        keys: dict[tuple[int, int], str] = {}
+
+        def unchanged(depth: int, cluster: ClusterNamingInput) -> bool:
+            parent = cluster.parent_id
+            return (
+                depth > 0
+                and parent is not None
+                and cluster.member_ids == inputs[depth - 1][parent].member_ids
+            )
+
+        fallbacks = [
+            {cid: await self._instant.summarize(cluster) for cid, cluster in layer.items()}
+            for layer in inputs
+        ]
+
+        def duplicates() -> set[str]:
+            """Reserve fallback names before accepting any generated names in a family."""
+            if not labels:
+                return set()
+            reserved: dict[tuple[int, int | None], Counter[str]] = {}
+            for depth in reversed(range(len(inputs))):
+                for cid, cluster in inputs[depth].items():
+                    family = (depth - 1, cluster.parent_id)
+                    if unchanged(depth, cluster):
+                        # A single-child wrapper is hidden by the panel.
+                        reserved[family] = reserved.get((depth, cid), Counter())
+                    else:
+                        reserved.setdefault(family, Counter()).update(_names(fallbacks[depth][cid]))
+
+            rejected: set[str] = set()
+            for (depth, cid), key in keys.items():
+                family = reserved[depth - 1, inputs[depth][cid].parent_id]
+                children = reserved.setdefault((depth, cid), Counter())
+                fallback = _names(fallbacks[depth][cid])
+                family.subtract(fallback)
+                names = _names(labels[key]) if key in labels else fallback
+                if key in labels and any(family[name] or children[name] for name in names):
+                    rejected.add(key)
+                    names = fallback
+                family.update(names)
+                children.update(names)
+            return rejected
+
         effective_budget = self._budget if budget is None else min(self._budget, budget)
         if self._summarizer is not None and (allow_llm or use_cache) and effective_budget > 0:
-            # Coarse layers first, in case the budget or the calls run out. One label serves a
-            # cluster that a finer layer leaves whole, and a lone paper is not worth a model call.
-            wanted = {
-                self._key(cluster, self._summarizer): cluster
-                for layer in inputs
-                for cluster in layer.values()
-                if cluster.titles and len(cluster.member_ids) > 1
-            }
+            # Coarse layers first. Unchanged clusters inherit their parent's result.
+            wanted: dict[str, ClusterNamingInput] = {}
+            for depth, layer in enumerate(inputs):
+                for cid, cluster in layer.items():
+                    if (
+                        cluster.titles
+                        and len(cluster.member_ids) > 1
+                        and not unchanged(depth, cluster)
+                    ):
+                        key = self._key(cluster, self._summarizer)
+                        keys[depth, cid] = key
+                        wanted[key] = cluster
             if wanted:
                 await self._resolve(
                     self._summarizer,
                     wanted,
                     labels,
+                    duplicates,
                     allow_generate=allow_llm,
                     budget=effective_budget,
                 )
+        for key in duplicates():
+            del labels[key]
+            if key not in self._retry_after:
+                self._defer(key)
+
         named: list[dict[int, NamedCluster]] = []
-        for layer in inputs:
+        for depth, layer in enumerate(inputs):
             names: dict[int, NamedCluster] = {}
-            for cluster_id, cluster in layer.items():
-                label = labels.get(self._key(cluster, self._summarizer)) if labels else None
-                names[cluster_id] = NamedCluster(
-                    cluster.keyphrases, label or await self._instant.summarize(cluster)
-                )
+            for cid, cluster in layer.items():
+                parent = cluster.parent_id
+                if parent is not None and unchanged(depth, cluster):
+                    names[cid] = named[-1][parent]
+                    continue
+                label = labels.get(keys.get((depth, cid), ""))
+                names[cid] = NamedCluster(cluster.keyphrases, label or fallbacks[depth][cid])
             named.append(names)
         return tuple(named)
+
+    def _defer(self, key: str) -> None:
+        self._retry_after[key] = monotonic() + _FAILURE_TTL
+        self._retry_after.move_to_end(key)
+        if len(self._retry_after) > 10_000:
+            self._retry_after.popitem(last=False)
 
     def prepare_inputs(
         self,
@@ -687,11 +755,15 @@ class CachedClusterNamer:
                 layer_inputs[cid] = ClusterNamingInput(
                     member_ids=docs.member_ids,
                     keyphrases=phrases_by_id[cid],
+                    parent_id=docs.parent_id,
                     titles=titles,
                     evidence_tier=docs.evidence_tier,
                     year_range=docs.year_range,
                     citation_spread=docs.citation_spread,
                     archetype_counts=docs.archetype_counts,
+                    parent_topic=layer_instant[depth - 1].get(docs.parent_id)
+                    if depth and docs.parent_id is not None
+                    else None,
                     sibling_keyphrases=siblings,
                     child_keyphrases=tuple(sorted(set(child_topics))[:5])
                     if len(child_topics) > 1
@@ -713,25 +785,40 @@ class CachedClusterNamer:
         summarizer: ClusterSummarizer,
         wanted: Mapping[str, ClusterNamingInput],
         labels: dict[str, ClusterLabel],
+        duplicates: Callable[[], set[str]],
         *,
         allow_generate: bool,
         budget: float,
     ) -> None:
         """Look up cached labels and, if permitted, generate misses within the budget."""
         cache_slots = asyncio.Semaphore(self._concurrency)
+        stale: dict[str, ClusterLabel] = {}
 
         async def look_up(key: str) -> None:
             async with cache_slots:
                 if cached := await self._cached(key):
                     labels[key] = cached
 
-        async def run_one(key: str, cluster: ClusterNamingInput) -> ClusterLabel | None:
+        async def run_one(
+            key: str, cluster: ClusterNamingInput, waiters: _Waiters
+        ) -> ClusterLabel | None:
             try:
                 async with self._provider_slots:
                     # An earlier miss may have completed while this request was queued.
-                    if cached := await self._cached(key):
+                    cached = await self._cached(key)
+                    if cached and cached != stale.get(key):
                         return cached
-                    label = _usable(await summarizer.summarize(cluster))
+                    if self._retry_after.get(key, 0) > monotonic():
+                        return None
+                    waiters.generating = True
+                    try:
+                        label = _usable(await summarizer.summarize(cluster))
+                    except Exception:
+                        self._defer(key)
+                        raise
+                    finally:
+                        waiters.generating = False
+                    self._retry_after.pop(key, None)
             except Exception as error:
                 _warn("summarizer", error)
                 return None
@@ -744,21 +831,24 @@ class CachedClusterNamer:
         async def generate(key: str, cluster: ClusterNamingInput) -> None:
             entry = self._inflight.get(key)
             if entry is None:
-                task = asyncio.create_task(run_one(key, cluster))
-                waiters = [1]
+                waiters = _Waiters()
+                task = asyncio.create_task(run_one(key, cluster, waiters))
                 self._inflight[key] = (task, waiters)
             else:
                 task, waiters = entry
-                waiters[0] += 1
+            waiters.count += 1
             try:
                 label = await asyncio.shield(task)
                 if label is not None:
                     labels[key] = label
             finally:
-                waiters[0] -= 1
-                if waiters[0] == 0:
+                waiters.count -= 1
+                if waiters.count == 0:
                     self._inflight.pop(key, None)
                     if not task.done():
+                        # Only a provider call that exhausted the last waiter's budget failed.
+                        if deadline.expired() and waiters.generating:
+                            self._defer(key)
                         task.cancel()
                         try:
                             await task
@@ -766,14 +856,25 @@ class CachedClusterNamer:
                             pass
 
         try:
-            async with asyncio.timeout(budget):
+            async with asyncio.timeout(budget) as deadline:
                 async with asyncio.TaskGroup() as group:
                     for key in wanted:
                         group.create_task(look_up(key))
                 if not allow_generate:
                     return
                 # Only now is it known which clusters come first among those without a label.
-                missing = [key for key in wanted if key not in labels][: self._max_calls]
+                now = monotonic()
+                # A cached pair rejected here may still be useful in another hierarchy.
+                expired = {
+                    k for k in labels if k in self._retry_after and self._retry_after[k] <= now
+                }
+                if expired:
+                    stale = {k: labels.pop(k) for k in expired & duplicates()}
+                missing = [
+                    key
+                    for key in wanted
+                    if key not in labels and self._retry_after.get(key, 0) <= now
+                ][: self._max_calls]
                 async with asyncio.TaskGroup() as group:
                     for key in missing:
                         group.create_task(generate(key, wanted[key]))
@@ -789,12 +890,16 @@ class CachedClusterNamer:
             return None
 
 
+def _names(label: ClusterLabel) -> set[str]:
+    return {name.casefold() for name in (label.label, label.long_label) if name}
+
+
 def _usable(label: ClusterLabel) -> ClusterLabel:
     """Check what a model or a store returned, whatever its type says."""
     checked = ClusterLabel.model_validate(dict(label))
     if checked.label_source != "llm" or not checked.label:
         raise ValueError("no generated label")
-    if _MARKUP.search(checked.label) or (checked.summary and _MARKUP.search(checked.summary)):
+    if _MARKUP.search(checked.label) or (checked.long_label and _MARKUP.search(checked.long_label)):
         raise ValueError("markup is not allowed in generated labels")
     return checked
 

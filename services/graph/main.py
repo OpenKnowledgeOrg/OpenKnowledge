@@ -26,7 +26,7 @@ from services.graph.clickhouse import (
 )
 from services.graph.explore import GraphExplorePipeline, OKScorerAdapter
 from services.graph.main_path import Digest, GraphInput, MainPath
-from services.graph.naming import CachedClusterNamer, ClusterSummarizer, NamingPreset
+from services.graph.naming import CachedClusterNamer, ClusterSummarizer
 from services.graph.summarizers import (
     DEFAULT_QWEN_MODEL,
     DEFAULT_VERTEX_MODEL,
@@ -95,7 +95,6 @@ class Settings(BaseSettings):
     clickhouse_ca_pem: SecretStr | None = None
     # Optional LLM cluster naming provider (off by default: pure deterministic c-TF-IDF).
     ok_naming_provider: Literal["none", "vertex_gemini", "openai_compat"] = "none"
-    ok_naming_preset: NamingPreset = "compact"
     ok_naming_vertex_project: str | None = None
     ok_naming_vertex_region: str = DEFAULT_VERTEX_REGION
     ok_naming_model: str | None = None
@@ -257,7 +256,6 @@ def _build_namer(config: Settings, http_client: httpx.AsyncClient) -> CachedClus
             project=config.ok_naming_vertex_project or "",
             region=config.ok_naming_vertex_region,
             model=config.ok_naming_model or DEFAULT_VERTEX_MODEL,
-            preset=config.ok_naming_preset,
             http_client=http_client,
         )
     elif config.ok_naming_provider == "openai_compat":
@@ -265,7 +263,6 @@ def _build_namer(config: Settings, http_client: httpx.AsyncClient) -> CachedClus
         summarizer = OpenAICompatibleSummarizer(
             base_url=config.ok_naming_base_url,
             model=config.ok_naming_model or DEFAULT_QWEN_MODEL,
-            preset=config.ok_naming_preset,
             api_key=config.ok_naming_api_key,
             http_client=http_client,
         )
