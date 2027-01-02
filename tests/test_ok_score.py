@@ -5,11 +5,12 @@ import random
 from collections.abc import Mapping, Sequence
 from itertools import pairwise
 from statistics import correlation
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 from pydantic import ValidationError
 
+from openknowledge_contracts.graph import ArchetypeTag
 from services.graph.scoring import (
     PRESETS,
     RETRACTION_FACTOR,
@@ -33,6 +34,7 @@ from services.graph.scoring.ablation import (
 )
 from services.graph.scoring.models import SIGNALS
 from services.graph.scoring.signals import (
+    ARCHETYPE_PREFERENCES,
     ArchetypeBoostSignalProvider,
     GraphAuthoritySignalProvider,
     RecencyVelocitySignalProvider,
@@ -463,6 +465,22 @@ def test_a_survey_of_which_nothing_else_is_known_gets_no_perfect_score() -> None
     # relevance and the citation velocity of the others.
     assert results[2].total == pytest.approx((0.25 * 1 + 0.10 * 1) / 0.75)
     check_invariants(results[2])
+
+
+def test_every_tag_of_the_classifier_is_served_and_scored() -> None:
+    # The head names of the v0.5 classifier, which reach the graph unchanged.
+    tags = {
+        "survey",
+        "dataset_benchmark",
+        "artifact",
+        "opinion",
+        "theoretical",
+        "methodological",
+        "empirical",
+        "non_research",
+        "interpretive",
+    }
+    assert set(get_args(ArchetypeTag)) == tags == ARCHETYPE_PREFERENCES.keys()
 
 
 @pytest.mark.parametrize(("tags", "unsure"), [(None, False), (("non_research",), True)])

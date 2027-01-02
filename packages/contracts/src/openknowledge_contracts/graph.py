@@ -47,7 +47,7 @@ ArchetypeTag = Literal[
     "survey",
     "dataset_benchmark",
     "theoretical",
-    "artifact_system",
+    "artifact",
     "opinion",
     "interpretive",
     "non_research",
