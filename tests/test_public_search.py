@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 from pydantic import JsonValue, ValidationError
 
 from openknowledge_contracts.api import (
+    CONCURRENT_READS,
     MAX_SEARCH_BODY,
     READ_SECONDS,
     Citation,
@@ -231,18 +232,14 @@ async def test_public_author_page(
     monkeypatch.setenv("OK_HIDDEN_AUTHOR_IDS", '["456"]')
     monkeypatch.setattr("services.app.papers.SEARCH", replace(SEARCH, burst=1, per_minute=1))
     summary_requests = 0
-    loop = asyncio.get_running_loop()
-    starts: list[float] = []
-    ends: list[float] = []
+    overlap = asyncio.Barrier(2)
 
     @store.post("/papers/_search")
     async def read(request: Request) -> JSONResponse:
         nonlocal summary_requests
         body = await request.json()
         if not body.get("from"):
-            starts.append(loop.time())
-            await asyncio.sleep(0.1)
-            ends.append(loop.time())
+            await asyncio.wait_for(overlap.wait(), 2)
         if "citations" in body["aggs"]:
             summary_requests += 1
             if reason == "timeout":
@@ -273,7 +270,6 @@ async def test_public_author_page(
         hidden = await c.get("/api/v1/authors/456")
         assert hidden.status_code == 404 and hidden.json()["code"] == "author_not_found"
         page = (await c.get(path)).raise_for_status().json()
-        assert len(ends) == 2 and max(ends) - min(starts) < 0.2
         assert any(
             r.levelno == logging.WARNING and f"author_summary_upstream_{reason}" in r.getMessage()
             for r in caplog.records
@@ -318,6 +314,67 @@ async def test_unusable_author_page_stops_summary(
         response = await c.get("/v1/authors/123")
         assert response.status_code == status
         await asyncio.wait_for(disconnected.wait(), 1)
+
+
+@pytest.mark.parametrize("required", ["paper", "resolve"])
+async def test_author_summaries_leave_room_for_required_searches(
+    monkeypatch: pytest.MonkeyPatch, required: str
+) -> None:
+    store = FastAPI()
+    busy, release = asyncio.Event(), asyncio.Event()
+    active = peak = summaries = 0
+
+    @store.post("/papers/_search")
+    async def read(request: Request) -> JSONResponse:
+        nonlocal active, peak, summaries
+        body = await request.json()
+        active += 1
+        peak = max(peak, active)
+        try:
+            if "aggs" not in body:
+                # Keep the first reference in flight while a parallel call reaches the store.
+                await asyncio.sleep(0.05)
+                return JSONResponse(NOTHING)
+            summary = "citations" in body["aggs"]
+            summaries += summary
+            if active == CONCURRENT_READS:
+                busy.set()
+            await release.wait()
+            hit = {"_index": "papers-test", "fields": {"paper": [{"corpusid": "42"}]}}
+            stats: dict[str, JsonValue] = {
+                k: {"buckets": []} for k in ("years", "fields", "venues")
+            }
+            return JSONResponse(
+                {
+                    **NOTHING,
+                    "hits": {"total": {"relation": "eq", "value": 1}, "hits": [hit]},
+                    "aggregations": {**stats, "citations": {"value": 12}}
+                    if summary
+                    else {"names": {"hits": {"hits": [hit]}}},
+                }
+            )
+        finally:
+            active -= 1
+
+    async with private(monkeypatch, store) as c, asyncio.TaskGroup() as group:
+        authors = [
+            group.create_task(c.get(f"/v1/authors/{i + 1}")) for i in range(CONCURRENT_READS - 1)
+        ]
+        try:
+            # Three pages and one summary stay blocked until the last request finishes.
+            async with asyncio.timeout(2):
+                await busy.wait()
+                if required == "paper":
+                    response = await c.get("/v1/papers/42")
+                else:
+                    refs = [{"doi": "10.1000/a"}, {"doi": "10.1000/b"}]
+                    response = await c.post("/v1/papers/resolve", json={"references": refs})
+                assert response.status_code == 200
+                assert summaries == 1
+        finally:
+            release.set()
+    assert peak == CONCURRENT_READS + 1
+    assert all(t.result().json()["data"]["citation_count"] == 12 for t in authors)
 
 
 async def test_one_client_cannot_starve_another(monkeypatch: pytest.MonkeyPatch) -> None:

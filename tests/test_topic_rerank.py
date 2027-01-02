@@ -247,6 +247,7 @@ async def test_topic_window_and_fallback(monkeypatch: pytest.MonkeyPatch) -> Non
         ("ok", "ok", "granite_rrf"),
         ("fail", "slow", "keyword_encoder_unavailable"),
         ("fail", "invalid", "keyword_encoder_unavailable"),
+        ("fail", "bad_id", "keyword_encoder_unavailable"),
         ("slow", "slow", "keyword_encoder_timeout"),
         ("ok", "invalid", "keyword_vectors_invalid"),
         ("ok", "bad_id", "keyword_vectors_invalid"),
@@ -263,12 +264,12 @@ async def test_order_overlaps_and_prioritizes_encoding(
     started, cancelled = asyncio.Event(), asyncio.Event()
 
     async def encode() -> list[float]:
-        if encoder != "ok":
+        if store != "bad_id":
             await started.wait()
-            if encoder == "slow":
-                await asyncio.Event().wait()
+        if encoder == "slow":
+            await asyncio.Event().wait()
+        if encoder == "fail":
             raise Problem(503, "upstream_unavailable")
-        await asyncio.sleep(0.1)
         return [1.0] + [0.0] * 767
 
     async def vectors(ids: list[int]) -> bytes:
@@ -283,19 +284,17 @@ async def test_order_overlaps_and_prioritizes_encoding(
             raise ValueError
         if store == "empty":
             return b""
-        await asyncio.sleep(0.1)
         return struct.pack("<Qf768s", ids[0], 1, b"\x01")
 
     monkeypatch.setattr(ranker, "ready", ready)
     monkeypatch.setattr(ranker, "vectors", vectors)
-    loop = asyncio.get_running_loop()
-    start = loop.time()
+    deadline = asyncio.get_running_loop().time() + 1
     papers = ["1", "bad" if store == "bad_id" else "2"]
-    result, actual = await ranker.order(papers, asyncio.create_task(encode()), start + 0.3)
+    result, actual = await ranker.order(papers, asyncio.create_task(encode()), deadline)
     assert actual == outcome
     assert started.is_set() == (store != "bad_id")
     if outcome == "granite_rrf":
-        assert loop.time() - start < 0.2 and result == papers
+        assert result == papers
     else:
         assert result is None
     if encoder != "ok":
