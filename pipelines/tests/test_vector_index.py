@@ -222,7 +222,7 @@ async def test_submit_and_reconcile_enforces_complete_shards_and_releases_admiss
             curated_bucket="example-project-curated",
             artifacts_prefix="vectors/generations",
             image_digest="sha256:" + "a" * 64,
-            qdrant_url="http://192.0.2.10:6333",
+            qdrant_url="https://qdrant.example:8443",
         )
 
     # Missing exported metadata for shard 1 blocks submission!

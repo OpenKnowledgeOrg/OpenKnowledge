@@ -49,6 +49,8 @@ class HttpxQdrantTransport:
             base_url=str(config.url).rstrip("/"),
             headers={"api-key": self._key} if self._key else {},
             timeout=httpx.Timeout(config.timeout_seconds, connect=10.0),
+            verify=config.tls_context(),
+            trust_env=False,
             follow_redirects=False,
             transport=transport,
         )

@@ -326,7 +326,8 @@ async def reconcile_vector_generation(
         expected_points is not None and expected_points != derived_expected
     ):
         raise VectorRejected(
-            f"invalid expected point count, shard receipts total {derived_expected}"
+            f"invalid expected point count, shard receipts total {derived_expected}, "
+            f"minimum {min_expected_papers}, expected {expected_points}"
         )
     async with execution("read"):
         await _verify_source(progress, plan)

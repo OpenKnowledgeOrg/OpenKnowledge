@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import ssl
 from dataclasses import replace
 from typing import Any
 
@@ -38,7 +39,7 @@ from openknowledge_core.vectors import (
 
 def _config(api_key: str | None = "secret-key-xyz") -> QdrantConfig:
     return QdrantConfig(
-        url=HttpUrl("http://192.0.2.9:6333"),
+        url=HttpUrl("http://127.0.0.1:6333"),
         api_key=SecretStr(api_key) if api_key else None,
         timeout_seconds=5.0,
         upsert_timeout_seconds=10.0,
@@ -67,6 +68,28 @@ def _held_config_for(contract: VectorContract, *, threshold: int) -> dict[str, A
 def test_qdrant_config_rejects_url_credentials() -> None:
     with pytest.raises(ValueError, match="user or password"):
         QdrantConfig(url=HttpUrl("http://user:pass@192.0.2.9:6333"))
+
+
+async def test_remote_qdrant_requires_tls_and_a_valid_private_ca() -> None:
+    with pytest.raises(ValueError, match="requires HTTPS"):
+        QdrantConfig(url=HttpUrl("http://qdrant.example:6333"))
+    for ca in (None, SecretStr("broken")):
+        with pytest.raises(VectorRejected, match="CA_CERT"):
+            async with connect(
+                QdrantConfig(url=HttpUrl("https://qdrant.example:8443"), ca_cert=ca)
+            ):
+                pytest.fail("unverified client opened")
+
+
+def test_https_trusts_only_the_configured_ca() -> None:
+    root = ssl.create_default_context().get_ca_certs(binary_form=True)[0]
+    config = QdrantConfig(
+        url=HttpUrl("https://qdrant.example:8443"),
+        ca_cert=SecretStr(ssl.DER_cert_to_PEM_cert(root)),
+    )
+    context = config.tls_context()
+    assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
+    assert context.get_ca_certs(binary_form=True) == [root]
 
 
 def test_collection_create_body_supports_v115_binary_and_v118_turbo() -> None:

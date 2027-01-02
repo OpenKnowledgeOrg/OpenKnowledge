@@ -13,6 +13,7 @@ def test_vector_batch_spec_uses_linux_amd64_pipelines_and_private_vpc() -> None:
         subnetwork="projects/example-project/regions/europe-west4/subnetworks/openknowledge-europe-west4",
         image_repository="europe-west4-docker.pkg.dev/example-project/openknowledge/pipelines",
         qdrant_api_key_secret="projects/example-project/secrets/qdrant-api-key/versions/1",
+        qdrant_ca_cert_secret="projects/example-project/secrets/qdrant-ca/versions/2",
         parallelism=4,
     )
     job = VectorLoadJob(
@@ -23,7 +24,7 @@ def test_vector_batch_spec_uses_linux_amd64_pipelines_and_private_vpc() -> None:
         artifacts_prefix="vectors/generations",
         shards=(0, 1, 2, 5),
         image_digest="sha256:" + "a" * 64,
-        qdrant_url="http://192.0.2.10:6333",
+        qdrant_url="https://qdrant.example:8443",
     )
     job_id = vector_job_id(job)
     assert len(job_id) <= 63 and job_id.startswith("vec-abc123def456-")
@@ -37,8 +38,11 @@ def test_vector_batch_spec_uses_linux_amd64_pipelines_and_private_vpc() -> None:
     assert "--artifacts-prefix" in runnable["commands"]
     env = group["taskSpec"]["environment"]
     assert env["variables"]["OKP_SHARDS"] == "0-2,5"
-    assert env["variables"]["OKP_QDRANT_URL"] == "http://192.0.2.10:6333"
-    assert env["secretVariables"] == {"QDRANT_API_KEY": cfg.qdrant_api_key_secret}
+    assert env["variables"]["OKP_QDRANT_URL"] == "https://qdrant.example:8443"
+    assert env["secretVariables"] == {
+        "QDRANT_API_KEY": cfg.qdrant_api_key_secret,
+        "OKP_QDRANT_CA_CERT": cfg.qdrant_ca_cert_secret,
+    }
     nic = spec["allocationPolicy"]["network"]["networkInterfaces"][0]
     assert nic["noExternalIpAddress"] is True
     assert group["taskSpec"]["lifecyclePolicies"][0]["actionCondition"]["exitCodes"] == [50001]

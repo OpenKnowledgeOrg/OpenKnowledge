@@ -33,6 +33,7 @@ class VectorBatchConfig(BaseModel):
     """The linux/amd64 pipelines image repository; each job names its digest."""
     qdrant_api_key_secret: str | None = None
     """Optional Secret Manager version injected as QDRANT_API_KEY in each worker."""
+    qdrant_ca_cert_secret: str | None = None
     machine_type: str = "e2-standard-4"
     provisioning_model: Literal["SPOT", "STANDARD"] = "SPOT"
     parallelism: PositiveInt = 4
@@ -71,8 +72,13 @@ def vector_spec(config: VectorBatchConfig, job: VectorLoadJob) -> dict[str, Any]
         "OKP_QDRANT_URL": job.qdrant_url,
     }
     environment: dict[str, Any] = {"variables": variables}
+    secrets: dict[str, str] = {}
     if config.qdrant_api_key_secret:
-        environment["secretVariables"] = {"QDRANT_API_KEY": config.qdrant_api_key_secret}
+        secrets["QDRANT_API_KEY"] = config.qdrant_api_key_secret
+    if config.qdrant_ca_cert_secret:
+        secrets["OKP_QDRANT_CA_CERT"] = config.qdrant_ca_cert_secret
+    if secrets:
+        environment["secretVariables"] = secrets
     labels = {
         "source": VECTOR_BATCH_SOURCE,
         "okp-run": job.embedding_run,

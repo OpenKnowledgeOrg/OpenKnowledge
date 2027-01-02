@@ -37,6 +37,9 @@ async def connect(
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> AsyncGenerator[Qdrant, None]:
     async with HttpxQdrantTransport(config, transport=transport) as http:
+        if config.url.scheme == "https" and not verify_retriever:
+            # Verify the private trust chain before exporting or reading any shard.
+            await http.get_json("/aliases")
         sink = QdrantSink(http, config)
         retriever = QdrantRetriever(
             http,

@@ -10,6 +10,7 @@ from pydantic import (
     PositiveFloat,
     PositiveInt,
     SecretStr,
+    ValidationInfo,
     field_validator,
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -243,6 +244,7 @@ class QdrantVectorSettings(CommonSettings):
     """Qdrant-only settings for Cloud Batch shard workers (no ClickHouse credentials needed)."""
 
     qdrant_url: HttpUrl
+    qdrant_ca_cert: SecretStr | None = None
     qdrant_api_key: SecretStr | None = Field(default=None, validation_alias="QDRANT_API_KEY")
     qdrant_timeout_seconds: PositiveFloat = 15.0
     qdrant_upsert_timeout_seconds: PositiveFloat = 120.0
@@ -269,6 +271,8 @@ class QdrantVectorSettings(CommonSettings):
     def _qdrant_url_without_credentials(cls, url: HttpUrl) -> HttpUrl:
         if url.username is not None or url.password is not None:
             raise ValueError("must not carry a user or password")
+        if url.scheme == "http" and url.host not in ("localhost", "127.0.0.1", "[::1]"):
+            raise ValueError("Qdrant requires HTTPS outside localhost")
         return url
 
 
@@ -298,6 +302,10 @@ class VectorBatchSettings(VectorIndexSettings):
     vector_batch_subnetwork: str
     vector_batch_image_repository: str
     vector_batch_qdrant_api_key_secret: str | None = None
+    vector_batch_qdrant_ca_cert_secret: str | None = Field(
+        default=None, pattern=r"^projects/[^/]+/secrets/[^/]+/versions/[1-9][0-9]*$"
+    )
+
     vector_batch_machine_type: str = "e2-standard-4"
     vector_batch_provisioning_model: Literal["SPOT", "STANDARD"] = "SPOT"
     vector_batch_parallelism: PositiveInt = 4
@@ -306,3 +314,11 @@ class VectorBatchSettings(VectorIndexSettings):
     vector_batch_boot_disk_gb: PositiveInt = 32
     vector_corpus_mean_key: str | None = None
     """GCS key inside vector_curated_bucket for the immutable .npy corpus mean artifact."""
+
+    @field_validator("vector_batch_qdrant_ca_cert_secret")
+    @classmethod
+    def _pinned_worker_ca(cls, ref: str | None, info: ValidationInfo) -> str | None:
+        url = info.data.get("qdrant_url")
+        if isinstance(url, HttpUrl) and url.scheme == "https" and ref is None:
+            raise ValueError("HTTPS workers require a pinned Secret Manager CA version")
+        return ref

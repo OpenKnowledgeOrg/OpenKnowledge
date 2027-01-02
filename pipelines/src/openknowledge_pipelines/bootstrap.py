@@ -869,6 +869,7 @@ def _qdrant(settings: QdrantVectorSettings) -> qdrant.QdrantConfig:
     return qdrant.QdrantConfig(
         url=settings.qdrant_url,
         api_key=settings.qdrant_api_key,
+        ca_cert=settings.qdrant_ca_cert,
         timeout_seconds=settings.qdrant_timeout_seconds,
         upsert_timeout_seconds=settings.qdrant_upsert_timeout_seconds,
         snapshot_timeout_seconds=settings.qdrant_snapshot_timeout_seconds,
@@ -933,6 +934,7 @@ def _vector_batch(settings: VectorBatchSettings) -> batch.VectorBatchConfig:
         subnetwork=settings.vector_batch_subnetwork,
         image_repository=settings.vector_batch_image_repository,
         qdrant_api_key_secret=settings.vector_batch_qdrant_api_key_secret,
+        qdrant_ca_cert_secret=settings.vector_batch_qdrant_ca_cert_secret,
         machine_type=settings.vector_batch_machine_type,
         provisioning_model=settings.vector_batch_provisioning_model,
         parallelism=settings.vector_batch_parallelism,

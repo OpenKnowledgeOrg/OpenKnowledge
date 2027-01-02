@@ -73,16 +73,20 @@ renumber the unapplied archetype migration above the applied maximum before roll
 Goose rejects missing lower versions. Keep paper ingestion paused during a build.
 A changed release or block requires a new generation and fresh metadata exports.
 
-Set `OKP_VECTOR_MIN_EXPECTED_PAPERS` to the minimum acceptable live count at submission and publication. Set
+Set `OKP_VECTOR_MIN_EXPECTED_PAPERS` to the minimum acceptable count. Submission checks source
+vectors and publication checks loaded points after skips. Set
 `OKP_VECTOR_VALIDATION_REPORT_KEY` to the passed run report in `OKP_VECTOR_CURATED_BUCKET`.
 Before each submission, set `OKP_VECTOR_TARGET_FREE_BYTES` from the Qdrant data volume and
 `OKP_VECTOR_REQUIRED_FREE_BYTES` for the remaining build and merges. Allow for any retained
 collection. The control VM cannot measure remote free space.
 
 - `okp vector submit` exports missing metadata shards, prepares Qdrant and queues fp16 loads
-  from GCS. Rerun after interrupted jobs finish. Workers need private HTTP access to
-  `OKP_QDRANT_URL` and read access to the plan, metadata, vectors and any mean, plus permission
-  to create receipts. Centered builds need `OKP_VECTOR_CORPUS_MEAN_PATH` on control and the
+  from GCS. Rerun after interrupted jobs finish. Workers need read access to the plan, metadata, vectors,
+  any mean and shard receipts, plus create-only access for new receipts. Verify that a missing
+  receipt returns 404. Set `OKP_QDRANT_URL` to the private HTTPS loader endpoint on port 8443.
+  Set `OKP_QDRANT_CA_CERT` on control to the PEM root and
+  `OKP_VECTOR_BATCH_QDRANT_CA_CERT_SECRET` to its pinned Secret Manager version for workers.
+  Centered builds need `OKP_VECTOR_CORPUS_MEAN_PATH` on control and the
   same artifact at `OKP_VECTOR_CORPUS_MEAN_KEY` in GCS, pinned by `OKP_VECTOR_CORPUS_MEAN_SHA256`.
 - After Batch finishes, `okp vector finalize --collection <name>` checks coverage, enables
   indexing, probes retrieval and publishes the alias. Use `--take-snapshot` only with space
