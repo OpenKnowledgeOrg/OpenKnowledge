@@ -12,7 +12,7 @@ import ssl
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from time import monotonic
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
@@ -27,6 +27,7 @@ TOO_SLOW = "160"
 MAX_QUERY_BYTES = 16 * 1024 * 1024
 DEFAULT_QUERY_SECONDS = 8.0
 RELEASE_TTL_SECONDS = 60.0
+PEER_SAMPLE = 256
 
 TABLES: tuple[str, ...] = ("citation_edges_in", "citation_edges_out", "papers_slim")
 
@@ -89,23 +90,39 @@ def build_tls(ca_pem: str | None, *, url_scheme: str) -> ssl.SSLContext | None:
         raise ValueError("Invalid CLICKHOUSE_CA_PEM") from None
 
 
-def neighbors_sql(direction: Direction) -> str:
-    """Next-hop live unvisited neighbors in ascending corpus ID order (``corpusid`` selection).
+def neighbors_sql(direction: Direction, mode: Literal["sample", "rank", "probe"] = "sample") -> str:
+    """Sample peers by stable ID hash, then rank every unvisited neighbor of the frontier.
 
-    Filters through ``papers_slim`` in ClickHouse so tombstoned or absent papers never consume
-    frontier capacity or produce false truncation counts.
+    Count distinct frontier papers first, then citations in either direction with the sample.
+    Only frontier links establish eligibility, even for one-way traversal.
     """
     branches: list[str] = []
     for way in ("out", "in") if direction == "both" else (direction,):
         key, neighbor = ("citing", "cited") if way == "out" else ("cited", "citing")
         branches.append(
-            f"SELECT {neighbor} AS neighbor FROM citation_edges_{way} WHERE {key} IN frontier"
+            f"SELECT {neighbor} AS neighbor, {key} AS source, '{way}' AS kind "
+            f"FROM citation_edges_{way} WHERE {key} IN frontier"
         )
+    if mode != "rank":
+        candidates = (
+            f"SELECT DISTINCT neighbor FROM ({' UNION ALL '.join(branches)}) "
+            "WHERE neighbor NOT IN visited"
+        )
+        if mode == "probe":
+            return f"SELECT corpusid FROM papers_slim WHERE corpusid IN ({candidates}) LIMIT 1"
+        return candidates + " ORDER BY cityHash64(neighbor), neighbor LIMIT {limit:UInt32}"
     return (
-        "SELECT corpusid, title, year, venue, citationcount FROM papers_slim "
-        f"WHERE corpusid IN (SELECT DISTINCT neighbor FROM ({' UNION ALL '.join(branches)}) "
-        "WHERE neighbor NOT IN visited) "
-        "ORDER BY corpusid LIMIT {limit:UInt32}"
+        "SELECT neighbor, countIf(kind = 'out') > 0 AS is_reference "
+        f"FROM ({' UNION ALL '.join(branches)} "
+        "UNION ALL SELECT cited, citing, 'peer_out' FROM citation_edges_out "
+        "WHERE citing IN peers AND citing != cited "
+        "UNION ALL SELECT citing, cited, 'peer_in' FROM citation_edges_in "
+        "WHERE cited IN peers AND citing != cited) "
+        "WHERE neighbor NOT IN visited GROUP BY neighbor "
+        "HAVING countIf(kind IN ('out', 'in')) > 0 "
+        "ORDER BY uniqExactIf(source, kind IN ('out', 'in')) DESC, "
+        "uniqExactIf(source, kind = 'peer_out') + uniqExactIf(source, kind = 'peer_in') DESC, "
+        "cityHash64(neighbor), neighbor LIMIT {limit:UInt32} BY is_reference"
     )
 
 
@@ -255,11 +272,7 @@ class ClickHouseSubgraphLoader:
             room = request.max_nodes - len(visited)
             # Even when room is 0 (e.g. seeds or an exact-fill hop filled max_nodes), probe for
             # one live unvisited neighbor so nodes_truncated is accurate.
-            rows = await self._db.query(
-                neighbors_sql(request.direction),
-                {"param_limit": str(room + 1)},
-                tables={"frontier": frontier, "visited": list(visited)},
-            )
+            rows = await self._neighbors(request.direction, frontier, list(visited), room)
             if len(rows) > room:
                 nodes_truncated = True
                 rows = rows[:room]
@@ -302,6 +315,41 @@ class ClickHouseSubgraphLoader:
             nodes_truncated=nodes_truncated,
             edges_truncated=edges_truncated,
         )
+
+    async def _neighbors(
+        self, direction: Direction, frontier: list[int], visited: list[int], room: int
+    ) -> list[dict[str, Any]]:
+        tables = {"frontier": frontier, "visited": visited}
+        if not room:
+            return await self._db.query(neighbors_sql(direction, "probe"), tables=tables)
+        sample = await self._db.query(
+            neighbors_sql(direction),
+            {"param_limit": str(max(PEER_SAMPLE, room + 1))},
+            tables=tables,
+        )
+        candidates = [int(row["neighbor"]) for row in sample]
+        if len(candidates) <= room:
+            return list((await self._fetch_metadata(candidates)).values())
+
+        # LIMIT BY keeps enough of each kind even when all references rank below the citers.
+        # Give references first claim on half the room, then fill in overall rank order.
+        tables["peers"] = candidates[:PEER_SAMPLE]
+        metadata: dict[int, dict[str, Any]] = {}
+        while True:
+            ranked = await self._db.query(
+                neighbors_sql(direction, "rank"),
+                {"param_limit": str(room + 1)},
+                tables=tables,
+            )
+            references = [int(row["neighbor"]) for row in ranked if row["is_reference"]]
+            order = references[: room // 2] + [int(row["neighbor"]) for row in ranked]
+            ids = list(dict.fromkeys(order))[: room + 1]
+            metadata.update(await self._fetch_metadata([cid for cid in ids if cid not in metadata]))
+            missing = [cid for cid in ids if cid not in metadata]
+            if not missing or len(ids) <= room:
+                return [metadata[cid] for cid in ids if cid in metadata]
+            # Refill both the reference share and the overflow probe past tombstones.
+            visited.extend(missing)
 
     async def attach(
         self, request: GraphExploreRequest, subgraph: Subgraph, candidates: Sequence[CorpusId]
