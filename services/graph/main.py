@@ -7,6 +7,7 @@ from collections.abc import AsyncGenerator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
+from time import perf_counter
 from typing import Annotated, Literal, Protocol, Self
 
 import httpx
@@ -24,6 +25,15 @@ from services.graph.clickhouse import (
 )
 from services.graph.explore import GraphExplorePipeline, OKScorerAdapter
 from services.graph.main_path import Digest, GraphInput, MainPath
+from services.graph.naming import CachedClusterNamer, ClusterSummarizer, NamingPreset
+from services.graph.summarizers import (
+    DEFAULT_QWEN_MODEL,
+    DEFAULT_VERTEX_MODEL,
+    DEFAULT_VERTEX_REGION,
+    OpenAICompatibleSummarizer,
+    VertexGeminiSummarizer,
+    validate_vertex_model_location,
+)
 from services.http import (
     Origin,
     Problem,
@@ -41,6 +51,11 @@ from services.signing import SigningKeys
 DEADLINE = 10.0
 # Fits ClickHouse loading, optional stages (up to 8 s) and optional LLM naming (up to 5 s).
 EXPLORE_DEADLINE = 25.0
+# Time kept inside EXPLORE_DEADLINE for response assembly and JSON serialization.
+RESPONSE_RESERVE = 2.0
+# Bounds total prepared graphs held in memory and optional concurrent naming finishes.
+MAX_INFLIGHT_EXPLORES = 8
+MAX_NAMING_SLOTS = 6
 MAX_EXPLORE_BODY = 16 * 1024
 # Internal header set only by the authenticated app proxy after checking its per-visitor budget.
 GENERATE_LABELS_HEADER = "X-OK-Generate-Labels"
@@ -75,6 +90,14 @@ class Settings(BaseSettings):
     clickhouse_user: str | None = None
     clickhouse_password: SecretStr | None = None
     clickhouse_ca_pem: SecretStr | None = None
+    # Optional LLM cluster naming provider (off by default: pure deterministic c-TF-IDF).
+    ok_naming_provider: Literal["none", "vertex_gemini", "openai_compat"] = "none"
+    ok_naming_preset: NamingPreset = "compact"
+    ok_naming_vertex_project: str | None = None
+    ok_naming_vertex_region: str = DEFAULT_VERTEX_REGION
+    ok_naming_model: str | None = None
+    ok_naming_base_url: Origin | None = None
+    ok_naming_api_key: SecretStr | None = None
 
     @model_validator(mode="after")
     def check_identity(self) -> Self:
@@ -129,6 +152,16 @@ class Settings(BaseSettings):
             )
         elif self.clickhouse_ca_pem is not None:
             raise ValueError("CLICKHOUSE_CA_PEM requires CLICKHOUSE_URL")
+        if self.ok_naming_provider == "vertex_gemini":
+            if not (self.ok_naming_vertex_project and self.ok_naming_vertex_project.strip()):
+                raise ValueError("vertex_gemini requires OK_NAMING_VERTEX_PROJECT")
+            validate_vertex_model_location(
+                self.ok_naming_model or DEFAULT_VERTEX_MODEL,
+                self.ok_naming_vertex_region,
+            )
+        elif self.ok_naming_provider == "openai_compat":
+            if self.ok_naming_base_url is None:
+                raise ValueError("openai_compat requires OK_NAMING_BASE_URL")
         return self
 
 
@@ -214,6 +247,37 @@ async def _require_explore_caller(config: Settings, keys: SigningKeys, request: 
         raise Problem(403, "access_denied")
 
 
+def _build_namer(config: Settings, http_client: httpx.AsyncClient) -> CachedClusterNamer:
+    summarizer: ClusterSummarizer | None = None
+    if config.ok_naming_provider == "vertex_gemini":
+        summarizer = VertexGeminiSummarizer(
+            project=config.ok_naming_vertex_project or "",
+            region=config.ok_naming_vertex_region,
+            model=config.ok_naming_model or DEFAULT_VERTEX_MODEL,
+            preset=config.ok_naming_preset,
+            http_client=http_client,
+        )
+    elif config.ok_naming_provider == "openai_compat":
+        assert config.ok_naming_base_url is not None
+        summarizer = OpenAICompatibleSummarizer(
+            base_url=config.ok_naming_base_url,
+            model=config.ok_naming_model or DEFAULT_QWEN_MODEL,
+            preset=config.ok_naming_preset,
+            api_key=config.ok_naming_api_key,
+            http_client=http_client,
+        )
+    return CachedClusterNamer(summarizer=summarizer)
+
+
+def _label_flags(header_value: str | None) -> tuple[bool, bool]:
+    """Parse X-OK-Generate-Labels into (generate_labels, use_label_cache)."""
+    if header_value == "1":
+        return True, True
+    if header_value == "cache":
+        return False, True
+    return False, False
+
+
 def create_app(
     *,
     repository: Repository | None = None,
@@ -223,8 +287,13 @@ def create_app(
     keys = SigningKeys(GOOGLE_KEYS)
     slot = asyncio.Lock()
     explore_slot = asyncio.Lock()
+    # Caps total in-flight explorations before preparation so prepared graphs cannot pile up.
+    inflight_slots = asyncio.Semaphore(MAX_INFLIGHT_EXPLORES)
+    # Caps optional LLM naming outside explore_slot; requests without labels/provider never wait.
+    naming_slots = asyncio.Semaphore(MAX_NAMING_SLOTS)
 
     ch_http: httpx.AsyncClient | None = None
+    naming_http: httpx.AsyncClient | None = None
     active_pipeline = pipeline
     if active_pipeline is None and config.clickhouse_url is not None:
         tls = build_tls(
@@ -250,9 +319,11 @@ def create_app(
             ),
             ch_http,
         )
+        naming_http = httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(None, connect=5.0))
         active_pipeline = GraphExplorePipeline(
             ClickHouseSubgraphLoader(ch_client),
             scorer=OKScorerAdapter(),
+            namer=_build_namer(config, naming_http),
         )
 
     @asynccontextmanager
@@ -262,6 +333,8 @@ def create_app(
         finally:
             if ch_http is not None:
                 await ch_http.aclose()
+            if naming_http is not None:
+                await naming_http.aclose()
 
     app = api("ok-graph", lifespan)
 
@@ -291,19 +364,41 @@ def create_app(
             raise Problem(400, "invalid_parameter")
         if active_pipeline is None:
             raise Problem(503, "graph_unavailable")
-        if explore_slot.locked():
+        if explore_slot.locked() or inflight_slots.locked():
             raise RateLimited(5)
         body = await read_json(request, GraphExploreRequest, limit=MAX_EXPLORE_BODY)
-        if explore_slot.locked():
+        if explore_slot.locked() or inflight_slots.locked():
             raise RateLimited(5)
-        generate_labels = request.headers.get(GENERATE_LABELS_HEADER) == "1"
+        generate_labels, use_label_cache = _label_flags(request.headers.get(GENERATE_LABELS_HEADER))
+        needs_naming = (
+            body.include_labels
+            and active_pipeline.has_llm_namer
+            and (generate_labels or use_label_cache)
+        )
+        deadline = perf_counter() + EXPLORE_DEADLINE
         try:
-            # Keep explore_slot outside connected()/timeout so cancellation cannot release the slot
-            # while a shielded run_blocking() CPU thread is still finishing.
-            async with explore_slot:
-                async with connected(request), asyncio.timeout(EXPLORE_DEADLINE):
-                    result = await active_pipeline.run(body, generate_labels=generate_labels)
-                    payload = await run_blocking(result.model_dump_json)
+            async with inflight_slots, connected(request), asyncio.timeout(EXPLORE_DEADLINE):
+                if explore_slot.locked():
+                    raise RateLimited(5)
+                # Hold explore_slot only for ClickHouse loading, clustering, scoring, and CPU
+                # layout/keyphrase prep. Shielded run_blocking() keeps the slot held until any
+                # cancelled CPU thread exits, while optional LLM naming runs outside explore_slot.
+                async with explore_slot:
+                    prepared = await active_pipeline.prepare(body, rich_naming=needs_naming)
+                remaining = deadline - perf_counter() - RESPONSE_RESERVE
+                if needs_naming and generate_labels and remaining > 0 and not naming_slots.locked():
+                    async with naming_slots:
+                        result = await active_pipeline.finish(
+                            prepared, generate_labels=True, naming_budget=remaining
+                        )
+                else:
+                    # Cache reads need no generation slot, even under saturation.
+                    result = await active_pipeline.finish(
+                        prepared,
+                        use_label_cache=needs_naming and use_label_cache,
+                        naming_budget=max(0.0, remaining),
+                    )
+                payload = await run_blocking(result.model_dump_json)
         except TimeoutError:
             raise Problem(504, "upstream_timeout") from None
         except ClickHouseError as error:

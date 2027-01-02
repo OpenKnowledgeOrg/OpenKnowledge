@@ -46,7 +46,14 @@ from openknowledge_contracts.graph import (
     SignalName,
     UnitFloat,
 )
-from services.graph.naming import CachedClusterNamer, ClusterDocuments, ClusterLabel, NamedCluster
+from services.graph.naming import (
+    CachedClusterNamer,
+    ClusterDocuments,
+    ClusterLabel,
+    ClusterNamingInput,
+    NamedCluster,
+    PaperEvidence,
+)
 from services.graph.scoring import (
     OKScorer,
     PaperSignalInput,
@@ -586,6 +593,25 @@ class _StageError(Exception):
     """Ends an optional stage. The text is our own, so it can be logged."""
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedExploration:
+    """Computed graph state ready for async cluster naming outside the compute slot."""
+
+    request: GraphExploreRequest
+    subgraph: Subgraph
+    intents: Intents
+    clustering: Clustering
+    archetypes: Archetypes
+    scores: Mapping[str, NodeOKScore]
+    ranked: tuple[LoadedPaper, ...]
+    layers: tuple[tuple[_Cluster, ...], ...]
+    paths: Mapping[str, tuple[int, ...]]
+    edges: tuple[GraphEdge, ...]
+    naming_inputs: tuple[dict[int, ClusterNamingInput], ...]
+    degraded: tuple[OptionalStage, ...]
+    start: float
+
+
 class GraphExplorePipeline:
     """Runs the stages in turn.
 
@@ -621,14 +647,40 @@ class GraphExplorePipeline:
         if not all(0 < seconds < inf for seconds in self._timeouts.values()):
             raise ValueError("timeouts must be positive and finite")
 
+    @property
+    def has_llm_namer(self) -> bool:
+        """Whether a language-model summarizer is configured on the namer."""
+        return self._namer.model_id is not None
+
     async def run(
-        self, request: GraphExploreRequest, *, generate_labels: bool = False
+        self,
+        request: GraphExploreRequest,
+        *,
+        generate_labels: bool = False,
+        use_label_cache: bool | None = None,
     ) -> GraphExploreResponse:
         """Explore the graph.
 
         ``generate_labels`` lets a language model improve the labels that the request asks for. That
-        costs money, so it is the server's decision and no part of the request.
+        costs money, so it is the server's decision and no part of the request. ``use_label_cache``
+        defaults to ``generate_labels`` so default runs stay pure c-TF-IDF, while callers can pass
+        ``generate_labels=False, use_label_cache=True`` to serve cached LLM labels on rate limits.
         """
+        cache_flag = generate_labels if use_label_cache is None else use_label_cache
+        prepared = await self.prepare(request, rich_naming=(generate_labels or cache_flag))
+        return await self.finish(
+            prepared,
+            generate_labels=generate_labels,
+            use_label_cache=cache_flag,
+        )
+
+    async def prepare(
+        self,
+        request: GraphExploreRequest,
+        *,
+        rich_naming: bool = True,
+    ) -> PreparedExploration:
+        """Run ClickHouse loading, clustering, scoring, layout, and CPU-bound naming prep."""
         start = perf_counter()
         subgraph = _checked(request, await self._loader.load(request))
         degraded: list[OptionalStage] = []
@@ -655,23 +707,60 @@ class GraphExplorePipeline:
         ranked, layers, paths, edges = await run_blocking(
             _prepare_layout, request, subgraph, intents, clustering, scores
         )
-        names = await self._name(request, layers, ranked, generate_labels)
-        return await run_blocking(
-            _build_response,
+        naming_inputs: tuple[dict[int, ClusterNamingInput], ...] = ()
+        if request.include_labels:
+            use_rich = rich_naming and self.has_llm_namer
+            documents = _cluster_documents(layers, ranked, archetypes, rich=use_rich)
+            naming_inputs = tuple(
+                await run_blocking(self._namer.prepare_inputs, documents, rich=use_rich)
+            )
+        return PreparedExploration(
             request=request,
             subgraph=subgraph,
             intents=intents,
             clustering=clustering,
             archetypes=archetypes,
             scores=scores,
-            ranked=ranked,
-            layers=layers,
+            ranked=tuple(ranked),
+            layers=tuple(tuple(layer) for layer in layers),
             paths=paths,
             edges=edges,
-            names=names,
-            namer_model_id=self._namer.model_id,
+            naming_inputs=naming_inputs,
             degraded=tuple(degraded),
             start=start,
+        )
+
+    async def finish(
+        self,
+        prepared: PreparedExploration,
+        *,
+        generate_labels: bool = False,
+        use_label_cache: bool = True,
+        naming_budget: float | None = None,
+    ) -> GraphExploreResponse:
+        """Resolve cluster names (async I/O only) and assemble the response."""
+        names = await self._resolve_names(
+            prepared,
+            generate=generate_labels,
+            use_cache=use_label_cache,
+            naming_budget=naming_budget,
+        )
+        return await run_blocking(
+            _build_response,
+            request=prepared.request,
+            subgraph=prepared.subgraph,
+            intents=prepared.intents,
+            clustering=prepared.clustering,
+            archetypes=prepared.archetypes,
+            scores=prepared.scores,
+            ranked=prepared.ranked,
+            layers=prepared.layers,
+            paths=prepared.paths,
+            edges=prepared.edges,
+            names=names,
+            namer_model_id=self._namer.model_id,
+            degraded=prepared.degraded,
+            start=prepared.start,
         )
 
     async def _expand(self, request: GraphExploreRequest, subgraph: Subgraph) -> Subgraph:
@@ -730,28 +819,84 @@ class GraphExplorePipeline:
         archetypes = _ARCHETYPES.validate_python(found.by_paper)
         return Archetypes(_model(found.model, used=bool(archetypes)), archetypes)
 
-    async def _name(
+    async def _resolve_names(
         self,
-        request: GraphExploreRequest,
-        layers: Sequence[Sequence[_Cluster]],
-        papers: Sequence[LoadedPaper],
+        prepared: PreparedExploration,
+        *,
         generate: bool,
+        use_cache: bool,
+        naming_budget: float | None = None,
     ) -> list[list[NamedCluster]]:
-        if not request.include_labels:
-            return [[UNNAMED] * len(layer) for layer in layers]
-        titles = {paper.id: _excerpt(paper.title) for paper in papers if paper.title}
-        documents = [
-            {
-                cluster_id: ClusterDocuments(
-                    member_ids=tuple(cluster.members),
-                    titles=tuple(titles[member] for member in cluster.members if member in titles),
-                )
-                for cluster_id, cluster in enumerate(layer)
-            }
-            for layer in layers
-        ]
-        named = await self._namer.name(documents, allow_llm=generate)
+        if not prepared.request.include_labels:
+            return [[UNNAMED] * len(layer) for layer in prepared.layers]
+        named = await self._namer.name_prepared(
+            prepared.naming_inputs,
+            allow_llm=generate,
+            use_cache=use_cache,
+            budget=naming_budget,
+        )
         return [[names[cluster_id] for cluster_id in range(len(names))] for names in named]
+
+
+def _cluster_documents(
+    layers: Sequence[Sequence[_Cluster]],
+    papers: Sequence[LoadedPaper],
+    archetypes: Archetypes,
+    *,
+    rich: bool = False,
+) -> list[dict[int, ClusterDocuments]]:
+    by_id = {paper.id: paper for paper in papers}
+    roles = None if archetypes.model is None else archetypes.by_paper
+    documents: list[dict[int, ClusterDocuments]] = []
+    for layer in layers:
+        layer_docs: dict[int, ClusterDocuments] = {}
+        for cluster_id, cluster in enumerate(layer):
+            if not rich:
+                titles = tuple(
+                    _excerpt(title) for member in cluster.members if (title := by_id[member].title)
+                )
+                layer_docs[cluster_id] = ClusterDocuments(
+                    member_ids=tuple(cluster.members),
+                    titles=titles,
+                    evidence_tier="public_metadata",
+                )
+                continue
+            evidences: list[PaperEvidence] = []
+            titles_list: list[str] = []
+            years: list[int] = []
+            citations: list[int] = []
+            for member in cluster.members:
+                paper = by_id[member]
+                if paper.year is not None:
+                    years.append(paper.year)
+                if paper.citation_count is not None:
+                    citations.append(paper.citation_count)
+                if paper.title:
+                    excerpt = _excerpt(paper.title)
+                    titles_list.append(excerpt)
+                    evidences.append(
+                        PaperEvidence(
+                            id=paper.id,
+                            title=excerpt,
+                            year=paper.year,
+                            citation_count=paper.citation_count,
+                        )
+                    )
+            role_pairs = (
+                tuple(sorted(_roles(cluster.members, roles).items())) if roles is not None else ()
+            )
+            layer_docs[cluster_id] = ClusterDocuments(
+                member_ids=tuple(cluster.members),
+                titles=tuple(titles_list),
+                parent_id=cluster.parent,
+                evidence_tier="public_metadata",
+                papers=tuple(evidences),
+                year_range=(min(years), max(years)) if years else None,
+                citation_spread=(min(citations), max(citations)) if citations else None,
+                archetype_counts=role_pairs,
+            )
+        documents.append(layer_docs)
+    return documents
 
 
 def _prepare_layout(

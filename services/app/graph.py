@@ -129,19 +129,19 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
         await sending.enter_async_context(limiter.admit(client, GRAPH))
         try:
             async with connected(request):
-                generate_labels = False
+                label_mode = "0"
                 if config.ok_graph_llm_labels and query.include_labels:
                     try:
                         limiter.spend(client, GRAPH_NAMING)
-                        generate_labels = True
+                        label_mode = "1"
                     except RateLimited:
-                        # Degrade gracefully to instant c-TF-IDF labels instead of failing.
-                        generate_labels = False
+                        # Serve cached LLM labels on budget exhaustion; c-TF-IDF on miss.
+                        label_mode = "cache"
                 auth = await _graph_authorization(config, config.ok_graph_url)
                 headers = {
                     "Authorization": auth,
                     "X-Request-ID": request.state.request_id,
-                    GENERATE_LABELS_HEADER: "1" if generate_labels else "0",
+                    GENERATE_LABELS_HEADER: label_mode,
                 }
                 if config.effective_graph_auth == "cloud_run":
                     headers["X-Serverless-Authorization"] = auth
