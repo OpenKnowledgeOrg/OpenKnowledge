@@ -456,6 +456,12 @@ paper search first and use its top results as seeds.
   well, in case its default changes. Never put `wait_end_of_query` in a profile. It is an HTTP
   parameter, not a setting, and ClickHouse does not start with it. The profile must also limit
   execution time, memory and concurrent queries.
+- **Similarity to the seeds:** off by default. `OK_GRAPH_VECTOR_RUN=granite-r2-v1` makes relevance
+  in the OK-Score the scaled cosine to the most similar seed. The ClickHouse user then also needs
+  `SELECT` on `paper_vectors`. If the vectors fail, take over two seconds or cover none of the
+  seeds, the score does without them. Otherwise a paper without a vector keeps its cosine from the
+  search. Without that it gets 0 for relevance, as if it were unrelated, so embed new papers before
+  they reach `papers_slim`.
 - **Browser proxy (`ok-app`):** `POST /api/v1/graph/explore` applies the same edge and origin
   checks as paper search. It needs an account even with `OK_PUBLIC_SEARCH=true`, because one graph
   costs far more than a search. `OK_PUBLIC_GRAPH=true` opens it to everybody. That switch is off by
