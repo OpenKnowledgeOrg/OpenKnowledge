@@ -1060,7 +1060,9 @@ async def submit_vector_index(
             progress,
             jobs,
             reader,
-            execution=lambda: admission.execution(release_on_exception=True),
+            execution=lambda mode: admission.execution(
+                release_on_exception=True, release_on_cancel=mode == "read"
+            ),
             curated_bucket=settings.vector_curated_bucket,
             artifacts_prefix=settings.vector_artifacts_prefix,
             image_digest=settings.image_digest,
@@ -1092,7 +1094,9 @@ async def reconcile_vector_index(
         return await reconcile_vector_generation(
             service,
             progress,
-            execution=lambda: admission.execution(release_on_exception=True),
+            execution=lambda mode: admission.execution(
+                release_on_exception=True, release_on_cancel=mode == "read"
+            ),
             collection=collection,
             jobs=jobs,
             shard_reader=gcs.GcsVectorShardReader(store),

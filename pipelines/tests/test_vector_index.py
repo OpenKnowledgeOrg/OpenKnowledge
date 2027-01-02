@@ -216,7 +216,9 @@ async def test_submit_and_reconcile_enforces_complete_shards_and_releases_admiss
             progress,
             jobs,
             artifacts,
-            execution=lambda: admission.execution(release_on_exception=True),
+            execution=lambda mode: admission.execution(
+                release_on_exception=True, release_on_cancel=mode == "read"
+            ),
             curated_bucket="example-project-curated",
             artifacts_prefix="vectors/generations",
             image_digest="sha256:" + "a" * 64,
@@ -243,7 +245,9 @@ async def test_submit_and_reconcile_enforces_complete_shards_and_releases_admiss
         return await reconcile_vector_generation(
             service,
             progress,
-            execution=lambda: admission.execution(release_on_exception=True),
+            execution=lambda mode: admission.execution(
+                release_on_exception=True, release_on_cancel=mode == "read"
+            ),
             collection=submitted.collection,
             jobs=jobs,
             shard_reader=artifacts,

@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
+from typing import Literal
 
 from prefect import get_run_logger
 from pydantic import BaseModel
@@ -69,7 +70,7 @@ async def submit_vector_generation(
     jobs: VectorBatchJobs,
     shard_reader: VectorShardReader,
     *,
-    execution: Callable[[], AbstractAsyncContextManager[None]],
+    execution: Callable[[Literal["read", "write"]], AbstractAsyncContextManager[None]],
     curated_bucket: BucketName,
     artifacts_prefix: str,
     image_digest: ImageDigest,
@@ -83,7 +84,7 @@ async def submit_vector_generation(
 ) -> VectorIndexResult:
     """Thin control-VM flow: plan, write pinned GCS manifest, prepare Qdrant, submit Batch."""
     contract = service.contract
-    async with execution():
+    async with execution("read"):
         state = await progress.state(contract.embedding_run)
         if target_free_bytes is not None:
             state = state.model_copy(update={"target_free_bytes": target_free_bytes})
@@ -170,7 +171,7 @@ async def submit_vector_generation(
                 await export_metadata(gen_manifest, shard)
     remaining = tuple(remaining_list)
 
-    async with execution():
+    async with execution("read" if current else "write"):
         if current or len(remaining) < len(all_shards):
             found = await service.inspect(plan.collection)
             if found is None or found.points_count is None or found.points_count < expected:
@@ -247,7 +248,7 @@ async def reconcile_vector_generation(
     service: VectorIndexService,
     progress: VectorIndexedProgress,
     *,
-    execution: Callable[[], AbstractAsyncContextManager[None]],
+    execution: Callable[[Literal["read", "write"]], AbstractAsyncContextManager[None]],
     collection: str,
     jobs: VectorBatchJobs,
     shard_reader: VectorShardReader,
@@ -327,7 +328,7 @@ async def reconcile_vector_generation(
         raise VectorRejected(
             f"invalid expected point count, shard receipts total {derived_expected}"
         )
-    async with execution():
+    async with execution("read"):
         await _verify_source(progress, plan)
 
     # 3. Long HNSW optimization AND optional snapshot run OUTSIDE admission so deploys can drain.
@@ -348,7 +349,7 @@ async def reconcile_vector_generation(
         snapshot_name = snap.snapshot_name
 
     # 4. Acquire admission briefly only to re-verify source parity, switch alias, and mark complete.
-    async with execution():
+    async with execution("write"):
         await _verify_source(progress, plan)
         if await jobs.active_vector_jobs(collection):
             raise VectorRejected(f"Batch workers still active for {collection!r}")
