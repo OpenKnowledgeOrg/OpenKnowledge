@@ -130,6 +130,7 @@ def test_only_plain_pairs_of_specific_names_are_accepted() -> None:
         {"short_name": "Graph Networks for Ranking and Predicting Links"},
         {"short_name": "![image](https://example.org) graph networks"},
         {"short_name": "Advances in Conversational Recommender Systems"},
+        {"short_name": "Advancement in Citation Networks"},
         {"short_name": "“**Recent Advances in Graph Networks**”"},
         {"short_name": "__Advancements__ in Citation Networks"},
         {"long_name": "Predicting Citation Links"},
