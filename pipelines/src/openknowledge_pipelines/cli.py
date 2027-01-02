@@ -75,7 +75,11 @@ from openknowledge_pipelines.settings import (
     OpenAlexBatchSettings,
     OpenAlexSettings,
     PipelineSettings,
+    QdrantVectorSettings,
     SearchSettings,
+    VectorBatchSettings,
+    VectorExportSettings,
+    VectorIndexSettings,
     VectorLoadSettings,
     WatchdogSettings,
 )
@@ -124,6 +128,9 @@ SETTING_RULES = {
     "OKP_CLICKHOUSE_URL": "OKP_CLICKHOUSE_URL must be an http or https URL",
     "OKP_OPENSEARCH_URL": (
         "OKP_OPENSEARCH_URL must be an http or https URL without a user or password"
+    ),
+    "OKP_QDRANT_URL": (
+        "OKP_QDRANT_URL requires HTTPS outside localhost and must not contain credentials"
     ),
 }
 MISSING_KEY = (
@@ -1585,6 +1592,190 @@ def serve_index() -> None:
     serve()
 
 
+@main.group()
+def vector() -> None:
+    """Immutable vector generation indexing and Qdrant lifecycle commands."""
+
+
+@vector.command(
+    "export-metadata",
+    help="Export live papers metadata for one corpus ID shard range to Parquet.",
+)
+@click.option("--shard", type=click.IntRange(min=0), required=True)
+@click.option("--shard-width", type=click.IntRange(min=1), default=100_000, show_default=True)
+@click.option(
+    "--output",
+    "output_path",
+    type=click.Path(dir_okay=False, path_type=Path),
+    required=True,
+)
+@click.option(
+    "--include-live-abstract",
+    is_flag=True,
+    help="Join paper_abstract_best (with shared-work exclusion) for live has_abstract.",
+)
+def vector_export_metadata(
+    shard: int, shard_width: int, output_path: Path, include_live_abstract: bool
+) -> None:
+    from openknowledge_pipelines import admission, deployments
+
+    settings = _settings(VectorExportSettings)
+    _require_managed_server((deployments.LOAD_LIMIT,))
+    low = shard * shard_width
+    high = (shard + 1) * shard_width - 1
+
+    class _Exported(BaseModel):
+        shard: int
+        low: int
+        high: int
+        output: str
+
+    async def run() -> BaseModel:
+        async with (
+            deployments.one_clickhouse_reader(),
+            admission.execution(release_on_exception=True, release_on_cancel=True),
+            bootstrap.open_vector_metadata_exporter(settings) as exporter,
+        ):
+            await exporter.export_metadata(
+                low=low,
+                high=high,
+                file=output_path,
+                include_live_abstract=include_live_abstract,
+            )
+        return _Exported(shard=shard, low=low, high=high, output=str(output_path))
+
+    _run_managed(run)
+
+
+@vector.command(
+    "load-shard",
+    help="Cloud Batch worker: load one pinned GCS fp16 shard using the generation plan.json.",
+)
+@click.option("--collection", required=True)
+@click.option("--generation-id", required=True)
+@click.option("--run", "embedding_run", required=True)
+@click.option("--bucket", "curated_bucket", required=True)
+@click.option("--artifacts-prefix", default="vectors/generations", show_default=True)
+@click.option("--shard", type=click.IntRange(min=0), default=None)
+@click.option("--expected-vectors-generation", type=click.IntRange(min=1), default=None)
+@click.option("--corpus-mean-sha256", default=None)
+def vector_load_shard(
+    collection: str,
+    generation_id: str,
+    embedding_run: str,
+    curated_bucket: str,
+    artifacts_prefix: str,
+    shard: int | None,
+    expected_vectors_generation: int | None,
+    corpus_mean_sha256: str | None,
+) -> None:
+    from openknowledge_core.vectors import LoadVectorShard
+
+    selected_shard = shard if shard is not None else _embed_worker()
+    if selected_shard is None:
+        raise click.UsageError(
+            "pass --shard or use a Batch task with OKP_SHARDS and BATCH_TASK_INDEX"
+        )
+
+    command = _command(
+        LoadVectorShard,
+        {},
+        collection=collection,
+        generation_id=generation_id,
+        embedding_run=embedding_run,
+        curated_bucket=curated_bucket,
+        artifacts_prefix=artifacts_prefix,
+        shard=selected_shard,
+        expected_vectors_generation=expected_vectors_generation,
+        corpus_mean_sha256=corpus_mean_sha256,
+    )
+    settings = _settings(QdrantVectorSettings)
+
+    async def run() -> BaseModel:
+        async with bootstrap.open_vector_shard_service(settings) as service:
+            return await service.load_shard(command)
+
+    if shard is None:
+        _run(run, admission_required=False)
+        return
+    from openknowledge_pipelines import deployments
+
+    _require_managed_server((deployments.QDRANT_LIMIT,))
+
+    async def guarded() -> BaseModel:
+        async with deployments.one_qdrant_writer():
+            return await run()
+
+    _run_managed(guarded)
+
+
+@vector.command("submit", help="Plan, prepare Qdrant, and submit a Cloud Batch vector load job.")
+def vector_submit() -> None:
+    from openknowledge_pipelines import deployments
+
+    _require_managed_server((deployments.QDRANT_LIMIT, deployments.LOAD_LIMIT))
+    _settings(VectorBatchSettings)
+    _run_managed(deployments.vector_index_submit)
+
+
+@vector.command(
+    "finalize",
+    help="Finalize a loaded Qdrant collection outside admission, then verify and publish alias.",
+)
+@click.option("--collection", required=True)
+@click.option("--expected-points", type=click.IntRange(min=0), default=None)
+@click.option("--take-snapshot", is_flag=True)
+def vector_finalize(collection: str, expected_points: int | None, take_snapshot: bool) -> None:
+    from openknowledge_pipelines import deployments
+
+    _require_managed_server((deployments.QDRANT_LIMIT,))
+    _settings(VectorBatchSettings)
+    _run_managed(
+        lambda: deployments.vector_index_reconcile(
+            collection=collection,
+            expected_points=expected_points,
+            take_snapshot=take_snapshot,
+        )
+    )
+
+
+@vector.command("inspect", help="Inspect a Qdrant collection's health, exact counts, and alias.")
+@click.option("--collection", required=True)
+def vector_inspect(collection: str) -> None:
+    settings = _settings(VectorIndexSettings)
+
+    async def run() -> BaseModel:
+        async with bootstrap.open_vector_service(settings) as (service, _):
+            found = await service.inspect(collection)
+            if found is None:
+                raise click.ClickException(f"Qdrant collection {collection!r} does not exist")
+            return found
+
+    _run(run, admission_required=False)
+
+
+@vector.command("snapshot", help="Create a backend snapshot of a Qdrant collection.")
+@click.option("--collection", required=True)
+def vector_snapshot(collection: str) -> None:
+    from openknowledge_core.vectors import SnapshotVectorGeneration
+
+    command = _command(SnapshotVectorGeneration, {}, collection=collection)
+    settings = _settings(VectorIndexSettings)
+
+    from openknowledge_pipelines import deployments
+
+    _require_managed_server((deployments.QDRANT_LIMIT,))
+
+    async def run() -> BaseModel:
+        async with (
+            deployments.one_qdrant_writer(),
+            bootstrap.open_vector_service(settings) as (service, _),
+        ):
+            return await service.snapshot(command)
+
+    _run_managed(run)
+
+
 @main.command(help=SERVE_HELP, short_help=SERVE_HELP)
 def serve() -> None:
     _settings(BatchSettings)
@@ -1617,6 +1808,8 @@ def _settings[S: CommonSettings](kind: type[S]) -> S:
 
 def _setting_problem(error: Any) -> str:  # noqa: ANN401 - pydantic's ErrorDetails
     field = ".".join(str(part) for part in error["loc"])
+    if not field:
+        return str(error["msg"]).removeprefix("Value error, ")
     prefix = PipelineSettings.model_config.get("env_prefix", "")
     name = field if field.isupper() else f"{prefix}{field}".upper()
     if error["type"] == "missing":

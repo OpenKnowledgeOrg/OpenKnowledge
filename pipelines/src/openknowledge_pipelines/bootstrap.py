@@ -9,13 +9,23 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from importlib.metadata import version
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
-from openknowledge_adapters import batch, clickhouse, gcs, openalex, opensearch, semantic_scholar
+from openknowledge_adapters import (
+    batch,
+    clickhouse,
+    gcs,
+    openalex,
+    opensearch,
+    qdrant,
+    semantic_scholar,
+)
 from openknowledge_adapters.clickhouse.embedding_index import write_index
 from openknowledge_contracts.datasets import DatasetName, ReleaseId
-from openknowledge_contracts.manifests import TRANSFORM_VERSION, Producer
+from openknowledge_contracts.manifests import TRANSFORM_VERSION, ObjectPath, Producer
 from openknowledge_contracts.sources import SOURCES
+from openknowledge_contracts.vectors import PAPERS_VECTORS, VectorContract
 from openknowledge_core.citation_intent import CitationIntentScoringService, ScorerUnavailable
 from openknowledge_core.duplicates import (
     DetectJob,
@@ -38,6 +48,7 @@ from openknowledge_core.embedding_runs import (
     ShardEmbedding,
     VectorLoad,
 )
+from openknowledge_core.embedding_runs.models import ValidationReport
 from openknowledge_core.embeddings import (
     ConvertJobs,
     EmbeddingConversion,
@@ -62,6 +73,12 @@ from openknowledge_core.ingestion.ports import LoadTelemetry, ReadTables
 from openknowledge_core.ingestion.s2orc_contexts import S2orcContextsLoad
 from openknowledge_core.search import IndexPapers, SearchIndexService
 from openknowledge_core.search.commands import IndexPapersResult
+from openknowledge_core.vectors import (
+    VectorArray,
+    VectorGenerationManifest,
+    VectorIndexService,
+    load_corpus_mean,
+)
 from openknowledge_pipelines.settings import (
     BatchJobSettings,
     BatchSettings,
@@ -77,8 +94,12 @@ from openknowledge_pipelines.settings import (
     OpenAlexBatchSettings,
     OpenAlexSettings,
     PipelineSettings,
+    QdrantVectorSettings,
     SearchSettings,
     SyncSettings,
+    VectorBatchSettings,
+    VectorExportSettings,
+    VectorIndexSettings,
     VectorLoadSettings,
     WatchdogSettings,
 )
@@ -90,6 +111,7 @@ if TYPE_CHECKING:
     from openknowledge_pipelines.flows.s2_load import S2LoadFlows
     from openknowledge_pipelines.flows.s2_sync import SyncServices
     from openknowledge_pipelines.flows.search_index import SearchIndexResult
+    from openknowledge_pipelines.flows.vector_index import VectorIndexResult
     from openknowledge_pipelines.flows.watchdog import WatchdogFlow
 
 
@@ -842,3 +864,232 @@ async def open_citation_intent_scorer(
     )
     async with citation_intent.connect(config) as scorer:
         yield CitationIntentScoringService(scorer)
+
+
+def _qdrant(settings: QdrantVectorSettings) -> qdrant.QdrantConfig:
+    return qdrant.QdrantConfig(
+        url=settings.qdrant_url,
+        api_key=settings.qdrant_api_key,
+        ca_cert=settings.qdrant_ca_cert,
+        timeout_seconds=settings.qdrant_timeout_seconds,
+        upsert_timeout_seconds=settings.qdrant_upsert_timeout_seconds,
+        snapshot_timeout_seconds=settings.qdrant_snapshot_timeout_seconds,
+        rescore_oversampling=settings.qdrant_rescore_oversampling,
+    )
+
+
+def vector_contract(settings: VectorIndexSettings) -> VectorContract:
+    """Build the runtime ``VectorContract`` from environment settings."""
+    return VectorContract(
+        name=PAPERS_VECTORS.name,
+        version=PAPERS_VECTORS.version,
+        alias=PAPERS_VECTORS.alias,
+        embedding_run=settings.vector_embedding_run,
+        dim=PAPERS_VECTORS.dim,
+        distance=PAPERS_VECTORS.distance,
+        transform_mode=settings.vector_transform_mode,
+        corpus_mean_sha256=settings.vector_corpus_mean_sha256,
+        has_abstract_source=PAPERS_VECTORS.has_abstract_source,
+        payload_schema_version=PAPERS_VECTORS.payload_schema_version,
+        payload_fields=PAPERS_VECTORS.payload_fields,
+        collection_spec=settings.collection_spec,
+    )
+
+
+def _load_vector_corpus_mean(
+    settings: VectorIndexSettings, contract: VectorContract
+) -> VectorArray | None:
+    if contract.transform_mode != "corpus_centered":
+        return None
+    if not settings.vector_corpus_mean_path:
+        raise ValueError(
+            "OKP_VECTOR_CORPUS_MEAN_PATH is required when OKP_VECTOR_TRANSFORM_MODE=corpus_centered"
+        )
+    return load_corpus_mean(
+        Path(settings.vector_corpus_mean_path),
+        dim=contract.dim,
+        expected_sha256=contract.corpus_mean_sha256,
+    )
+
+
+def _vector_batch(settings: VectorBatchSettings) -> batch.VectorBatchConfig:
+    return batch.VectorBatchConfig(
+        project=settings.batch_project,
+        region=settings.batch_region,
+        service_account=settings.vector_batch_service_account,
+        network=settings.batch_network,
+        subnetwork=settings.vector_batch_subnetwork,
+        image_repository=settings.vector_batch_image_repository,
+        qdrant_api_key_secret=settings.vector_batch_qdrant_api_key_secret,
+        qdrant_ca_cert_secret=settings.vector_batch_qdrant_ca_cert_secret,
+        machine_type=settings.vector_batch_machine_type,
+        provisioning_model=settings.vector_batch_provisioning_model,
+        parallelism=settings.vector_batch_parallelism,
+        max_run_seconds=settings.vector_batch_max_run_seconds,
+        max_retries=settings.vector_batch_max_retries,
+        boot_disk_gb=settings.vector_batch_boot_disk_gb,
+    )
+
+
+def _vector_export_limits(settings: VectorExportSettings) -> clickhouse.ExportLimits:
+    return clickhouse.ExportLimits(
+        read_bytes_per_second=settings.vector_read_bytes_per_second,
+        direct_io=False,
+        max_seconds=settings.vector_export_part_seconds,
+    )
+
+
+@asynccontextmanager
+async def open_vector_metadata_exporter(
+    settings: VectorExportSettings,
+) -> AsyncGenerator[clickhouse.ClickHouseVectorSource, None]:
+    async with clickhouse.connect(
+        _clickhouse(settings, settings.clickhouse_read_timeout_seconds),
+        export_limits=_vector_export_limits(settings),
+    ) as ch:
+        yield ch.vectors
+
+
+@asynccontextmanager
+async def open_vector_shard_service(
+    settings: QdrantVectorSettings,
+) -> AsyncGenerator[VectorIndexService, None]:
+    """Open GCS fp16 shard reader + Qdrant sink for Batch shard workers (no ClickHouse)."""
+    # load_shard validates the pinned plan and fetches its mean from GCS.
+    async with (
+        gcs.connect(_gcs(settings)) as store,
+        qdrant.connect(_qdrant(settings)) as qd,
+    ):
+        yield VectorIndexService(
+            sink=qd.sink,
+            shard_reader=gcs.GcsVectorShardReader(store),
+        )
+
+
+@asynccontextmanager
+async def open_vector_service(
+    settings: VectorIndexSettings,
+) -> AsyncGenerator[tuple[VectorIndexService, clickhouse.ClickHouseVectorIndexed], None]:
+    """Open Qdrant sink + ClickHouse progress/source for finalize, inspect, publish, snapshot."""
+    contract = vector_contract(settings)
+    mean = _load_vector_corpus_mean(settings, contract)
+    async with (
+        clickhouse.connect(
+            _clickhouse(settings, settings.clickhouse_read_timeout_seconds),
+            export_limits=_vector_export_limits(settings),
+        ) as ch,
+        qdrant.connect(_qdrant(settings), contract=contract, corpus_mean=mean) as qd,
+    ):
+        service = VectorIndexService(
+            sink=qd.sink,
+            source=ch.vectors,
+            contract=contract,
+            corpus_mean=mean,
+            snapshots=qd.sink,
+        )
+        yield service, ch.vector_indexed
+
+
+async def submit_vector_index(
+    settings: VectorBatchSettings,
+    *,
+    one_clickhouse_reader: Callable[[], AbstractAsyncContextManager[None]],
+) -> VectorIndexResult:
+    from openknowledge_pipelines import admission
+    from openknowledge_pipelines.flows.vector_index import submit_vector_generation
+
+    async with (
+        gcs.connect(_gcs(settings)) as store,
+        open_vector_service(settings) as (service, progress),
+        open_vector_metadata_exporter(settings) as exporter,
+        batch.connect_vectors(_vector_batch(settings)) as jobs,
+    ):
+        reader = gcs.GcsVectorShardReader(store)
+        raw_report = await reader.read_bytes(
+            settings.vector_curated_bucket, settings.vector_validation_report_key
+        )
+        report = ValidationReport.model_validate_json(raw_report)
+        run = await reader.run_config(service.contract.embedding_run)
+
+        async def export_metadata(manifest: VectorGenerationManifest, shard: int) -> None:
+            with TemporaryDirectory() as tmp:
+                file = Path(tmp) / "metadata.parquet"
+                async with (
+                    one_clickhouse_reader(),
+                    admission.execution(release_on_exception=True, release_on_cancel=True),
+                ):
+                    await exporter.export_metadata(
+                        low=shard * run.shard_width,
+                        high=(shard + 1) * run.shard_width - 1,
+                        file=file,
+                        expected=manifest,
+                        include_live_abstract=service.contract.has_abstract_source
+                        == "live_paper_abstract_best",
+                    )
+                path = ObjectPath(
+                    bucket=settings.vector_curated_bucket,
+                    name=f"{manifest.metadata_prefix}/shard-{shard:06d}.parquet",
+                )
+                if (
+                    await store.create(
+                        path, file.read_bytes(), content_type="application/vnd.apache.parquet"
+                    )
+                    is None
+                ):
+                    raise IngestionError(
+                        f"metadata appeared concurrently at {path}; retry submission"
+                    )
+
+        return await submit_vector_generation(
+            service,
+            progress,
+            jobs,
+            reader,
+            execution=lambda mode: admission.execution(
+                release_on_exception=True, release_on_cancel=mode == "read"
+            ),
+            curated_bucket=settings.vector_curated_bucket,
+            artifacts_prefix=settings.vector_artifacts_prefix,
+            image_digest=settings.image_digest,
+            qdrant_url=str(settings.qdrant_url),
+            corpus_mean_key=settings.vector_corpus_mean_key,
+            validation_report=report,
+            export_metadata=export_metadata,
+            target_free_bytes=settings.vector_target_free_bytes,
+            min_expected_vectors=settings.vector_min_expected_papers,
+            required_free_bytes=settings.vector_required_free_bytes,
+        )
+
+
+async def reconcile_vector_index(
+    settings: VectorBatchSettings,
+    *,
+    collection: str,
+    expected_points: int | None = None,
+    take_snapshot: bool = False,
+) -> VectorIndexResult:
+    from openknowledge_pipelines import admission
+    from openknowledge_pipelines.flows.vector_index import reconcile_vector_generation
+
+    async with (
+        open_vector_service(settings) as (service, progress),
+        gcs.connect(_gcs(settings)) as store,
+        batch.connect_vectors(_vector_batch(settings)) as jobs,
+    ):
+        return await reconcile_vector_generation(
+            service,
+            progress,
+            execution=lambda mode: admission.execution(
+                release_on_exception=True, release_on_cancel=mode == "read"
+            ),
+            collection=collection,
+            jobs=jobs,
+            shard_reader=gcs.GcsVectorShardReader(store),
+            curated_bucket=settings.vector_curated_bucket,
+            artifacts_prefix=settings.vector_artifacts_prefix,
+            expected_points=expected_points,
+            min_expected_papers=settings.vector_min_expected_papers,
+            take_snapshot=take_snapshot,
+            poll_interval_seconds=settings.vector_poll_interval_seconds,
+            wait_timeout_seconds=settings.vector_wait_timeout_seconds,
+        )

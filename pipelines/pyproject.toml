@@ -9,7 +9,7 @@ dependencies = [
     "anyio>=4.16.0,<5",
     "click>=8,<9",
     "httpx>=0.28,<1",
-    "openknowledge-adapters[batch,clickhouse,duckdb,gcs,opensearch,semantic-scholar]",
+    "openknowledge-adapters[batch,clickhouse,duckdb,gcs,opensearch,qdrant,semantic-scholar]",
     "openknowledge-contracts",
     "openknowledge-core",
     "pydantic>=2.11,<3",

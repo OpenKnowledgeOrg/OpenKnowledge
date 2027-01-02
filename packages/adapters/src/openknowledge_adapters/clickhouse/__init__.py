@@ -24,6 +24,8 @@ from openknowledge_adapters.clickhouse.s2orc_contexts import ClickHouseS2orcCont
 from openknowledge_adapters.clickhouse.search import ClickHouseSearchSource
 from openknowledge_adapters.clickhouse.tables import ClickHouseAppliedReleases, ClickHouseTables
 from openknowledge_adapters.clickhouse.telemetry import ClickHouseLoadTelemetry
+from openknowledge_adapters.clickhouse.vector_indexed import ClickHouseVectorIndexed
+from openknowledge_adapters.clickhouse.vectors import ClickHouseVectorSource
 
 
 def keepalive_options() -> list[tuple[int, int, int]]:
@@ -54,6 +56,8 @@ class ClickHouse(NamedTuple):
     paper_vectors: Callable[[str], ClickHousePaperVectors]
     """The vectors of one embedding run, by its name."""
     s2orc_contexts: ClickHouseS2orcContexts
+    vectors: ClickHouseVectorSource
+    vector_indexed: ClickHouseVectorIndexed
 
 
 @asynccontextmanager
@@ -102,6 +106,8 @@ async def connect(
             embedding_inputs=ClickHouseEmbeddingInputs(client, export_limits or ExportLimits()),
             paper_vectors=partial(ClickHousePaperVectors, client),
             s2orc_contexts=ClickHouseS2orcContexts(client),
+            vectors=ClickHouseVectorSource(client, export_limits or ExportLimits()),
+            vector_indexed=ClickHouseVectorIndexed(client),
         )
 
 
@@ -115,6 +121,8 @@ __all__ = [
     "ClickHousePaperVectors",
     "ClickHouseSearchSource",
     "ClickHouseTables",
+    "ClickHouseVectorIndexed",
+    "ClickHouseVectorSource",
     "ExportLimits",
     "connect",
 ]

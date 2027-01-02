@@ -30,7 +30,7 @@ type Catalog = dict[str, list[dict[str, Any]]]
 
 # Tables that hold no dataset: which objects were loaded into which table, and which release each
 # table holds.
-BOOKKEEPING = {"loads", "applied", "indexed"}
+BOOKKEEPING = {"loads", "applied", "indexed", "vector_indexed"}
 DERIVED = {
     "papers_slim",
     "citation_edges_out",

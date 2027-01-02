@@ -27,6 +27,7 @@ ALLOWED_FEATURES = {
     "embeddings",
     "ingestion",
     "search",
+    "vectors",
 }
 ALLOWED_ADAPTERS = {
     "citation_intent",
@@ -37,6 +38,7 @@ ALLOWED_ADAPTERS = {
     "batch",
     "duckdb",
     "opensearch",
+    "qdrant",
     "encoders",
 }
 ALLOWED_EXTRAS = {
@@ -47,6 +49,7 @@ ALLOWED_EXTRAS = {
     "batch",
     "duckdb",
     "opensearch",
+    "qdrant",
     "encoder-gpu",
     "encoder-cpu",
 }
@@ -169,6 +172,7 @@ def providers(name: str, modules: dict[str, set[str]]) -> set[str]:
         ("openknowledge_adapters", "batch", "batch"),
         ("openknowledge_adapters", "duckdb", "duckdb"),
         ("openknowledge_adapters", "opensearch", "opensearch"),
+        ("openknowledge_adapters", "qdrant", "qdrant"),
         ("openknowledge_adapters", "encoders", "encoder-cpu"),
         ("openknowledge_adapters", "citation_intent", "encoder-cpu"),
         ("openknowledge_pipelines", None, None),

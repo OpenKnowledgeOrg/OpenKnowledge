@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Literal
+from dataclasses import replace
+from typing import Literal, Self
 
 from pydantic import (
     Field,
@@ -10,11 +11,14 @@ from pydantic import (
     PositiveFloat,
     PositiveInt,
     SecretStr,
+    ValidationInfo,
     field_validator,
+    model_validator,
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from openknowledge_contracts.manifests import BucketName, ImageDigest
+from openknowledge_contracts.vectors import PAPERS_VECTORS, CollectionSpec
 from openknowledge_core.duplicates import DetectMachineType
 from openknowledge_core.ingestion.coordinator import SyncCommand
 from openknowledge_core.ingestion.models import ApiKey
@@ -237,3 +241,110 @@ class CitationIntentSettings(CommonSettings):
     citation_intent_batch_size: int = Field(default=32, ge=1, le=1024)
     citation_intent_require_gpu: bool = False
     citation_intent_allow_unapproved: bool = False
+
+
+class QdrantVectorSettings(CommonSettings):
+    """Qdrant-only settings for Cloud Batch shard workers (no ClickHouse credentials needed)."""
+
+    qdrant_url: HttpUrl
+    qdrant_ca_cert: SecretStr | None = None
+    qdrant_api_key: SecretStr | None = Field(default=None, validation_alias="QDRANT_API_KEY")
+    qdrant_timeout_seconds: PositiveFloat = 15.0
+    qdrant_upsert_timeout_seconds: PositiveFloat = 120.0
+    qdrant_snapshot_timeout_seconds: PositiveFloat = 1800.0
+    qdrant_rescore_oversampling: PositiveFloat = 4.0
+    vector_poll_interval_seconds: PositiveFloat = 5.0
+    vector_wait_timeout_seconds: PositiveFloat = 14_400.0
+    """HNSW timeout for pilots. Set explicitly for larger builds."""
+
+    @field_validator("qdrant_url")
+    @classmethod
+    def _qdrant_url_without_credentials(cls, url: HttpUrl) -> HttpUrl:
+        if url.username is not None or url.password is not None:
+            raise ValueError("must not carry a user or password")
+        if url.scheme == "http" and url.host not in ("localhost", "127.0.0.1", "[::1]"):
+            raise ValueError("Qdrant requires HTTPS outside localhost")
+        return url
+
+
+class VectorExportSettings(ClickHouseSettings):
+    """Limits for exporting metadata independently of the Qdrant generation."""
+
+    vector_read_bytes_per_second: PositiveInt = 60_000_000
+    vector_export_part_seconds: PositiveInt = 3600
+
+
+class VectorIndexSettings(QdrantVectorSettings, VectorExportSettings):
+    """Control must select storage explicitly. Workers read the generation plan."""
+
+    vector_curated_bucket: BucketName | None = None
+    vector_artifacts_prefix: str = "vectors/generations"
+    vector_embedding_run: str = "granite-r2-v1"
+    vector_transform_mode: Literal["raw", "corpus_centered"] = "raw"
+    vector_corpus_mean_path: str | None = None
+    """Path to immutable float32 .npy corpus mean when vector_transform_mode=corpus_centered."""
+    vector_corpus_mean_sha256: str | None = None
+    vector_shards: PositiveInt = 4
+    vector_quantization_mode: Literal["binary", "scalar", "turbo"]
+    vector_quantization_bits: Literal["1bit", "1.5bit", "2bit", "int8"]
+    vector_quantization_always_ram: bool
+    vector_use_memory_tiers: bool
+    """Require Qdrant 1.20+ memory tiers when True (with vector_quantization_mode='turbo')."""
+    vector_datatype: Literal["float16", "float32", "turbo8", "turbo4"]
+
+    @property
+    def collection_spec(self) -> CollectionSpec:
+        return replace(
+            PAPERS_VECTORS.collection_spec,
+            shards=self.vector_shards,
+            vector_datatype=self.vector_datatype,
+            quantization_mode=self.vector_quantization_mode,
+            quantization_bits=self.vector_quantization_bits,
+            quantization_always_ram=self.vector_quantization_always_ram,
+            use_memory_tiers=self.vector_use_memory_tiers,
+        )
+
+    @model_validator(mode="after")
+    def _validate_storage(self) -> Self:
+        # Apply the contract's cross-field rules before acquiring a writer or opening clients.
+        _ = self.collection_spec
+        return self
+
+
+class VectorBatchSettings(VectorIndexSettings):
+    """Thin control-VM Prefect orchestration submitting sharded vector loads to Cloud Batch."""
+
+    vector_curated_bucket: BucketName  # pyright: ignore[reportIncompatibleVariableOverride, reportGeneralTypeIssues]
+    image_digest: ImageDigest  # pyright: ignore[reportIncompatibleVariableOverride, reportGeneralTypeIssues]
+    batch_project: str
+    batch_region: str
+    batch_network: str
+    vector_validation_report_key: str
+    vector_min_expected_papers: PositiveInt
+    vector_required_free_bytes: PositiveInt
+    vector_target_free_bytes: PositiveInt
+    """Free bytes measured on the Qdrant data volume before this submission or resume."""
+    vector_batch_service_account: str
+    vector_batch_subnetwork: str
+    vector_batch_image_repository: str
+    vector_batch_qdrant_api_key_secret: str | None = None
+    vector_batch_qdrant_ca_cert_secret: str | None = Field(
+        default=None, pattern=r"^projects/[^/]+/secrets/[^/]+/versions/[1-9][0-9]*$"
+    )
+
+    vector_batch_machine_type: str = "e2-standard-4"
+    vector_batch_provisioning_model: Literal["SPOT", "STANDARD"] = "SPOT"
+    vector_batch_parallelism: PositiveInt = 4
+    vector_batch_max_run_seconds: PositiveInt = 3600
+    vector_batch_max_retries: int = Field(2, ge=0, le=10)
+    vector_batch_boot_disk_gb: PositiveInt = 32
+    vector_corpus_mean_key: str | None = None
+    """GCS key inside vector_curated_bucket for the immutable .npy corpus mean artifact."""
+
+    @field_validator("vector_batch_qdrant_ca_cert_secret")
+    @classmethod
+    def _pinned_worker_ca(cls, ref: str | None, info: ValidationInfo) -> str | None:
+        url = info.data.get("qdrant_url")
+        if isinstance(url, HttpUrl) and url.scheme == "https" and ref is None:
+            raise ValueError("HTTPS workers require a pinned Secret Manager CA version")
+        return ref

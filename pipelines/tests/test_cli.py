@@ -222,6 +222,8 @@ def test_serve_offers_the_load_flow_by_module_path(monkeypatch: pytest.MonkeyPat
         deployments.s2_build_read_tables,
         deployments.duplicates_export,
         deployments.duplicates_detect,
+        deployments.vector_index_submit,
+        deployments.vector_index_reconcile,
         deployments.s2_batch_download,
         deployments.s2_batch_download_diff,
         deployments.s2_batch_download_fulltext,
@@ -233,9 +235,9 @@ def test_serve_offers_the_load_flow_by_module_path(monkeypatch: pytest.MonkeyPat
         deployments.openalex_release_check,
         deployments.watchdog,
     ]
-    assert [found.concurrency_limit for found in served] == [1] * 15 + [None]
+    assert [found.concurrency_limit for found in served] == [1] * 17 + [None]
     _coordinator, *unscheduled, check, watchdog = served
-    assert [found.schedules for found in unscheduled] == [[]] * 13
+    assert [found.schedules for found in unscheduled] == [[]] * 15
     # Off until enabled: each new release downloads about 800 GB and reindexes every paper.
     [weekly] = cast("list[DeploymentScheduleCreate]", check.schedules)
     assert weekly.active is False
@@ -248,7 +250,7 @@ def test_serve_offers_the_load_flow_by_module_path(monkeypatch: pytest.MonkeyPat
         True,
     )
     with get_client(sync_client=True) as client:
-        for name in (deployments.S2_LIMIT, deployments.LOAD_LIMIT):
+        for name in (deployments.S2_LIMIT, deployments.LOAD_LIMIT, deployments.QDRANT_LIMIT):
             assert client.read_global_concurrency_limit_by_name(name).limit == 1
 
 
