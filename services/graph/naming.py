@@ -6,7 +6,7 @@ import json
 import logging
 import re
 from collections import Counter, OrderedDict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 from heapq import heapify, heappop
@@ -579,6 +579,7 @@ class CachedClusterNamer:
     ) -> tuple[dict[int, NamedCluster], ...]:
         """Resolve labels for pre-extracted naming inputs (pure async I/O, no CPU blocking)."""
         labels: dict[str, ClusterLabel] = {}
+        keys: dict[tuple[int, int], str] = {}
 
         def unchanged(depth: int, cluster: ClusterNamingInput) -> bool:
             parent = cluster.parent_id
@@ -588,45 +589,85 @@ class CachedClusterNamer:
                 and cluster.member_ids == inputs[depth - 1][parent].member_ids
             )
 
+        fallbacks = [
+            {cid: await self._instant.summarize(cluster) for cid, cluster in layer.items()}
+            for layer in inputs
+        ]
+
+        def duplicates() -> set[str]:
+            """Reserve fallback names before accepting any generated names in a family."""
+            if not labels:
+                return set()
+            reserved: dict[tuple[int, int | None], Counter[str]] = {}
+            for depth in reversed(range(len(inputs))):
+                for cid, cluster in inputs[depth].items():
+                    family = (depth - 1, cluster.parent_id)
+                    if unchanged(depth, cluster):
+                        # A single-child wrapper is hidden by the panel.
+                        reserved[family] = reserved.get((depth, cid), Counter())
+                    else:
+                        reserved.setdefault(family, Counter()).update(_names(fallbacks[depth][cid]))
+
+            rejected: set[str] = set()
+            for (depth, cid), key in keys.items():
+                family = reserved[depth - 1, inputs[depth][cid].parent_id]
+                children = reserved.setdefault((depth, cid), Counter())
+                fallback = _names(fallbacks[depth][cid])
+                family.subtract(fallback)
+                names = _names(labels[key]) if key in labels else fallback
+                if key in labels and any(family[name] or children[name] for name in names):
+                    rejected.add(key)
+                    names = fallback
+                family.update(names)
+                children.update(names)
+            return rejected
+
         effective_budget = self._budget if budget is None else min(self._budget, budget)
         if self._summarizer is not None and (allow_llm or use_cache) and effective_budget > 0:
-            # Coarse layers first, in case the budget or the calls run out. One label serves a
-            # cluster that a finer layer leaves whole, and a lone paper is not worth a model call.
-            wanted = {
-                self._key(cluster, self._summarizer): cluster
-                for depth, layer in enumerate(inputs)
-                for cluster in layer.values()
-                if cluster.titles and len(cluster.member_ids) > 1 and not unchanged(depth, cluster)
-            }
+            # Coarse layers first. Unchanged clusters inherit their parent's result.
+            wanted: dict[str, ClusterNamingInput] = {}
+            for depth, layer in enumerate(inputs):
+                for cid, cluster in layer.items():
+                    if (
+                        cluster.titles
+                        and len(cluster.member_ids) > 1
+                        and not unchanged(depth, cluster)
+                    ):
+                        key = self._key(cluster, self._summarizer)
+                        keys[depth, cid] = key
+                        wanted[key] = cluster
             if wanted:
                 await self._resolve(
                     self._summarizer,
                     wanted,
                     labels,
+                    duplicates,
                     allow_generate=allow_llm,
                     budget=effective_budget,
                 )
+        for key in duplicates():
+            del labels[key]
+            if key not in self._retry_after:
+                self._defer(key)
+
         named: list[dict[int, NamedCluster]] = []
         for depth, layer in enumerate(inputs):
             names: dict[int, NamedCluster] = {}
-            siblings: dict[int | None, set[str]] = {}
-            for cluster_id, cluster in layer.items():
+            for cid, cluster in layer.items():
                 parent = cluster.parent_id
                 if parent is not None and unchanged(depth, cluster):
-                    names[cluster_id] = named[-1][parent]
+                    names[cid] = named[-1][parent]
                     continue
-                label = labels.get(self._key(cluster, self._summarizer)) if labels else None
-                if label:
-                    used = siblings.setdefault(parent, set())
-                    if parent is not None:
-                        used.update(_names(named[-1][parent].label))
-                    if used.intersection(_names(label)):
-                        label = None
-                resolved = label or await self._instant.summarize(cluster)
-                siblings.setdefault(parent, set()).update(_names(resolved))
-                names[cluster_id] = NamedCluster(cluster.keyphrases, resolved)
+                label = labels.get(keys.get((depth, cid), ""))
+                names[cid] = NamedCluster(cluster.keyphrases, label or fallbacks[depth][cid])
             named.append(names)
         return tuple(named)
+
+    def _defer(self, key: str) -> None:
+        self._retry_after[key] = monotonic() + _FAILURE_TTL
+        self._retry_after.move_to_end(key)
+        if len(self._retry_after) > 10_000:
+            self._retry_after.popitem(last=False)
 
     def prepare_inputs(
         self,
@@ -732,12 +773,14 @@ class CachedClusterNamer:
         summarizer: ClusterSummarizer,
         wanted: Mapping[str, ClusterNamingInput],
         labels: dict[str, ClusterLabel],
+        duplicates: Callable[[], set[str]],
         *,
         allow_generate: bool,
         budget: float,
     ) -> None:
         """Look up cached labels and, if permitted, generate misses within the budget."""
         cache_slots = asyncio.Semaphore(self._concurrency)
+        stale: dict[str, ClusterLabel] = {}
 
         async def look_up(key: str) -> None:
             async with cache_slots:
@@ -748,7 +791,8 @@ class CachedClusterNamer:
             try:
                 async with self._provider_slots:
                     # An earlier miss may have completed while this request was queued.
-                    if cached := await self._cached(key):
+                    cached = await self._cached(key)
+                    if cached and cached != stale.get(key):
                         return cached
                     if self._retry_after.get(key, 0) > monotonic():
                         return None
@@ -756,11 +800,9 @@ class CachedClusterNamer:
                         label = _usable(await summarizer.summarize(cluster))
                     except (Exception, asyncio.CancelledError):
                         # Includes an in-progress request cancelled when its last waiter times out.
-                        self._retry_after[key] = monotonic() + _FAILURE_TTL
-                        self._retry_after.move_to_end(key)
-                        if len(self._retry_after) > 10_000:
-                            self._retry_after.popitem(last=False)
+                        self._defer(key)
                         raise
+                    self._retry_after.pop(key, None)
             except Exception as error:
                 _warn("summarizer", error)
                 return None
@@ -803,6 +845,12 @@ class CachedClusterNamer:
                     return
                 # Only now is it known which clusters come first among those without a label.
                 now = monotonic()
+                # A cached pair rejected here may still be useful in another hierarchy.
+                expired = {
+                    k for k in labels if k in self._retry_after and self._retry_after[k] <= now
+                }
+                if expired:
+                    stale = {k: labels.pop(k) for k in expired & duplicates()}
                 missing = [
                     key
                     for key in wanted

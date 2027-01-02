@@ -187,6 +187,42 @@ async def test_children_cannot_reuse_parent_or_sibling_names_even_from_cache() -
     assert len(provider.seen) == 4
 
 
+async def test_fallback_collisions_expire_only_where_the_pair_conflicts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def reply(cluster: ClusterNamingInput) -> ClusterLabel:
+        return ClusterLabel(
+            label="Graph Neural Networks" if len(provider.seen) <= 2 else "Message Passing",
+            label_source="llm",
+        )
+
+    now = 100.0
+    monkeypatch.setattr("services.graph.naming.monotonic", lambda: now)
+    provider = Summarizer(reply)
+    namer = CachedClusterNamer(provider)
+
+    def topic(ids: str, text: str, parent: int | None = None) -> ClusterNamingInput:
+        return ClusterNamingInput(
+            member_ids=tuple(ids), titles=(text,), keyphrases=(text,), parent_id=parent
+        )
+
+    parent = {0: topic("123", "networks")}
+    children = {0: topic("12", "graphs", 0), 1: topic("3", "graph neural networks", 0)}
+    for generate in (True, False, True):
+        top, fine = await namer.name_prepared([parent, children], allow_llm=generate)
+        assert top[0].label.label == "Networks"
+        assert [x.label.label for x in fine.values()] == ["Graphs", "Graph Neural Networks"]
+    assert len(provider.seen) == 2
+
+    now += 61.0
+    # Same evidence without the conflicting child is still a valid cache hit.
+    (solo,) = await namer.name_prepared([parent], allow_llm=True)
+    assert solo[0].label.label == "Graph Neural Networks" and len(provider.seen) == 2
+    top, fine = await namer.name_prepared([parent, children], allow_llm=True)
+    assert len(provider.seen) == 4 and top[0].label.label == "Message Passing"
+    assert fine[0].label.label == "Graphs"
+
+
 async def test_a_null_summarizer_only_gives_instant_labels() -> None:
     namer = CachedClusterNamer(NullClusterSummarizer())
     assert namer.model_id is None
