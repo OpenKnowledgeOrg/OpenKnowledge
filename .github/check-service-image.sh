@@ -4,7 +4,9 @@ set -euo pipefail
 target=$1
 image=$2
 
-id=$(docker run -d --read-only --network none --cap-drop ALL --security-opt no-new-privileges "$image")
+env_args=()
+if [[ "$target" == mcp ]]; then env_args+=(-e OK_HIDDEN_AUTHOR_IDS='[]'); fi
+id=$(docker run -d "${env_args[@]}" --read-only --network none --cap-drop ALL --security-opt no-new-privileges "$image")
 trap 'docker logs "$id" && docker rm -f "$id" >/dev/null' EXIT
 docker exec -i "$id" .venv/bin/python - "$target" <<'PY'
 import os, re, sys
@@ -25,6 +27,9 @@ with httpx.Client(base_url="http://127.0.0.1:8080", transport=httpx.HTTPTranspor
         assert client.get("/api/missing").headers["content-type"] == "application/problem+json"
         assert client.get("/api/v1/session").json()["mode"] == "disabled"
         assert client.post("/api/v1/papers", json={"q": "example"}).status_code == 403
+    elif target == "mcp":
+        assert client.get("/healthz").json()["mode"] == "disabled"
+        assert client.post("/mcp", json={}).status_code == 401
     elif target == "graph":
         import asyncio
         from services.graph.main import compute_in_child

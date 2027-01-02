@@ -244,6 +244,12 @@ class SearchResponse(BaseModel):
     links: dict[str, str] = Field(default_factory=dict)
 
 
+class RankedSearchResponse(SearchResponse):
+    """Private search response. The ranking identifies the query that produced this page."""
+
+    ranking: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class AuthorRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
