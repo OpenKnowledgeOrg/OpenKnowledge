@@ -7,7 +7,7 @@ FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada
 FROM python AS builder
 COPY --from=uv /uv /usr/local/bin/uv
 WORKDIR /src
-COPY packages/contracts packages/contracts
+COPY packages/contracts/pyproject.toml packages/contracts/
 COPY services/mcp/pyproject.toml services/mcp/uv.lock services/mcp/
 WORKDIR /src/services/mcp
 # Export reviewed hashes from services/mcp/uv.lock without executing third-party build scripts.
