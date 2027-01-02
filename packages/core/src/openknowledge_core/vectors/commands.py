@@ -17,7 +17,7 @@ from pydantic import (
 
 from openknowledge_contracts.manifests import BucketName, ImageDigest
 from openknowledge_core.embedding_runs.models import RunId
-from openknowledge_core.vectors.models import CollectionName, VectorCorpusSlice
+from openknowledge_core.vectors.models import CollectionName, VectorCorpusSlice, VectorShardReceipt
 
 
 class IndexVectors(BaseModel):
@@ -85,6 +85,19 @@ class LoadVectorShardResult(BaseModel):
     skipped_missing_metadata: NonNegativeInt = 0
     skipped_zero_vector: NonNegativeInt = 0
     requests: NonNegativeInt
+
+    @classmethod
+    def from_receipt(cls, receipt: VectorShardReceipt, *, requests: int) -> Self:
+        return cls(
+            collection=receipt.collection,
+            generation_id=receipt.generation_id,
+            shard=receipt.shard,
+            vectors_generation=receipt.vectors_generation,
+            upserted=receipt.upserted,
+            skipped_missing_metadata=receipt.skipped_missing_metadata,
+            skipped_zero_vector=receipt.skipped_zero_vector,
+            requests=requests,
+        )
 
 
 class VectorLoadJob(BaseModel):

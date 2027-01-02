@@ -473,16 +473,15 @@ async def test_load_shard_recovers_centered_contract_and_corpus_mean_from_manife
     service = VectorIndexService(
         sink=sink, shard_reader=reader, contract=PAPERS_VECTORS, snapshots=sink, batch_size=2
     )
-    result = await service.load_shard(
-        LoadVectorShard(
-            collection=gen_manifest.collection,
-            generation_id=generation_id,
-            embedding_run=cfg.run,
-            curated_bucket="example-project-curated",
-            artifacts_prefix="vectors/generations",
-            shard=0,
-        )
+    command = LoadVectorShard(
+        collection=gen_manifest.collection,
+        generation_id=generation_id,
+        embedding_run=cfg.run,
+        curated_bucket="example-project-curated",
+        artifacts_prefix="vectors/generations",
+        shard=0,
     )
+    result = await service.load_shard(command)
     assert result.upserted == 1
     assert result.skipped_zero_vector == 1
     assert result.skipped_missing_metadata == 2
@@ -501,6 +500,14 @@ async def test_load_shard_recovers_centered_contract_and_corpus_mean_from_manife
     )
     assert receipt is not None and receipt.upserted == 1 and receipt.vectors_generation == 777
 
+    retry = await service.load_shard(command)
+    assert retry == result.model_copy(update={"requests": 0})
+    assert reader.requested_generations == [(0, 777)] and len(sink.batches) == 1
+    reader.receipts[generation_id, 0] = receipt.model_copy(update={"vectors_generation": 778})
+    with pytest.raises(VectorRejected, match="receipt identity"):
+        await service.load_shard(command)
+    del reader.receipts[generation_id, 0]
+
     # Metadata Parquet with wrong papers_uuid is refused.
     bad_meta = _make_metadata_parquet_bytes(
         [
@@ -516,16 +523,7 @@ async def test_load_shard_recovers_centered_contract_and_corpus_mean_from_manife
     )
     reader.metadata[0] = bad_meta
     with pytest.raises(VectorRejected, match="papers_uuid"):
-        await service.load_shard(
-            LoadVectorShard(
-                collection=gen_manifest.collection,
-                generation_id=generation_id,
-                embedding_run=cfg.run,
-                curated_bucket="example-project-curated",
-                artifacts_prefix="vectors/generations",
-                shard=0,
-            )
-        )
+        await service.load_shard(command)
 
     fin = await service.finalize(
         FinalizeVectorGeneration(collection=gen_manifest.collection, expected_points=1)

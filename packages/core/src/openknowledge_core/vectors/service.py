@@ -220,6 +220,24 @@ class VectorIndexService:
                 f"command corpus_mean_sha256 {command.corpus_mean_sha256!r} does not match "
                 f"manifest contract {contract.corpus_mean_sha256!r}"
             )
+        pinned_gen = manifest.expected_shard_generation(command.shard)
+        if (
+            command.expected_vectors_generation is not None
+            and command.expected_vectors_generation != pinned_gen
+        ):
+            raise VectorRejected(
+                f"command expected_vectors_generation {command.expected_vectors_generation} "
+                f"does not match manifest pinned generation {pinned_gen}"
+            )
+        # A preempted task may already have committed its create-only receipt.
+        # Verify it before retrying any writes, even when the collection has since settled.
+        existing = await self._shard_reader.read_shard_receipt(
+            command.curated_bucket, command.artifacts_prefix, command.generation_id, command.shard
+        )
+        if existing is not None:
+            manifest.verify_receipt(command.shard, existing)
+            return LoadVectorShardResult.from_receipt(existing, requests=0)
+
         corpus_mean = self._corpus_mean
         if contract.transform_mode == "corpus_centered":
             if corpus_mean is None:
@@ -239,15 +257,6 @@ class VectorIndexService:
             elif corpus_mean_digest(corpus_mean) != contract.corpus_mean_sha256:
                 raise VectorRejected("loaded corpus_mean digest does not match manifest contract")
 
-        pinned_gen = manifest.expected_shard_generation(command.shard)
-        if (
-            command.expected_vectors_generation is not None
-            and command.expected_vectors_generation != pinned_gen
-        ):
-            raise VectorRejected(
-                f"command expected_vectors_generation {command.expected_vectors_generation} "
-                f"does not match manifest pinned generation {pinned_gen}"
-            )
         raw_shard, gcs_gen = await self._shard_reader.read_shard_bytes(
             command.curated_bucket,
             contract.embedding_run,
@@ -343,30 +352,20 @@ class VectorIndexService:
             upserted += len(batch)
             requests += 1
 
-        await self._shard_reader.write_shard_receipt(
-            command.curated_bucket,
-            command.artifacts_prefix,
-            VectorShardReceipt(
-                generation_id=command.generation_id,
-                collection=command.collection,
-                shard=command.shard,
-                vectors_generation=gcs_gen,
-                upserted=upserted,
-                skipped_missing_metadata=skipped_meta,
-                skipped_zero_vector=skipped_zero,
-                completed_at=datetime.now(UTC),
-            ),
-        )
-        return LoadVectorShardResult(
-            collection=command.collection,
+        receipt = VectorShardReceipt(
             generation_id=command.generation_id,
+            collection=command.collection,
             shard=command.shard,
             vectors_generation=gcs_gen,
             upserted=upserted,
             skipped_missing_metadata=skipped_meta,
             skipped_zero_vector=skipped_zero,
-            requests=requests,
+            completed_at=datetime.now(UTC),
         )
+        await self._shard_reader.write_shard_receipt(
+            command.curated_bucket, command.artifacts_prefix, receipt
+        )
+        return LoadVectorShardResult.from_receipt(receipt, requests=requests)
 
     async def index(self, command: IndexVectors) -> IndexVectorsResult:
         """Stream one corpus ID slice from ``VectorSource`` and flush bounded point batches."""
