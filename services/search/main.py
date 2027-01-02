@@ -7,6 +7,9 @@ from services.search.papers import Settings, routes
 
 
 def create_app() -> FastAPI:
-    app = api("ok-search")
-    app.include_router(routes(Settings()), prefix="/v1")
+    config = Settings()
+    ranker = config.reranker()
+
+    app = api("ok-search", lifespan=ranker.lifespan if ranker else None)
+    app.include_router(routes(config, ranker), prefix="/v1")
     return app

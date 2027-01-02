@@ -18,6 +18,7 @@ from openknowledge_contracts.api import (
     CONCURRENT_READS,
     MAX_ABSTRACT,
     MAX_CITED_AUTHORS,
+    MAX_PAGE,
     MAX_SEARCH_BODY,
     MAX_TLDR,
     READ_SECONDS,
@@ -39,9 +40,24 @@ from openknowledge_contracts.resolve import (
     ResolveResponse,
 )
 from openknowledge_contracts.search.papers import PAPERS
-from services.http import Origin, Problem, RateLimited, connected, fetch, read_json
-from services.search import resolve
-from services.search.query import author_query, author_summary, build_lookup, build_query, is_title
+from services.http import (
+    DEFAULT_MAX_BYTES,
+    Origin,
+    Problem,
+    RateLimited,
+    connected,
+    fetch,
+    read_json,
+)
+from services.search import rerank, resolve
+from services.search.query import (
+    author_query,
+    author_summary,
+    build_lookup,
+    build_query,
+    is_title,
+    is_topic,
+)
 from services.search.result import Reply, excerpt
 from services.service_auth import CallerSettings, require_caller
 
@@ -66,8 +82,53 @@ class Settings(CallerSettings):
     opensearch_username: str | None = None
     opensearch_password: SecretStr | None = None
     opensearch_ca_pem: SecretStr | None = None
+    ok_topic_rerank: bool = False
+    ok_encoder_url: Origin | None = None
+    ok_encoder_token: SecretStr | None = None
+    ok_vectors_url: Origin | None = None
+    ok_vectors_user: str | None = None
+    ok_vectors_password: SecretStr | None = None
+    ok_vectors_ca_pem: SecretStr | None = None
     # Authors of a reference in a detail or batch lookup.
     ok_cited_authors: int = Field(default=50, ge=1, le=MAX_CITED_AUTHORS)
+
+    def reranker(self) -> rerank.Reranker | None:
+        if not self.ok_topic_rerank:
+            return None
+        if not (
+            self.ok_encoder_url
+            and self.ok_vectors_url
+            and self.ok_vectors_user
+            and self.ok_vectors_password
+        ):
+            raise ValueError(
+                "OK_TOPIC_RERANK needs OK_ENCODER_URL and OK_VECTORS_URL, "
+                "OK_VECTORS_USER, OK_VECTORS_PASSWORD"
+            )
+        cloud = self.ok_search_auth == "cloud_run"
+        if cloud and self.ok_vectors_url.scheme != "https":
+            raise ValueError("Cloud Run search requires HTTPS for OK_VECTORS_URL")
+        if not cloud and not self.ok_encoder_token:
+            raise ValueError("OK_TOPIC_RERANK needs OK_ENCODER_TOKEN in bearer mode")
+        outbound = CallerSettings(
+            ok_search_auth=self.ok_search_auth,
+            ok_search_token=self.ok_encoder_token,
+            ok_search_audience=self.ok_encoder_url if cloud else None,
+        )
+        tls = None
+        if self.ok_vectors_ca_pem:
+            pem = self.ok_vectors_ca_pem.get_secret_value()
+            if self.ok_vectors_url.scheme != "https" or "PRIVATE KEY" in pem:
+                raise ValueError("OK_VECTORS_CA_PEM requires HTTPS and a CA certificate")
+            tls = ssl.create_default_context(cadata=pem)
+        return rerank.Reranker(
+            self.ok_encoder_url,
+            outbound,
+            self.ok_vectors_url,
+            self.ok_vectors_user,
+            self.ok_vectors_password,
+            tls,
+        )
 
     def store_tls(self) -> ssl.SSLContext | None:
         if self.opensearch_ca_pem is None:
@@ -109,7 +170,7 @@ class _Bounded(APIRoute):
         return bounded
 
 
-def routes(config: Settings) -> APIRouter:
+def routes(config: Settings, ranker: rerank.Reranker | None = None) -> APIRouter:
     tls = config.store_tls()
     slots = asyncio.Semaphore(CONCURRENT_READS)
 
@@ -132,7 +193,13 @@ def routes(config: Settings) -> APIRouter:
         finally:
             slots.release()
 
-    async def send(body: dict[str, JsonValue], auth: httpx.BasicAuth, deadline: float) -> Reply:
+    async def send(
+        body: dict[str, JsonValue],
+        auth: httpx.BasicAuth,
+        deadline: float,
+        *,
+        max_bytes: int = DEFAULT_MAX_BYTES,
+    ) -> Reply:
         """Search the store once. Any failure is a Problem."""
         left = deadline - asyncio.get_running_loop().time()
         if left < _SHORTEST_SECONDS:
@@ -146,13 +213,14 @@ def routes(config: Settings) -> APIRouter:
             params={"allow_partial_search_results": "true"},
             json=body | {"timeout": f"{left * _STORE_SHARE * 1000:.0f}ms"},
         )
-        payload = await fetch(request, seconds=left, auth=auth, tls=tls)
+        payload = await fetch(request, seconds=left, auth=auth, tls=tls, max_bytes=max_bytes)
         try:
             return Reply.model_validate_json(payload, strict=True)
         except ValidationError:
             raise Problem(503, "upstream_unavailable") from None
 
     async def ask(
+        caller: Request,
         query: SearchRequest,
         auth: httpx.BasicAuth,
         deadline: float,
@@ -168,11 +236,37 @@ def routes(config: Settings) -> APIRouter:
             empty_retry=empty_retry,
             authors=config.ok_cited_authors,
         )
-        reply = await send(body, auth, deadline)
+        fused = False
+        if ranker and is_topic(query):
+            if query.offset >= rerank.WINDOW:
+                reply = await send(body, auth, deadline)
+                caller.state.outcome = "keyword_tail"
+                # A cursor past the fused window still belongs to the same search.
+                fused = True
+            elif not ranker.ready():
+                reply = await send(body, auth, deadline)
+                caller.state.outcome = "keyword_warming"
+            else:
+
+                async def prefix(size: int) -> Reply:
+                    return await send(
+                        body | {"from": 0, "size": size},
+                        auth,
+                        deadline,
+                        max_bytes=DEFAULT_MAX_BYTES * ((size + MAX_PAGE - 1) // MAX_PAGE),
+                    )
+
+                reply, outcome = await ranker.search(query, deadline, prefix)
+                caller.state.outcome = outcome
+                fused = outcome == "granite_rrf"
+        else:
+            reply = await send(body, auth, deadline)
         try:
             page = reply.page(query, interpretation)
             # Bind to the successful attempt, including spelling fixes, independent of paging.
             order = [body.get(key) for key in ("query", "sort", "rescore")]
+            if fused:
+                order.append(f"granite-r2-v1-raw-rrf60-{rerank.WINDOW}")
             ranking = sha256(json.dumps(order, sort_keys=True).encode()).hexdigest()
             return reply, RankedSearchResponse(
                 data=page.data, meta=page.meta, links=page.links, ranking=ranking
@@ -197,7 +291,7 @@ def routes(config: Settings) -> APIRouter:
         auth = store_auth()
         deadline: float = caller.state.deadline
         async with connected(caller), slot():
-            first = reply, page = await ask(query, auth, deadline, detail=detail)
+            first = reply, page = await ask(caller, query, auth, deadline, detail=detail)
             # A likely misspelling, or no match for a few words, is worth one more search.
             fixes = reply.fixes()
             nothing = (
@@ -213,9 +307,11 @@ def routes(config: Settings) -> APIRouter:
             if not fixes and not nothing and not sorted_empty:
                 return first
             if not page.data:
-                return await ask(query, auth, deadline, fixes=fixes, empty_retry=sorted_empty)
+                return await ask(
+                    caller, query, auth, deadline, fixes=fixes, empty_retry=sorted_empty
+                )
             try:
-                return await ask(query, auth, deadline - _FALLBACK_SECONDS, fixes=fixes)
+                return await ask(caller, query, auth, deadline - _FALLBACK_SECONDS, fixes=fixes)
             except Problem:
                 return first
 
@@ -250,9 +346,13 @@ def routes(config: Settings) -> APIRouter:
             return result
 
     @router.post("/papers")
-    async def papers(request: Request) -> RankedSearchResponse:
+    async def papers(request: Request, response: Response) -> RankedSearchResponse:
         query = await read_json(request, SearchRequest, limit=MAX_SEARCH_BODY)
+        if ranker:
+            request.state.outcome = "keyword"
         _, page = await read(request, query)
+        if ranker:
+            response.headers["X-OK-Search-Order"] = request.state.outcome
         return page
 
     @router.get("/papers/{paper_id}")
