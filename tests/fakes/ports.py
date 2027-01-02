@@ -334,6 +334,9 @@ class FakeStore:
         if other is not None:
             self.put(path, other)
             return None
+        # As GCS's ifGenerationMatch=0 at finalize: another upload may have finished meanwhile.
+        if str(path) in self.objects:
+            return None
         self.put(path, bytes(received))
         self.content_types[str(path)] = content_type
         return self._stored(path)

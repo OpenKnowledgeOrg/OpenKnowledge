@@ -26,8 +26,6 @@ from pydantic import BaseModel, ValidationError
 
 from openknowledge_contracts.manifests import ImageDigest, ObjectPath, ObjectRef, Producer
 from openknowledge_core.embedding_runs.commands import (
-    CleanupInputs,
-    CleanupResult,
     EmbedResult,
     EmbedShard,
     EmbedShardResult,
@@ -229,11 +227,17 @@ class RunDocuments:
     async def lock(self) -> RunLock | None:
         return await self._read(self.paths.lock, RunLock)
 
-    async def state(self, shard: int, image: ImageDigest | None) -> ShardState:
+    async def input(self, shard: int) -> tuple[InputReceipt | None, bool]:
+        """The shard's input receipt, and whether the input object it names is still there."""
         source = await self._read(self.paths.input_receipt(shard), InputReceipt)
         if source is None:
+            return None, False
+        return source, _same(await self._stat(self.paths.input(shard)), source.input)
+
+    async def state(self, shard: int, image: ImageDigest | None) -> ShardState:
+        source, present = await self.input(shard)
+        if source is None:
             return ShardState(shard, None, None, present=False)
-        present = _same(await self._stat(self.paths.input(shard)), source.input)
         vectors = await self._read(self.paths.vector_receipt(shard), VectorReceipt)
         if vectors is not None:
             if image is not None and vectors.image_digest != image:
@@ -917,36 +921,8 @@ def _seen(state: ShardState) -> tuple[Status, int | None, int | None]:
     return state.status, state.vectors.vectors.generation, state.vectors.rows
 
 
-class InputCleanup:
-    def __init__(self, store: RunStore) -> None:
-        self._store = store
-
-    async def cleanup(self, command: CleanupInputs) -> CleanupResult:
-        """Delete every shard's exported text, keeping the receipts, after a full validation."""
-        documents = RunDocuments(self._store, command)
-        plan = await documents.plan()
-        lock = await documents.lock()
-        image = None if lock is None else lock.image_digest
-        states = await documents.states(range(plan.shards), image)
-        await require_validated(
-            self._store, command, command.validation, plan.shards, states, require_inputs=True
-        )
-
-        async def delete(state: ShardState) -> bool:
-            source = state.input
-            if source is None or not state.present:
-                return False
-            return await self._store.delete(
-                command.paths.input(state.shard), source.input.generation
-            )
-
-        deleted = sum(await bounded(states, delete))
-        return CleanupResult(deleted=deleted, kept_receipts=plan.shards)
-
-
 __all__ = [
     "EmbedSubmission",
-    "InputCleanup",
     "InputExport",
     "JobLimits",
     "RunDocuments",

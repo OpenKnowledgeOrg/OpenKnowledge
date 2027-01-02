@@ -9,8 +9,10 @@ from openknowledge_adapters.batch.embed import (
     EmbedBatchConfig,
     embed_job_id,
     embed_spec,
+    tag_job_id,
+    tag_spec,
 )
-from openknowledge_core.embedding_runs import EmbedJob, expand
+from openknowledge_core.embedding_runs import EmbedJob, TagJob, expand
 
 CONFIG = EmbedBatchConfig(
     project="p",
@@ -27,6 +29,16 @@ JOB = EmbedJob(
     image_digest="sha256:" + "a" * 64,
     phase="pilot",
     operation_id=UUID(int=7),
+)
+
+
+TAG_JOB = TagJob(
+    run="archetype-v05-r1",
+    bucket="curated",
+    shards=(15, 255),
+    image_digest="sha256:" + "a" * 64,
+    phase="pilot",
+    operation_id=UUID(int=8),
 )
 
 
@@ -100,3 +112,72 @@ async def test_a_filtered_answer_still_checks_the_run_label() -> None:
     listed = ListedJobs([other, mine], filtered=[other, mine])
     assert await listed.active_embed_jobs("granite-r2-v1") == ["jobs/d"]
     assert len(listed.queries) == 1
+
+
+def test_tag_jobs_run_tag_shard_on_the_same_gpu_task() -> None:
+    job = TagJob(
+        run="archetype-v05-r1",
+        bucket="curated",
+        shards=(15, 255),
+        image_digest="sha256:" + "a" * 64,
+        phase="pilot",
+        operation_id=UUID(int=8),
+    )
+    spec = tag_spec(CONFIG, job)
+    task = spec["taskGroups"][0]["taskSpec"]
+    container = task["runnables"][0]["container"]
+    assert container["commands"] == [
+        "okp",
+        "embeddings",
+        "tag-shard",
+        "--run",
+        "archetype-v05-r1",
+        "--bucket",
+        "curated",
+    ]
+    assert expand(task["environment"]["variables"]["OKP_SHARDS"]) == (15, 255)
+    assert (
+        task["lifecyclePolicies"]
+        == embed_spec(CONFIG, JOB)["taskGroups"][0]["taskSpec"]["lifecyclePolicies"]
+    )
+    assert spec["labels"]["okp-run"] == "archetype-v05-r1"
+    assert spec["labels"]["source"] == "embedding-run"
+    name = tag_job_id(job)
+    assert name.startswith("tag-archetype-v05-r1") and len(name) <= 63
+
+
+def test_every_gpu_task_has_a_vm_to_itself() -> None:
+    for spec in (embed_spec(CONFIG, JOB), tag_spec(CONFIG, TAG_JOB)):
+        group = spec["taskGroups"][0]
+        assert group["taskCountPerNode"] == "1"
+        resources = group["taskSpec"]["computeResource"]
+        assert resources == {"cpuMilli": "3000", "memoryMib": "10240"}
+        # A g2-standard-4 has 4 vCPU and 16 GB: two such tasks cannot share it.
+        assert 2 * int(resources["cpuMilli"]) > 4000 and 2 * int(resources["memoryMib"]) > 16384
+
+
+class SubmittedJobs(CloudEmbedJobs):
+    """Records the JSON body each submission sends to Batch."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            cast(aiohttp.ClientSession, None), cast(Token, None), CONFIG, api_root="https://x"
+        )
+        self.bodies: list[dict[str, Any]] = []
+
+    async def _call(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:  # noqa: ANN401
+        if method == "POST":
+            self.bodies.append(cast(dict[str, Any], kwargs["json"]))
+        return {}
+
+
+async def test_submitted_jobs_carry_one_task_per_vm() -> None:
+    jobs = SubmittedJobs()
+    await jobs.submit_embed(JOB)
+    await jobs.submit_tag(TAG_JOB)
+    assert len(jobs.bodies) == 2
+    for body in jobs.bodies:
+        group = body["taskGroups"][0]
+        assert group["taskCountPerNode"] == "1"
+        assert group["taskSpec"]["computeResource"]["cpuMilli"] == "3000"
+        assert body["allocationPolicy"]["instances"][0]["policy"]["machineType"] == "g2-standard-4"

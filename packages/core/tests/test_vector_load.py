@@ -10,6 +10,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from openknowledge_core.embedding_runs import (
+    TAG_RUNS,
     CleanupInputs,
     DiskSpace,
     InputCleanup,
@@ -166,6 +167,14 @@ async def test_a_receipt_that_changed_beside_the_same_vectors_needs_another_vali
     assert table.inserted == []
 
 
+@pytest.fixture
+def no_tag_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No tag run reads this run's text, so cleanup waits for this run's validation alone."""
+    for run in list(TAG_RUNS):
+        monkeypatch.delitem(TAG_RUNS, run)
+
+
+@pytest.mark.usefixtures("no_tag_runs")
 async def test_a_damaged_validation_report_is_refused() -> None:
     store, table = await a_run(), Table()
     path = PATHS.report("validation-all.json")
@@ -320,6 +329,7 @@ async def test_papers_left_from_an_earlier_version_of_a_shard_fail_the_load() ->
     assert table.inserted == [0]
 
 
+@pytest.mark.usefixtures("no_tag_runs")
 async def test_cleanup_requires_matching_input_generations_and_consistent_receipts() -> None:
     store, table = await a_run(), Table()
     report_path = PATHS.report("validation-all.json")

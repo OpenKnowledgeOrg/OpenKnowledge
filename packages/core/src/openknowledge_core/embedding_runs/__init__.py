@@ -1,6 +1,7 @@
-"""Embedding runs: Granite and later models over the whole corpus, shard by shard."""
+"""Embedding runs over the whole corpus, shard by shard, and tag runs on their exported text."""
 
 from openknowledge_core.embedding_runs.cache import LocalDirShardCache, LocalFileShardByteSource
+from openknowledge_core.embedding_runs.cleanup import InputCleanup
 from openknowledge_core.embedding_runs.commands import (
     CleanupInputs,
     EmbedShard,
@@ -10,7 +11,11 @@ from openknowledge_core.embedding_runs.commands import (
     LoadVectorsResult,
     PlanRun,
     ReportRun,
+    ReportTags,
+    TagShard,
+    TagShards,
     ValidateRun,
+    ValidateTags,
 )
 from openknowledge_core.embedding_runs.errors import (
     EncoderUnavailable,
@@ -19,9 +24,12 @@ from openknowledge_core.embedding_runs.errors import (
     VectorStoreInvalid,
 )
 from openknowledge_core.embedding_runs.models import (
+    ARCHETYPE_V05_R1,
     FAMILY,
     GRANITE_R2_V1,
     RUNS,
+    TAG_RUNS,
+    ClassifierSpec,
     DiskSpace,
     EmbeddingBatch,
     EmbedJob,
@@ -31,11 +39,14 @@ from openknowledge_core.embedding_runs.models import (
     RunConfig,
     RunPaths,
     ScoredHit,
+    TagJob,
+    TagRunConfig,
     VectorFilter,
     compact,
     expand,
 )
 from openknowledge_core.embedding_runs.ports import (
+    ArchetypeClassifier,
     ClickHouseVectorRows,
     EmbedJobs,
     InputSource,
@@ -43,6 +54,7 @@ from openknowledge_core.embedding_runs.ports import (
     RunStore,
     ShardByteSource,
     ShardCache,
+    TagJobs,
     TextEncoder,
     VectorLookup,
     VectorSearch,
@@ -55,13 +67,18 @@ from openknowledge_core.embedding_runs.provider import (
 )
 from openknowledge_core.embedding_runs.service import (
     EmbedSubmission,
-    InputCleanup,
     InputExport,
     JobLimits,
     RunPlanner,
     RunReport,
     RunValidation,
     ShardEmbedding,
+)
+from openknowledge_core.embedding_runs.tagging import (
+    ShardTagging,
+    TagReport,
+    TagSubmission,
+    TagValidation,
 )
 from openknowledge_core.embedding_runs.vector_load import VectorLoad
 from openknowledge_core.embedding_runs.vector_store import (
@@ -73,9 +90,13 @@ from openknowledge_core.embedding_runs.vector_store import (
 )
 
 __all__ = [
+    "ARCHETYPE_V05_R1",
     "FAMILY",
     "GRANITE_R2_V1",
     "RUNS",
+    "TAG_RUNS",
+    "ArchetypeClassifier",
+    "ClassifierSpec",
     "CleanupInputs",
     "ClickHouseVectorLookup",
     "ClickHouseVectorRows",
@@ -121,6 +142,17 @@ __all__ = [
     "ShardInvalid",
     "TextEncoder",
     "ValidateRun",
+    "ReportTags",
+    "ShardTagging",
+    "TagJob",
+    "TagJobs",
+    "TagReport",
+    "TagRunConfig",
+    "TagShard",
+    "TagShards",
+    "TagSubmission",
+    "TagValidation",
+    "ValidateTags",
     "VectorFilter",
     "VectorLoad",
     "VectorLookup",
