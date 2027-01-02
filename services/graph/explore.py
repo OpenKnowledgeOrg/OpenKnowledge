@@ -315,8 +315,12 @@ class NestedLeidenEngine:
 
     # With 40, the second layer of five real graphs of 300 papers has 12 to 20 clusters.
     split_above = 40
-    # A smaller part joins the part it is linked to most. Those without links share one cluster.
-    smallest = 3
+    # A part with fewer than 3 papers, or 1/200 of the graph, joins the part it is linked to most.
+    # Those without links share one cluster. With about 200 clusters per layer at most, the largest
+    # answer stays below the limit of ok-app.
+    most_clusters = 200
+    # A layer needs this many times the clusters of the one above, or the hierarchy ends there.
+    growth = 1.25
     uses_vectors = False
 
     async def cluster(
@@ -344,11 +348,14 @@ class NestedLeidenEngine:
         }
         paths: dict[str, tuple[int, ...]] = dict.fromkeys(papers, ())
         groups = [papers]
+        smallest = max(3, len(papers) // self.most_clusters)
         for layer in range(request.layers):
             above = self.split_above if layer else 0
             parts: list[list[str]] = []
             for group in groups:
-                parts += self._split(group, links) if len(group) > above else [group]
+                parts += self._split(group, links, smallest) if len(group) > above else [group]
+            if layer and len(parts) < self.growth * len(groups):
+                break
             groups = parts
             for label, group in enumerate(groups):
                 for paper in group:
@@ -356,7 +363,7 @@ class NestedLeidenEngine:
         return Clustering("nested-leiden-v1", paths, weights)
 
     def _split(
-        self, group: Sequence[str], links: Mapping[str, Mapping[str, float]]
+        self, group: Sequence[str], links: Mapping[str, Mapping[str, float]], smallest: int
     ) -> list[list[str]]:
         unlinked = -1
         members = set(group)
@@ -382,7 +389,7 @@ class NestedLeidenEngine:
         for paper in group:
             parts[home.setdefault(paper, unlinked)].append(paper)
         for label in list(parts):
-            if label == unlinked or len(parts[label]) >= self.smallest:
+            if label == unlinked or len(parts[label]) >= smallest:
                 continue
             votes: defaultdict[int, float] = defaultdict(float)
             for paper in parts[label]:

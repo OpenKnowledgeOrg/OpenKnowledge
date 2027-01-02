@@ -6,6 +6,7 @@ import random
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import fields, replace
+from itertools import pairwise
 from typing import Any, Never, cast, get_args
 
 import pytest
@@ -1171,14 +1172,17 @@ async def test_leiden_finds_planted_communities_in_any_order() -> None:
         )
 
     response = await run()
-    first, second = response.hierarchy[:2]
+    first = response.hierarchy[0]
     assert max(c.size for c in first.clusters) < 400
     home = {paper: i for i, group in enumerate(groups) for paper in group}
     kept = sum(
         max(Counter(home.get(paper) for paper in c.member_ids).values()) for c in first.clusters
     )
     assert kept > 0.8 * 4096
-    assert len(second.clusters) > len(first.clusters)
+    # Every layer is worth showing, and the answer stays small enough for ok-app.
+    counts = [len(layer.clusters) for layer in response.hierarchy]
+    assert len(counts) > 1 and max(counts) <= 200
+    assert all(finer >= 1.25 * coarser for coarser, finer in pairwise(counts))
     rng.shuffle(nodes)
     rng.shuffle(citations)
     assert (await run()).model_dump(exclude={"provenance"}) == response.model_dump(
@@ -1187,18 +1191,13 @@ async def test_leiden_finds_planted_communities_in_any_order() -> None:
 
 
 async def test_small_parts_join_a_neighbour_and_papers_without_links_share_a_cluster() -> None:
-    # Papers 1 to 50 form a clique, and each of the next 50 is linked to one of them. Papers 101 to
-    # 104 are two pairs, and the last three have no links.
-    links = [(a, b) for a in range(1, 51) for b in range(1, a)]
-    links += [(i + 50, i) for i in range(1, 51)] + [(101, 102), (103, 104)]
+    # Leiden halves the chain 1 to 4. Papers 5 and 6 are linked to each other only, 7 to none.
     graph = Subgraph(
-        tuple(LoadedPaper(id=str(i), hop=0 if i == 1 else 1) for i in range(1, 108)),
-        tuple(LoadedCitation(str(citing), str(cited)) for citing, cited in links),
+        tuple(LoadedPaper(id=str(i), hop=0 if i == 1 else 1) for i in range(1, 8)),
+        tuple(LoadedCitation(*pair) for pair in (("2", "1"), ("3", "2"), ("4", "3"), ("6", "5"))),
     )
-    response = await GraphExplorePipeline(Loader(graph)).run(request(seeds=["1"], layers=4))
-    for layer in response.hierarchy:
-        assert min(c.size for c in layer.clusters) >= 3
-        assert set(map(str, range(101, 108))) in [set(c.member_ids) for c in layer.clusters]
+    (layer,) = (await GraphExplorePipeline(Loader(graph)).run(request(seeds=["1"]))).hierarchy
+    assert [set(c.member_ids) for c in layer.clusters] == [set("1234"), set("567")]
 
 
 async def test_a_layer_that_splits_no_cluster_is_left_out() -> None:
