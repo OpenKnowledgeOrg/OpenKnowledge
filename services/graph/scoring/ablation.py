@@ -3,7 +3,7 @@
 import math
 from bisect import bisect_left, bisect_right, insort
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Literal
 
@@ -26,6 +26,8 @@ from services.graph.scoring.signals import SignalReading
 
 # The deepest cutoff. Every paper ranked this high needs a judgement.
 DEPTH = 50
+# Grades are 0 irrelevant, 1 tangential, 2 useful and 3 essential.
+MIN_RELEVANT = 2
 Baseline = Literal["citation_count", "bm25_score"]
 Correlation = Annotated[float, Field(ge=-1, le=1)]
 
@@ -67,7 +69,9 @@ class AblationReport(Record):
     recent_years: PositiveInt
     papers: NonNegativeInt
     judged: PositiveInt
+    # Papers graded min_relevant or higher.
     relevant: PositiveInt
+    min_relevant: PositiveInt
     rows: tuple[AblationRow, ...]
 
 
@@ -92,31 +96,37 @@ def _dcg(grades: Sequence[int]) -> float:
     return sum((2**grade - 1) / math.log2(i + 2) for i, grade in enumerate(grades))
 
 
-def ranking_metrics(ordered: Sequence[str], judgments: Mapping[str, int]) -> RankingMetrics:
-    """Score a ranking as ``Validation/metrics.py`` does.
+def ranking_metrics(
+    ordered: Sequence[str], judgments: Mapping[str, int], *, min_relevant: int = MIN_RELEVANT
+) -> RankingMetrics:
+    """Score a ranking by graded nDCG, and by precision, recall and MRR of the relevant papers.
 
-    Any positive grade is relevant. Relevant papers missing from the ranking still count in the
-    ideal ranking and in recall, and precision divides by 10 even for shorter rankings. The top 50
-    must be judged. MRR looks further down, where a paper without a judgement is not relevant.
+    A paper is relevant from the grade ``min_relevant``, so that tangential papers alone do not
+    look like a success. With 1 the results are those of ``Validation/metrics.py``. nDCG uses every
+    grade. Relevant papers missing from the ranking still count in the ideal ranking and in recall,
+    and precision divides by 10 even for shorter rankings. The top 50 must be judged. MRR looks
+    further down, where a paper without a judgement is not relevant.
     """
+    if min_relevant not in (1, 2, 3):
+        raise ValueError("min_relevant must be 1, 2 or 3")
     if len(set(ordered)) != len(ordered):
         raise ValueError("a paper is ranked twice")
     if any(type(grade) is not int or grade not in range(4) for grade in judgments.values()):
         raise ValueError("grades must be the integers 0, 1, 2 or 3")
-    relevant = sum(grade > 0 for grade in judgments.values())
+    relevant = sum(grade >= min_relevant for grade in judgments.values())
     if not relevant:
-        raise ValueError("at least one judged paper must be relevant")
+        raise ValueError(f"at least one judged paper must have grade {min_relevant} or higher")
     if unjudged := [paper for paper in ordered[:DEPTH] if paper not in judgments]:
         raise ValueError(f"judge these ranked papers first: {', '.join(unjudged)}")
 
     grades = [judgments.get(paper, 0) for paper in ordered]
     ideal = sorted(judgments.values(), reverse=True)
-    first = next((i for i, grade in enumerate(grades, 1) if grade > 0), None)
+    first = next((i for i, grade in enumerate(grades, 1) if grade >= min_relevant), None)
     return RankingMetrics(
         ndcg_at_10=_dcg(grades[:10]) / _dcg(ideal[:10]),
         ndcg_at_20=_dcg(grades[:20]) / _dcg(ideal[:20]),
-        precision_at_10=sum(grade > 0 for grade in grades[:10]) / 10,
-        recall_at_50=sum(grade > 0 for grade in grades[:50]) / relevant,
+        precision_at_10=sum(grade >= min_relevant for grade in grades[:10]) / 10,
+        recall_at_50=sum(grade >= min_relevant for grade in grades[:DEPTH]) / relevant,
         mrr=0.0 if first is None else 1 / first,
     )
 
@@ -174,7 +184,7 @@ def rank_correlation(
 
 
 @dataclass(frozen=True)
-class _KnownReadings:
+class KnownReadings:
     """Replays readings, so that the graph is analysed once and not once per configuration."""
 
     readings: Mapping[str, SignalReading]
@@ -189,7 +199,7 @@ class _KnownReadings:
         return self.readings
 
 
-def _scores(
+def _score(
     config: AblationConfig,
     papers: Sequence[PaperSignalInput],
     readings: Mapping[SignalName, Mapping[str, SignalReading]],
@@ -198,7 +208,7 @@ def _scores(
 ) -> dict[str, float | None]:
     if isinstance(config.ranking, ScoreWeights):
         scorer = OKScorer(
-            {name: _KnownReadings(found) for name, found in readings.items()},
+            {name: KnownReadings(found) for name, found in readings.items()},
             retraction_factor=retraction_factor,
         )
         results = scorer.score_subgraph(
@@ -220,6 +230,43 @@ def _order(scores: Mapping[str, float | None]) -> list[str]:
     return sorted(scores, key=key)
 
 
+def _score_each(
+    configs: Iterable[AblationConfig],
+    papers: Sequence[PaperSignalInput],
+    edges: Iterable[CitationEdge],
+    *,
+    reference_year: int,
+    scorer: OKScorer | None,
+    given: Collection[CorpusId],
+) -> dict[str, dict[str, float | None]]:
+    scorer = scorer or OKScorer()
+    readings = scorer.read_signals(papers, edges, reference_year=reference_year)
+    scored = {
+        config.name: _score(config, papers, readings, reference_year, scorer.retraction_factor)
+        for config in configs
+    }
+    return {
+        name: {paper: score for paper, score in scores.items() if paper not in given}
+        for name, scores in scored.items()
+    }
+
+
+def judging_pool(
+    papers: Sequence[PaperSignalInput],
+    edges: Iterable[CitationEdge],
+    configs: Sequence[AblationConfig],
+    *,
+    reference_year: int,
+    scorer: OKScorer | None = None,
+    given: Collection[CorpusId] = (),
+) -> set[CorpusId]:
+    """Every paper that any configuration ranks in its top 50, which ``run_ablation`` needs."""
+    scores = _score_each(
+        configs, papers, edges, reference_year=reference_year, scorer=scorer, given=given
+    )
+    return {paper for found in scores.values() for paper in _order(found)[:DEPTH]}
+
+
 def run_ablation(
     papers: Sequence[PaperSignalInput],
     edges: Iterable[CitationEdge],
@@ -229,7 +276,9 @@ def run_ablation(
     reference_year: int,
     baseline: str | None = None,
     recent_years: int = 3,
+    min_relevant: int = MIN_RELEVANT,
     scorer: OKScorer | None = None,
+    given: Collection[CorpusId] = (),
 ) -> AblationReport:
     """Evaluate each configuration on one topic.
 
@@ -237,6 +286,8 @@ def run_ablation(
     those that lack one. Judged papers outside the subgraph count as missed. Scores are
     correlated with the configuration named by ``baseline``, by default the first. A paper is
     recent if it appeared in the last ``recent_years`` years, counting the reference year.
+    ``min_relevant`` is as in ``ranking_metrics``. ``given`` papers, such as the seeds, take part in
+    the scoring but are neither ranked nor judged.
     """
     configs = default_ablations() if configs is None else configs
     names = [config.name for config in configs]
@@ -247,13 +298,12 @@ def run_ablation(
         raise ValueError(f"no configuration is named {baseline!r}")
     if recent_years < 1:
         raise ValueError("recent_years must be positive")
+    if judged := judgments.keys() & set(given):
+        raise ValueError(f"these papers were given, so do not judge them: {', '.join(judged)}")
 
-    scorer = scorer or OKScorer()
-    readings = scorer.read_signals(papers, edges, reference_year=reference_year)
-    scores = {
-        config.name: _scores(config, papers, readings, reference_year, scorer.retraction_factor)
-        for config in configs
-    }
+    scores = _score_each(
+        configs, papers, edges, reference_year=reference_year, scorer=scorer, given=given
+    )
     rankings = {name: _order(found) for name, found in scores.items()}
     pool = {paper for ranking in rankings.values() for paper in ranking[:DEPTH]}
     if unjudged := pool - judgments.keys():
@@ -271,7 +321,7 @@ def run_ablation(
         rows.append(
             AblationRow(
                 name=name,
-                metrics=ranking_metrics(ranking, judgments),
+                metrics=ranking_metrics(ranking, judgments, min_relevant=min_relevant),
                 kendall_tau=tau,
                 spearman_rho=rho,
                 recent_share_at_10=sum(paper in recent for paper in top) / max(1, len(top)),
@@ -282,8 +332,9 @@ def run_ablation(
         baseline=baseline,
         reference_year=reference_year,
         recent_years=recent_years,
-        papers=len(papers),
+        papers=len(scores[baseline]),
         judged=len(judgments),
-        relevant=sum(grade > 0 for grade in judgments.values()),
+        relevant=sum(grade >= min_relevant for grade in judgments.values()),
+        min_relevant=min_relevant,
         rows=tuple(rows),
     )
