@@ -1,23 +1,23 @@
 """Same-origin graph exploration proxy.
 
 Enforces browser origin, account/public policy, per-client rate/concurrency limits (held through
-off-loop validation and response delivery), per-visitor LLM naming budgets, and a 12 MiB upstream
-response cap.
+the off-loop check and response delivery), per-visitor LLM naming budgets, and a 12 MiB upstream
+response cap. ``ok-graph`` validates the response, and its bytes reach the browser unchanged.
 """
 
 import asyncio
 import re
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
-from typing import Annotated
+from typing import Annotated, Literal
 
 import httpx
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
-from pydantic import HttpUrl, ValidationError
+from pydantic import BaseModel, HttpUrl, ValidationError
 from starlette.types import Receive, Scope, Send
 
-from openknowledge_contracts.graph import GraphExploreRequest, GraphExploreResponse
+from openknowledge_contracts.graph import GraphExploreRequest
 from services.app.ingress import Client, identify, require_origin
 from services.app.limits import (
     GRAPH,
@@ -34,7 +34,7 @@ from services.service_auth import TOKEN_SECONDS
 # Maximum-size GraphExploreResponse (4,096 nodes, 20,000 edges, 4 layers) is up to ~10 MiB JSON.
 MAX_GRAPH_RESPONSE = 12 * 1024 * 1024
 MAX_GRAPH_BODY = 16 * 1024
-# Longest time to deliver a validated response body to the browser before freeing the slot.
+# Longest time to deliver a checked response body to the browser before freeing the slot.
 SEND_SECONDS = 30
 SEND_PIECE = 64 * 1024
 GENERATE_LABELS_HEADER = "X-OK-Generate-Labels"
@@ -62,14 +62,19 @@ async def _graph_authorization(config: Settings, origin: HttpUrl) -> str:
     return f"Bearer {config.ok_graph_token.get_secret_value()}"
 
 
-def _validate_and_dump(payload: bytes) -> bytes:
-    """Strictly validate the upstream response and re-serialize verified UTF-8 bytes."""
-    model = GraphExploreResponse.model_validate_json(payload, strict=True)
-    return model.model_dump_json().encode("utf-8")
+class _Envelope(BaseModel, strict=True, hide_input_in_errors=True):
+    """The only part of a graph response that the app reads.
+
+    Parsing it still checks the JSON syntax and UTF-8 of the whole body, but creates no Python
+    objects for the nodes and edges. ``ok-graph`` has validated those as ``GraphExploreResponse``,
+    and doing it again took over 100 MiB for one large graph.
+    """
+
+    schema_version: Literal[1]
 
 
 class GraphResponse(StreamingResponse):
-    """A validated graph JSON response sent in bounded chunks while holding its GRAPH slot."""
+    """A checked graph JSON response sent in bounded chunks while holding its GRAPH slot."""
 
     def __init__(
         self,
@@ -123,7 +128,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
             query = await read_json(request, GraphExploreRequest, limit=MAX_GRAPH_BODY)
         if not config.ok_graph_url:
             raise Problem(503, "upstream_unavailable")
-        # Hold the GRAPH slot until validation finishes and the response body has been delivered,
+        # Hold the GRAPH slot until the check finishes and the response body has been delivered,
         # cancelled, or timed out, bounding memory across slow browsers.
         sending = AsyncExitStack()
         await sending.enter_async_context(limiter.admit(client, GRAPH))
@@ -158,12 +163,12 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
                     max_bytes=MAX_GRAPH_RESPONSE,
                 )
                 try:
-                    validated = await run_blocking(_validate_and_dump, payload)
+                    await run_blocking(_Envelope.model_validate_json, payload)
                 except ValidationError:
                     raise Problem(503, "upstream_unavailable") from None
         except BaseException:
             await sending.aclose()
             raise
-        return GraphResponse(validated, sending.aclose)
+        return GraphResponse(payload, sending.aclose)
 
     return router

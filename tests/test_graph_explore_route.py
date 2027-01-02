@@ -506,6 +506,49 @@ async def test_large_graph_response_above_2mib_succeeds_and_above_12mib_fails(
             assert refused.status_code == 503
 
 
+async def test_app_relays_worker_bytes_unchanged_and_refuses_unreadable_answers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    graph = await GraphExplorePipeline(FakeLoader()).run(GraphExploreRequest(seeds=("1", "5")))
+    # Indented and with a field that this app does not know, so a parsed copy would differ.
+    valid = json.dumps({**graph.model_dump(mode="json"), "added_in_v1": "x"}, indent=1).encode()
+    answers = [
+        b"<html>secret upstream page</html>",
+        valid[:-2],
+        valid.replace(b"Nature", b"Nat\xffre", 1),
+        valid.replace(b'"schema_version": 1', b'"schema_version": 2'),
+        valid,
+    ]
+    waiting = iter(answers)
+    worker = FastAPI()
+
+    @worker.post(EXPLORE_WORKER)
+    async def answer() -> Response:
+        return Response(content=next(waiting), media_type="application/json")
+
+    _clear_env(monkeypatch)
+    async with serving(worker) as worker_url:
+        monkeypatch.setenv("OK_APP_MODE", "dev")
+        monkeypatch.setenv("OK_GRAPH_URL", worker_url)
+        monkeypatch.setenv("OK_GRAPH_TOKEN", secrets.token_urlsafe(32))
+        async with (
+            serving(web_app()) as public_url,
+            httpx.AsyncClient(base_url=public_url, trust_env=False) as client,
+        ):
+            await client.get("/api/v1/auth/login", headers={"Sec-Fetch-Site": "same-origin"})
+            for _ in answers[:-1]:
+                refused = await client.post(EXPLORE_APP, json={"seeds": ["1", "5"]})
+                assert refused.status_code == 503
+                assert refused.json()["code"] == "upstream_unavailable"
+                assert b"secret" not in refused.content
+            # A client has one slot, so this also shows that each refusal gave it back.
+            relayed = await client.post(EXPLORE_APP, json={"seeds": ["1", "5"]})
+            assert relayed.status_code == 200
+            assert relayed.headers["Content-Type"] == "application/json"
+            assert relayed.headers["Content-Length"] == str(len(valid))
+            assert relayed.content == valid
+
+
 async def test_timeout_busy_worker_preserves_retry_after_and_unconfigured_graph(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

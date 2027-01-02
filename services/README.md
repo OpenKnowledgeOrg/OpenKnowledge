@@ -466,8 +466,11 @@ paper search first and use its top results as seeds.
   checks as paper search. It needs an account even with `OK_PUBLIC_SEARCH=true`, because one graph
   costs far more than a search. `OK_PUBLIC_GRAPH=true` opens it to everybody. That switch is off by
   default and needs `OK_PUBLIC_SEARCH`. The route enforces `GRAPH` slots (2 concurrent, 1 per
-  client, 2 waiting) and a 12 MiB response cap (`fetch(..., max_bytes=12 MiB)`), validates and
-  re-serializes the response off the event loop, and returns `503` when `OK_GRAPH_URL` is unset.
+  client, 2 waiting) and a 12 MiB response cap (`fetch(..., max_bytes=12 MiB)`), and
+  returns `503` when `OK_GRAPH_URL` is unset. `ok-graph` validates the response against the
+  contract. The app checks only that it is JSON with `schema_version` 1, off the event loop, and
+  relays the bytes unchanged. So every field that `ok-graph` sends reaches the browser, also one
+  that this version of the app does not know.
 - **Generated labels:** off by default (`OK_GRAPH_LLM_LABELS=false`, `OK_NAMING_PROVIDER=none`).
   When enabled on the app, the browser still cannot force model calls: the app spends a per-visitor
   `GRAPH_NAMING` budget (4/min, burst 2) and sends `X-OK-Generate-Labels: 1` to `ok-graph`,

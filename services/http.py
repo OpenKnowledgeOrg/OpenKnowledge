@@ -196,12 +196,15 @@ async def fetch(
                 or response.headers.get("content-encoding", "identity") != "identity"
             ):
                 raise Problem(503, "upstream_unavailable")
-            content = bytearray()
+            # Joined once at the end. Growing one buffer to a large body copies it again and again.
+            chunks: list[bytes] = []
+            size = 0
             async for chunk in response.aiter_raw():
-                if len(content) + len(chunk) > max_bytes:
+                size += len(chunk)
+                if size > max_bytes:
                     raise Problem(503, "upstream_unavailable")
-                content.extend(chunk)
-            return bytes(content)
+                chunks.append(chunk)
+            return b"".join(chunks)
     except (TimeoutError, httpx.TimeoutException):
         raise Problem(504, "upstream_timeout") from None
     except httpx.HTTPError:
