@@ -7,6 +7,8 @@ on:
       - .github/check-service-image.sh
       - services/**
       - packages/contracts/**
+      - packages/core/**
+      - packages/adapters/src/openknowledge_adapters/encoders/**
       - packages/*/pyproject.toml
       - pipelines/pyproject.toml
       - pyproject.toml
@@ -40,3 +42,24 @@ jobs:
         run: docker build -f services/alpha.Dockerfile --target "$TARGET" -t "ok-$TARGET:check" .
       - name: Check isolated startup, access defaults
         run: .github/check-service-image.sh "$TARGET" "ok-$TARGET:check"
+
+  # On main, publish-services already builds and checks the encoder.
+  encoder:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2 # The PR merge commit and its parents.
+          persist-credentials: false
+      - name: Build and check the encoder when its inputs change
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- .github/workflows/alpha.yml .github/check-service-image.sh \
+              services/encoder ':(glob)services/*.py' packages/contracts packages/core \
+              packages/adapters/src/openknowledge_adapters/encoders packages/adapters/pyproject.toml \
+              pipelines/pyproject.toml pyproject.toml uv.lock .python-version; then
+            exit 0
+          fi
+          docker build -f services/encoder/Dockerfile -t ok-encoder:check .
+          .github/check-service-image.sh encoder ok-encoder:check

@@ -273,7 +273,7 @@ jobs:
             echo "An embedding run's first \`okp embeddings embed\` takes \`--image-digest ${DIGEST}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # Every run on main publishes ok-app, ok-search and ok-graph, so a run replaced in the queue only
+  # Every run on main publishes all service images, so a run replaced in the queue only
   # skips the images of its own commit. Pull requests build and check them in alpha.yml.
   publish-services:
     if: github.event_name == 'push' && github.repository == 'OpenKnowledgeOrg/OpenKnowledge'
@@ -282,7 +282,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [app, search, graph]
+        target: [app, search, graph, encoder]
     env:
       TARGET: ${{ matrix.target }}
       SERVICE_IMAGE: europe-west4-docker.pkg.dev/openknowledge-508216/openknowledge/ok-${{ matrix.target }}:${{ github.sha }}
@@ -294,9 +294,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Build service image
-        run: >-
-          docker build -f services/alpha.Dockerfile --target "$TARGET" --platform linux/amd64
-          --provenance=false --sbom=false -t "$SERVICE_IMAGE" .
+        run: |
+          args=(-f services/alpha.Dockerfile --target "$TARGET")
+          if [[ "$TARGET" == encoder ]]; then args=(-f services/encoder/Dockerfile); fi
+          docker build "${args[@]}" --platform linux/amd64 --provenance=false --sbom=false -t "$SERVICE_IMAGE" .
       - name: Check isolated startup, access defaults
         run: .github/check-service-image.sh "$TARGET" "$SERVICE_IMAGE"
       - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
