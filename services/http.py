@@ -5,6 +5,7 @@ The only body that reaches a browser as received is a successful graph answer, w
 """
 
 import asyncio
+import re
 import ssl
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager, suppress
@@ -88,12 +89,15 @@ def api(name: str, lifespan: Lifespan[FastAPI] | None = None) -> FastAPI:
     return app
 
 
+# JSON defines no parameters. Many clients still name the only charset that it allows.
+_JSON = re.compile(
+    r'application/json(?:[ \t]*;[ \t]*charset=(?:utf-8|"utf-8"))?', re.ASCII | re.IGNORECASE
+)
+
+
 def _is_json(content_types: list[str]) -> bool:
-    """Whether there is exactly one Content-Type header, and it says JSON."""
-    return (
-        len(content_types) == 1
-        and content_types[0].partition(";")[0].strip().lower() == "application/json"
-    )
+    """Whether there is exactly one Content-Type header, and all of it says JSON in UTF-8."""
+    return len(content_types) == 1 and _JSON.fullmatch(content_types[0]) is not None
 
 
 async def read_json[T: BaseModel](request: Request, model: type[T], *, limit: int) -> T:

@@ -1,6 +1,7 @@
 """End-to-end tests for graph exploration routes, OKScorerAdapter and ClickHouse loader."""
 
 import asyncio
+import gc
 import json
 import secrets
 import ssl
@@ -631,6 +632,139 @@ async def test_app_keeps_no_objects_of_a_dense_graph_answer(
     assert relayed.content == body
     # Keeping the 300,000 empty objects took 24 MiB.
     assert peak < 12 * 1024 * 1024
+
+
+async def test_app_counts_only_separators_outside_strings(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Escaped quotes and backslashes cross the pieces that the check reads at every offset.
+    titles = _sample_subgraph(title_pad='",[\\' * 150_000)
+    graph = await GraphExplorePipeline(FakeLoader(titles)).run(
+        GraphExploreRequest(seeds=("1", "5"), include_labels=False)
+    )
+    valid = graph.model_dump_json().encode()
+    assert valid.count(b",") + valid.count(b"[") > app_graph.MAX_VALUES
+    dense = valid[:-1] + b',"added":[' + b"0," * app_graph.MAX_VALUES + b"0]}"
+    answers = iter([valid, dense])
+    worker = FastAPI()
+
+    @worker.post(EXPLORE_WORKER)
+    async def answer() -> Response:
+        return Response(next(answers), media_type="application/json")
+
+    async with app_client(worker, monkeypatch) as client:
+        relayed = await client.post(EXPLORE_APP, json={"seeds": ["1", "5"]})
+        assert relayed.status_code == 200
+        assert relayed.content == valid
+        refused = await client.post(EXPLORE_APP, json={"seeds": ["1", "5"]})
+        assert refused.status_code == 503
+
+
+async def test_refused_answers_free_their_memory_without_the_garbage_collector(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    graph = await GraphExplorePipeline(FakeLoader()).run(GraphExploreRequest(seeds=("1", "5")))
+    keys = b"".join(b',"added_%d":0' % number for number in range(50_000))
+    valid = graph.model_dump_json().encode()[:-1] + keys + b"}"
+    version = b'"schema_version":1'
+    assert version in valid
+    refusals = [
+        valid.replace(version, b'"schema_version":2', 1),
+        valid.replace(b'"nodes":', b'"other":', 1),
+        valid + b"}",
+        valid[:-1] + b',"added":' + b"[" * 100_000 + b"]" * 100_000 + b"}",
+        valid[:-1] + b',"added":"\xff"}',
+    ]
+    answers = iter([refusals[0], *refusals])
+    worker = FastAPI()
+
+    @worker.post(EXPLORE_WORKER)
+    async def answer() -> Response:
+        return Response(next(answers), media_type="application/json")
+
+    for name in ("GRAPH", "SEARCH_BODY"):
+        work: Work = getattr(app_graph, name)
+        monkeypatch.setattr(app_graph, name, replace(work, per_minute=6000, burst=100))
+    async with app_client(worker, monkeypatch) as client:
+        # The first request also allocates what the app keeps for good.
+        assert (await client.post(EXPLORE_APP, json={"seeds": ["1"]})).status_code == 503
+        gc.collect()
+        gc.disable()
+        tracemalloc.start()
+        try:
+            for _ in refusals:
+                before = tracemalloc.get_traced_memory()[0]
+                refused = await client.post(EXPLORE_APP, json={"seeds": ["1"]})
+                assert refused.status_code == 503
+                # The body takes 0.8 MiB, and its parsed keys several more. Both servers still
+                # finish the exchange for a moment.
+                kept = 0
+                for _ in range(200):
+                    kept = tracemalloc.get_traced_memory()[0] - before
+                    if kept < 256 * 1024:
+                        break
+                    await asyncio.sleep(0.01)
+                else:
+                    pytest.fail(f"{kept} bytes stay allocated")
+        finally:
+            tracemalloc.stop()
+            gc.enable()
+
+
+async def test_requests_and_upstream_answers_need_one_exact_json_content_type(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    accepted = [
+        ["application/json"],
+        ["Application/JSON"],
+        ["application/json; charset=utf-8"],
+        ["application/json;charset=UTF-8"],
+        ['application/json; charset="UTF-8"'],
+    ]
+    refused = [
+        [],
+        [""],
+        ["text/html"],
+        ["application/jsonp"],
+        ["application/json", "application/json"],
+        ["application/json; charset=utf-8", "text/html"],
+        ["application/json, text/html"],
+        ["application/json; charset=utf-8, text/html"],
+        ["application/json; garbage"],
+        ["application/json;"],
+        ["application/json; charset"],
+        ["application/json; charset="],
+        ['application/json; charset="utf-8'],
+        ["application/json; charset=utf-16"],
+        ["application/json; charset=utf-8; charset=utf-8"],
+        ["application/json; charset=utf-8; garbage"],
+    ]
+    graph = await GraphExplorePipeline(FakeLoader()).run(GraphExploreRequest(seeds=("1", "5")))
+    valid = graph.model_dump_json().encode()
+    worker = FastAPI()
+    upstream_types: list[str] = []
+
+    @worker.post(EXPLORE_WORKER)
+    async def answer() -> Response:
+        response = Response(valid)
+        for value in upstream_types:
+            response.headers.append("Content-Type", value)
+        return response
+
+    for name in ("GRAPH", "SEARCH_BODY"):
+        work: Work = getattr(app_graph, name)
+        monkeypatch.setattr(app_graph, name, replace(work, per_minute=6000, burst=100))
+    async with app_client(worker, monkeypatch) as client:
+
+        async def explore(request_types: list[str]) -> int:
+            headers = [("Content-Type", value) for value in request_types]
+            body = b'{"seeds": ["1"]}'
+            return (await client.post(EXPLORE_APP, content=body, headers=headers)).status_code
+
+        for content_types in accepted + refused:
+            fine = content_types in accepted
+            upstream_types = ["application/json"]
+            assert await explore(content_types) == (200 if fine else 400), content_types
+            upstream_types = content_types
+            assert await explore(["application/json"]) == (200 if fine else 503), content_types
 
 
 async def test_fetch_keeps_fragmented_bodies_small_and_stops_at_the_limit(

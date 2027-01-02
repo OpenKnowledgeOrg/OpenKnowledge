@@ -90,21 +90,37 @@ def _constant(text: str) -> None:
     raise ValueError(f"{text} is not JSON")
 
 
-def _check(payload: bytes) -> None:
-    """Refuse what a browser could not read as version 1, with a ``ValueError``.
+def _too_many_values(payload: bytes) -> bool:
+    """Count what starts a value, outside strings, without an object for each string."""
+    count = in_string = 0
+    rest = b""
+    for at in range(0, len(payload), SEND_PIECE):
+        piece = rest + payload[at : at + SEND_PIECE]
+        # An escape can continue in the next piece.
+        backslashes = len(piece) - len(piece.rstrip(b"\\"))
+        rest = b"\\" * (backslashes % 2)
+        piece = piece[: len(piece) - len(rest)]
+        # Without escaped quotes, every quote starts or ends a string.
+        parts = piece.replace(b"\\\\", b"").replace(b'\\"', b"").split(b'"')
+        outside = b"".join(parts[in_string::2])
+        in_string = (in_string + len(parts) - 1) % 2
+        # Every value follows one of these or a colon. Those after a colon end with their object.
+        count += outside.count(b",") + outside.count(b"[")
+        if count > MAX_VALUES:
+            return True
+    return False
+
+
+def _check(payload: bytes) -> bool:
+    """Whether a browser could read this as version 1.
 
     ``ok-graph`` has validated the contents as ``GraphExploreResponse``, and building those models
     again took over 100 MiB for one large graph. So this reads the syntax of the whole body but
     drops each object as soon as it ends, and looks only at the top-level keys.
-    """
-    utf8 = getincrementaldecoder("utf-8")()
-    for at in range(0, len(payload), SEND_PIECE):
-        utf8.decode(payload[at : at + SEND_PIECE])
-    utf8.decode(b"", final=True)
-    # Every value follows one of these or a colon, and those after a colon end with their object.
-    if payload.count(b",") + payload.count(b"[") > MAX_VALUES:
-        raise ValueError("too many values")
 
+    No exception may leave this function for a bad body. Its traceback would keep the parsed keys
+    and the body alive, over 100 MiB, until the garbage collector happens to run.
+    """
     top: list[tuple[str, object]] = []
 
     def drop(pairs: list[tuple[str, object]]) -> object:
@@ -113,6 +129,12 @@ def _check(payload: bytes) -> None:
         return _OBJECT
 
     try:
+        utf8 = getincrementaldecoder("utf-8")()
+        for at in range(0, len(payload), SEND_PIECE):
+            utf8.decode(payload[at : at + SEND_PIECE])
+        utf8.decode(b"", final=True)
+        if _too_many_values(payload):
+            return False
         # As Latin-1, every character takes one byte. In UTF-8, one emoji in a title would make
         # that four for the whole text. Nothing here reads the strings that come out garbled.
         root = json.loads(
@@ -122,14 +144,13 @@ def _check(payload: bytes) -> None:
             parse_float=_number,
             parse_int=_integer,
         )
-    except RecursionError:
-        raise ValueError("nested too deeply") from None
-    if root is not _OBJECT:
-        raise ValueError("not an object")
-    if [value for key, value in top if key == "schema_version"] != [_ONE]:
-        raise ValueError("not version 1, or stated more than once")
-    if not {key for key, _ in top} >= _REQUIRED:
-        raise ValueError("missing fields")
+    except (ValueError, RecursionError):
+        return False
+    return (
+        root is _OBJECT
+        and [value for key, value in top if key == "schema_version"] == [_ONE]
+        and {key for key, _ in top} >= _REQUIRED
+    )
 
 
 class GraphResponse(StreamingResponse):
@@ -224,11 +245,10 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
                     max_bytes=MAX_GRAPH_RESPONSE,
                     require_json=True,
                 )
-                try:
-                    async with checking:
-                        await run_blocking(_check, payload)
-                except ValueError:
-                    raise Problem(503, "upstream_unavailable") from None
+                async with checking:
+                    readable = await run_blocking(_check, payload)
+                if not readable:
+                    raise Problem(503, "upstream_unavailable")
         except BaseException:
             await sending.aclose()
             raise

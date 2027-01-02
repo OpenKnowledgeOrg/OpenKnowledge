@@ -468,10 +468,12 @@ paper search first and use its top results as seeds.
   default and needs `OK_PUBLIC_SEARCH`. The route enforces `GRAPH` slots (2 concurrent, 1 per
   client, 2 waiting) and a 12 MiB response cap (`fetch(..., max_bytes=12 MiB)`), and
   returns `503` when `OK_GRAPH_URL` is unset. `ok-graph` validates the response against the
-  contract. Off the event loop, the app checks only that it is strict JSON, labelled as such, with
-  `schema_version` 1, the required top-level fields and at most a million values. It relays the bytes unchanged. So every
-  field that `ok-graph` sends reaches the browser, also one that this version of the app does not
-  know.
+  contract. Off the event loop, the app checks only that it is strict JSON with `schema_version` 1,
+  the required top-level fields and at most a million commas and opening square brackets outside
+  strings, which bounds how many values the parser holds. The answer needs exactly one
+  `Content-Type`, `application/json`, with no parameter but `charset=utf-8`. The app relays the
+  bytes unchanged. So every field that `ok-graph` sends reaches the browser, also one that this
+  version of the app does not know.
 - **Generated labels:** off by default (`OK_GRAPH_LLM_LABELS=false`, `OK_NAMING_PROVIDER=none`).
   When enabled on the app, the browser still cannot force model calls: the app spends a per-visitor
   `GRAPH_NAMING` budget (4/min, burst 2) and sends `X-OK-Generate-Labels: 1` to `ok-graph`,
