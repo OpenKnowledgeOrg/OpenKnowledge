@@ -469,7 +469,7 @@ paper search first and use its top results as seeds.
   client, 2 waiting) and a 12 MiB response cap (`fetch(..., max_bytes=12 MiB)`), and
   returns `503` when `OK_GRAPH_URL` is unset. `ok-graph` validates the response against the
   contract. Off the event loop, the app checks only that it is strict JSON, labelled as such, with
-  `schema_version` 1 and the required top-level fields. It relays the bytes unchanged. So every
+  `schema_version` 1, the required top-level fields and at most a million values. It relays the bytes unchanged. So every
   field that `ok-graph` sends reaches the browser, also one that this version of the app does not
   know.
 - **Generated labels:** off by default (`OK_GRAPH_LLM_LABELS=false`, `OK_NAMING_PROVIDER=none`).

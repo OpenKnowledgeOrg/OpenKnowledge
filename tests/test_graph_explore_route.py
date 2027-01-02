@@ -486,7 +486,7 @@ async def test_slow_naming_respects_remaining_worker_deadline_instead_of_504(
         assert all(c.label_source == "ctfidf" for layer in parsed.hierarchy for c in layer.clusters)
 
 
-async def test_large_graph_response_above_2mib_succeeds_and_above_12mib_fails(
+async def test_large_graph_response_passes_at_the_size_limit_and_fails_one_byte_above_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     large_subgraph = _sample_subgraph(count=450, title_pad=" " + ("analysis " * 600))
@@ -526,11 +526,14 @@ async def test_app_relays_worker_bytes_unchanged_and_refuses_unreadable_answers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     graph = await GraphExplorePipeline(FakeLoader()).run(GraphExploreRequest(seeds=("1", "5")))
-    # None of these strings is a number or a key.
-    look_alikes = ["NaN", "schema_version", '"schema_version": 2']
+    # None of these strings is a number or a key. The last ones need two and four bytes in UTF-8.
+    look_alikes = ["NaN", "schema_version", '"schema_version": 2', "é", "\U0001d6fc"]
     # Indented and with a field that this app does not know, so a parsed copy would differ.
-    data = {**graph.model_dump(mode="json"), "added_in_v1": look_alikes}
-    valid = json.dumps(data, indent=1).encode()
+    data: dict[str, Any] = {**graph.model_dump(mode="json"), "added_in_v1": look_alikes}
+    # A release source can have any name. Only the top-level key is the version.
+    data["provenance"]["releases"]["schema_version"] = None
+    valid = json.dumps(data, indent=1, ensure_ascii=False).encode()
+    GraphExploreResponse.model_validate_json(valid, strict=True)
     version = b'"schema_version": 1,'
     elapsed = f'"elapsed_ms": {graph.provenance.elapsed_ms}'.encode()
 
@@ -538,10 +541,22 @@ async def test_app_relays_worker_bytes_unchanged_and_refuses_unreadable_answers(
         assert old in valid
         return valid.replace(old, new, 1)
 
-    json_type = "application/json"
+    def added(value: bytes) -> bytes:
+        return changed(version, version + b'"added": ' + value + b",")
+
+    json_type = ("application/json",)
     refusals = [
-        ("text/html", valid),
-        ("", valid),
+        (("text/html",), valid),
+        (("",), valid),
+        ((), valid),
+        (("application/json; charset=utf-8", "text/html"), valid),
+        (("application/json", "application/json"), valid),
+        (json_type, b"\xef\xbb\xbf" + valid),
+        (json_type, valid.decode().encode("utf-16")),
+        (json_type, added(b"1e400")),
+        (json_type, added(b"-1" + b"0" * 400)),
+        (json_type, added(b"[" * 100_000 + b"]" * 100_000)),
+        (json_type, added(b"[" + b"{}," * 1_000_000 + b"{}]")),
         (json_type, b"<html>secret upstream page</html>"),
         (json_type, b"[" + valid + b"]"),
         (json_type, valid[:-2]),
@@ -554,31 +569,36 @@ async def test_app_relays_worker_bytes_unchanged_and_refuses_unreadable_answers(
         ),
         *(
             (json_type, changed(version, b'"schema_version": ' + value + b","))
-            for value in (b"true", b"1.0", b"1e0", b'"1"', b"2", b"null")
+            for value in (b"true", b"1.0", b"1e0", b'"1"', b"2", b"null", b"{}")
         ),
         (json_type, changed(version, b"")),
         (json_type, changed(version, b'"schema_version": 2,' + version)),
         (json_type, changed(version, version + b'"schema_version" : 1,')),
+        (json_type, changed(version, b'"schema_version": 2, "schema\\u005fversion": 1,')),
+        (json_type, changed(version, version + b'"schema\\u005fversion": 1,')),
         *(
             (json_type, json.dumps({k: v for k, v in data.items() if k != missing}).encode())
             for missing in ("provenance", "nodes", "edges", "hierarchy")
         ),
     ]
-    answers = iter([*refusals, ("Application/JSON; charset=utf-8", valid)])
+    answers = iter([*refusals, (("Application/JSON; charset=utf-8",), valid)])
     worker = FastAPI()
 
     @worker.post(EXPLORE_WORKER)
     async def answer() -> Response:
-        media_type, body = next(answers)
-        return Response(body, headers={"Content-Type": media_type})
+        media_types, body = next(answers)
+        response = Response(body)
+        for media_type in media_types:
+            response.headers.append("Content-Type", media_type)
+        return response
 
     for name in ("GRAPH", "SEARCH_BODY"):
         work: Work = getattr(app_graph, name)
         monkeypatch.setattr(app_graph, name, replace(work, per_minute=6000, burst=100))
     async with app_client(worker, monkeypatch) as client:
-        for media_type, body in refusals:
+        for media_types, body in refusals:
             refused = await client.post(EXPLORE_APP, json={"seeds": ["1", "5"]})
-            assert refused.status_code == 503, (media_type, body[:80])
+            assert refused.status_code == 503, (media_types, body[:80])
             assert refused.json()["code"] == "upstream_unavailable"
             assert b"secret" not in refused.content
         # A client has one slot, so this also shows that each refusal gave it back.
@@ -587,6 +607,30 @@ async def test_app_relays_worker_bytes_unchanged_and_refuses_unreadable_answers(
         assert relayed.headers["Content-Type"] == "application/json"
         assert relayed.headers["Content-Length"] == str(len(valid))
         assert relayed.content == valid
+
+
+async def test_app_keeps_no_objects_of_a_dense_graph_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    graph = await GraphExplorePipeline(FakeLoader()).run(GraphExploreRequest(seeds=("1", "5")))
+    dense = b",".join([b"{}"] * 300_000)
+    body = graph.model_dump_json().encode()[:-1] + b',"added_in_v1":[' + dense + b"]}"
+    worker = FastAPI()
+
+    @worker.post(EXPLORE_WORKER)
+    async def answer() -> Response:
+        return Response(body, media_type="application/json")
+
+    async with app_client(worker, monkeypatch) as client:
+        tracemalloc.start()
+        try:
+            relayed = await client.post(EXPLORE_APP, json={"seeds": ["1", "5"]})
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+    assert relayed.content == body
+    # Keeping the 300,000 empty objects took 24 MiB.
+    assert peak < 12 * 1024 * 1024
 
 
 async def test_fetch_keeps_fragmented_bodies_small_and_stops_at_the_limit(

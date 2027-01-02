@@ -6,16 +6,18 @@ response cap. ``ok-graph`` validates the response, and its bytes reach the brows
 """
 
 import asyncio
+import json
 import re
+from codecs import getincrementaldecoder
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
-from typing import Annotated, cast
+from math import isfinite
+from typing import Annotated
 
 import httpx
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 from pydantic import HttpUrl
-from pydantic_core import from_json
 from starlette.types import Receive, Scope, Send
 
 from openknowledge_contracts.graph import GraphExploreRequest, GraphExploreResponse
@@ -66,29 +68,67 @@ async def _graph_authorization(config: Settings, origin: HttpUrl) -> str:
 _REQUIRED = {
     name for name, field in GraphExploreResponse.model_fields.items() if field.is_required()
 }
-# In valid JSON this matches keys only: no string value precedes a colon, and quotes inside a
-# string are escaped.
-_VERSION_KEY = re.compile(rb'"schema_version"\s*:')
+# The parser keeps the values of an array until it ends, each at many times its size in the body.
+# Bridges, the densest part that can fill a graph, take 17 bytes per value: 725,000 in 12 MiB.
+MAX_VALUES = 1_000_000
+# What the parser leaves of an object, and of the number 1.
+_OBJECT = object()
+_ONE = object()
+
+
+def _number(text: str) -> None:
+    if not isfinite(float(text)):
+        raise ValueError("a browser would read this number as infinite")
+
+
+def _integer(text: str) -> object:
+    _number(text)
+    return _ONE if text == "1" else None
+
+
+def _constant(text: str) -> None:
+    raise ValueError(f"{text} is not JSON")
 
 
 def _check(payload: bytes) -> None:
     """Refuse what a browser could not read as version 1, with a ``ValueError``.
 
     ``ok-graph`` has validated the contents as ``GraphExploreResponse``, and building those models
-    again took over 100 MiB for one large graph. A Pydantic model of the version alone does not do:
-    it accepts NaN in the fields that it ignores, and ``true`` or ``1.0`` as the version.
+    again took over 100 MiB for one large graph. So this reads the syntax of the whole body but
+    drops each object as soon as it ends, and looks only at the top-level keys.
     """
-    parsed = from_json(payload, allow_inf_nan=False)
-    if not isinstance(parsed, dict):
+    utf8 = getincrementaldecoder("utf-8")()
+    for at in range(0, len(payload), SEND_PIECE):
+        utf8.decode(payload[at : at + SEND_PIECE])
+    utf8.decode(b"", final=True)
+    # Every value follows one of these or a colon, and those after a colon end with their object.
+    if payload.count(b",") + payload.count(b"[") > MAX_VALUES:
+        raise ValueError("too many values")
+
+    top: list[tuple[str, object]] = []
+
+    def drop(pairs: list[tuple[str, object]]) -> object:
+        nonlocal top
+        top = pairs  # The top-level object ends last.
+        return _OBJECT
+
+    try:
+        # As Latin-1, every character takes one byte. In UTF-8, one emoji in a title would make
+        # that four for the whole text. Nothing here reads the strings that come out garbled.
+        root = json.loads(
+            payload.decode("latin-1"),
+            object_pairs_hook=drop,
+            parse_constant=_constant,
+            parse_float=_number,
+            parse_int=_integer,
+        )
+    except RecursionError:
+        raise ValueError("nested too deeply") from None
+    if root is not _OBJECT:
         raise ValueError("not an object")
-    graph = cast(dict[str, object], parsed)
-    version = graph.get("schema_version")
-    if type(version) is not int or version != 1:
-        raise ValueError("not version 1")
-    # The parser keeps the last of several equal keys.
-    if len(_VERSION_KEY.findall(payload)) != 1:
-        raise ValueError("more than one version")
-    if not graph.keys() >= _REQUIRED:
+    if [value for key, value in top if key == "schema_version"] != [_ONE]:
+        raise ValueError("not version 1, or stated more than once")
+    if not {key for key, _ in top} >= _REQUIRED:
         raise ValueError("missing fields")
 
 
@@ -136,6 +176,8 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
         return client
 
     router = APIRouter(dependencies=[Depends(admitted)])
+    # One check at a time, so that the memory of two never adds up. They would share a CPU anyway.
+    checking = asyncio.Lock()
 
     @router.post("/graph/explore")
     async def explore(
@@ -183,7 +225,8 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
                     require_json=True,
                 )
                 try:
-                    await run_blocking(_check, payload)
+                    async with checking:
+                        await run_blocking(_check, payload)
                 except ValueError:
                     raise Problem(503, "upstream_unavailable") from None
         except BaseException:

@@ -88,13 +88,17 @@ def api(name: str, lifespan: Lifespan[FastAPI] | None = None) -> FastAPI:
     return app
 
 
-def _is_json(content_type: str) -> bool:
-    return content_type.partition(";")[0].strip().lower() == "application/json"
+def _is_json(content_types: list[str]) -> bool:
+    """Whether there is exactly one Content-Type header, and it says JSON."""
+    return (
+        len(content_types) == 1
+        and content_types[0].partition(";")[0].strip().lower() == "application/json"
+    )
 
 
 async def read_json[T: BaseModel](request: Request, model: type[T], *, limit: int) -> T:
     """Read only after authentication. Count streamed bytes even without Content-Length."""
-    if not _is_json(request.headers.get("content-type", "")):
+    if not _is_json(request.headers.getlist("content-type")):
         raise Problem(400, "invalid_parameter")
     body = await read_body(request, limit=limit)
     try:
@@ -205,7 +209,7 @@ async def fetch(
             if (
                 response.status_code != 200
                 or response.headers.get("content-encoding", "identity") != "identity"
-                or (require_json and not _is_json(response.headers.get("content-type", "")))
+                or (require_json and not _is_json(response.headers.get_list("content-type")))
             ):
                 raise Problem(503, "upstream_unavailable")
             # One buffer for a large body is reallocated as it grows, which raises peak memory. One
