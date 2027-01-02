@@ -390,6 +390,7 @@ class ClusterNamingInput(_Frozen):
     year_range: tuple[int, int] | None = None
     citation_spread: tuple[int, int] | None = None
     archetype_counts: tuple[tuple[str, int], ...] = ()
+    parent_topic: str | None = None
     sibling_keyphrases: tuple[str, ...] = ()
     child_keyphrases: tuple[str, ...] = ()
     # Restricted / internal-only fields (never populated on public_metadata tier).
@@ -487,9 +488,8 @@ class NullClusterSummarizer:
         return ClusterLabel(label=instant_label(cluster_input.keyphrases), label_source="ctfidf")
 
 
-# Part of every cache key. Raised to 3 for diverse representatives, evidence tiers, and
-# hierarchy/metadata contrast context.
-_INPUT_VERSION = 3
+# Invalidate previous names when prompt evidence or validation changes.
+_INPUT_VERSION = 4
 
 
 def label_cache_key(cluster_input: ClusterNamingInput, prompt_version: str) -> str:
@@ -504,6 +504,7 @@ def label_cache_key(cluster_input: ClusterNamingInput, prompt_version: str) -> s
         cluster_input.year_range,
         cluster_input.citation_spread,
         cluster_input.archetype_counts,
+        cluster_input.parent_topic,
         cluster_input.sibling_keyphrases,
         cluster_input.child_keyphrases,
         cluster_input.abstract_excerpts,
@@ -757,6 +758,9 @@ class CachedClusterNamer:
                     year_range=docs.year_range,
                     citation_spread=docs.citation_spread,
                     archetype_counts=docs.archetype_counts,
+                    parent_topic=layer_instant[depth - 1].get(docs.parent_id)
+                    if depth and docs.parent_id is not None
+                    else None,
                     sibling_keyphrases=siblings,
                     child_keyphrases=tuple(sorted(set(child_topics))[:5])
                     if len(child_topics) > 1
