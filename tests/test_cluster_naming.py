@@ -77,10 +77,10 @@ def test_a_pair_replaces_its_words_but_not_a_more_frequent_one() -> None:
 
 
 def test_contractions_end_phrases_but_names_keep_their_apostrophes() -> None:
-    text = "O'Reilly I'm we're don't can't let's they've I'll he'd Parkinson's"
+    text = "O'Reilly I'm we're don't can't let's they've I'll he'd Parkinson's. Van't Hoff Equation"
     found = extract_ctfidf_keyphrases({0: [text], 1: [text.replace("'", "’")]})
-    assert set(found[0]) == {"O'Reilly", "parkinson's"}
-    assert set(found[1]) == {"O’Reilly", "parkinson’s"}
+    assert set(found[0]) == {"O'Reilly", "parkinson's", "van't hoff equation"}
+    assert set(found[1]) == {"O’Reilly", "parkinson’s", "van’t hoff equation"}
 
 
 def test_order_does_not_matter_and_unusable_text_gets_no_phrase() -> None:
@@ -466,3 +466,27 @@ async def test_cancelling_the_request_stops_generation_without_delaying_retry() 
     provider.reply = generated
     (retry,) = await namer.name([LAYER], allow_llm=True)
     assert all(item.label.label_source == "llm" for item in retry.values())
+
+
+async def test_cancelling_one_caller_keeps_generation_for_the_other() -> None:
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def reply(cluster: ClusterNamingInput) -> ClusterLabel:
+        started.set()
+        await release.wait()
+        return await generated(cluster)
+
+    provider = Summarizer(reply)
+    namer = CachedClusterNamer(provider)
+    inputs = namer.prepare_inputs([{0: LAYER[0]}])
+    async with asyncio.timeout(5):
+        first = asyncio.create_task(namer.name_prepared(inputs, allow_llm=True))
+        second = asyncio.create_task(namer.name_prepared(inputs, allow_llm=True))
+        await started.wait()
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        release.set()
+        (named,) = await second
+    assert named[0].label.label_source == "llm"
+    assert provider.seen == [inputs[0][0]]

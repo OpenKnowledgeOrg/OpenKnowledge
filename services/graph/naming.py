@@ -84,7 +84,7 @@ def _content(match: str) -> tuple[str, str, bool] | None:
     if (
         lower in _STOPWORDS
         or lower == "let's"
-        or lower.endswith(("n't", "'m", "'re", "'ve", "'ll", "'d"))
+        or (lower != "van't" and lower.endswith(("n't", "'m", "'re", "'ve", "'ll", "'d")))
         # Such as "it's".
         or key in _STOPWORDS
         or key in _BOILERPLATE

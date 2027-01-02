@@ -114,7 +114,7 @@ def build_prompt(cluster_input: ClusterNamingInput) -> tuple[str, str]:
 
 def _clean_plain(value: str) -> str:
     cleaned = _WHITESPACE.sub(" ", value).strip()
-    if _MARKUP.search(cleaned) or _MARKDOWN_LINK.search(cleaned) or "`" in cleaned:
+    if _MARKUP.search(cleaned) or _MARKDOWN_LINK.search(cleaned) or re.search(r"[`*]", cleaned):
         raise ValueError("markup is not allowed in generated labels")
     return cleaned
 
