@@ -36,6 +36,7 @@ jobs:
       - run: uv run --locked pyright
       - run: uv run --locked pytest -q
       - name: Build and start the MCP image
+        if: github.event_name == 'pull_request' # publish-mcp checks the image on main.
         working-directory: .
         run: |
           docker build -f services/mcp/Dockerfile -t ok-mcp .

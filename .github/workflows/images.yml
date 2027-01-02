@@ -144,6 +144,47 @@ jobs:
             echo "Pin deployments to \`${IMAGE}@${DIGEST}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # Pull requests already build and check this standalone image in checks.yml.
+  publish-mcp:
+    if: github.event_name == 'push' && github.repository == 'OpenKnowledgeOrg/OpenKnowledge'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      MCP_IMAGE: europe-west4-docker.pkg.dev/openknowledge-508216/openknowledge/ok-mcp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        id: auth
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_PUBLISHER_SERVICE_ACCOUNT }}
+          token_format: access_token
+          create_credentials_file: false
+      - name: Log in to Artifact Registry
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: >-
+          printf '%s' "$ACCESS_TOKEN" |
+          docker login --username oauth2accesstoken --password-stdin europe-west4-docker.pkg.dev
+      - name: Build and check MCP with its own registry cache
+        run: |
+          cache="type=registry,ref=$MCP_IMAGE:buildcache"
+          docker buildx build -f services/mcp/Dockerfile --platform linux/amd64 --provenance=false --sbom=false \
+            --cache-from "$cache" --cache-to "$cache,mode=max,image-manifest=true,oci-mediatypes=true" \
+            --load -t "$MCP_IMAGE:$GITHUB_SHA" .
+          .github/check-service-image.sh mcp "$MCP_IMAGE:$GITHUB_SHA"
+      - name: Push the checked image and record its digest
+        run: |
+          docker push --quiet "$MCP_IMAGE:$GITHUB_SHA"
+          digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$MCP_IMAGE:$GITHUB_SHA")
+          echo "Pin ok-mcp to \`${digest#*@}\`" >> "$GITHUB_STEP_SUMMARY"
+
   # The GPU image is several GB, so it is built only when one of GPU_INPUTS changed, and
   # published from main then or by a manual dispatch. A run stays locked to its first digest.
   gpu-changes:
