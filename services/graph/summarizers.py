@@ -41,9 +41,7 @@ _GCP_ACCESS_TOKEN_URL = (
 _MARKUP = re.compile(r"</?[a-zA-Z][^<>]{0,80}>")
 _MARKDOWN_LINK = re.compile(r"!?\[[^\]]*\]\([^)]*\)")
 _WHITESPACE = re.compile(r"\s+")
-_GENERIC_OPENING = re.compile(
-    r"^[\W_]*(?:recent[\W_]+)?(?:advanced|advances|advancements?)(?:\b|_)", re.I
-)
+_GENERIC_OPENING = re.compile(r"^[\W_]*(?:recent[\W_]+)?(?:advances|advancements)(?:\b|_)", re.I)
 
 
 class _StructuredPayload(BaseModel):

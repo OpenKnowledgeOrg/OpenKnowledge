@@ -119,18 +119,23 @@ async def test_queued_miss_rechecks_cache_under_shared_provider_limit() -> None:
 
 
 def test_only_plain_pairs_of_specific_names_are_accepted() -> None:
+    pair = {
+        "short_name": "Advanced Driver Assistance Systems",
+        "long_name": "Advanced Driver Assistance Systems for Detecting Pedestrians at Night",
+    }
+    label = parse_structured_label(json.dumps(pair))
+    assert (label.label, label.long_label) == (pair["short_name"], pair["long_name"])
     for invalid in (
         {"short_name": "Link Prediction"},
         {"short_name": "Graph Networks for Ranking and Predicting Links"},
         {"short_name": "![image](https://example.org) graph networks"},
         {"short_name": "Advances in Conversational Recommender Systems"},
         {"short_name": "“**Recent Advances in Graph Networks**”"},
-        {"short_name": "__Advanced__ Citation Networks"},
+        {"short_name": "__Advancements__ in Citation Networks"},
         {"long_name": "Predicting Citation Links"},
         {"long_name": "How to Find and Rank New Links in a Large Graph of Papers"},
-        {"long_name": "Advanced Graph Networks for Ranking and Predicting Links"},
         {"long_name": "Advances in Graph Networks for Ranking and Predicting Links"},
-        {"long_name": "**Advanced Graph Networks for Ranking and Predicting Links**"},
+        {"long_name": "**Recent Advancements in Graph Networks for Ranking and Predicting Links**"},
         {"long_name": '"Advances in Graph Networks for Ranking and Predicting Links"'},
         {"long_name": "Recent Advances in Graph Networks for Ranking and Predicting Links"},
         {"long_name": "ADVANCEMENTS IN Graph Networks for Ranking and Predicting Links"},
@@ -151,7 +156,7 @@ async def test_rejected_pair_falls_back_and_retries_only_after_cooldown(
     def respond(request: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
-        pair = {**ANSWER, "short_name": "Advanced Citation Networks"} if calls == 1 else ANSWER
+        pair = {**ANSWER, "short_name": "Advances in Citation Networks"} if calls == 1 else ANSWER
         return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(pair)}}]})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
