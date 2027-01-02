@@ -25,6 +25,7 @@ from openknowledge_contracts.api import (
     CorpusId,
     Flow,
     PaperLookup,
+    RankedSearchResponse,
     SearchRequest,
     SearchResponse,
 )
@@ -79,23 +80,24 @@ def _result(value: BaseModel, cap: int) -> ToolResult | None:
     return result
 
 
-def _fingerprint(req: SearchRequest, snapshot: str | None) -> str:
+def _fingerprint(req: SearchRequest, response: RankedSearchResponse) -> str:
     fields = req.model_dump_json(exclude={"offset", "limit"})
-    return sha256(f"{fields}|{snapshot}".encode()).hexdigest()[:16]
+    key = f"{fields}|{response.meta.snapshot}|{response.ranking}"
+    return sha256(key.encode()).hexdigest()[:16]
 
 
 def _page(
     req: SearchRequest,
-    response: SearchResponse,
+    response: RankedSearchResponse,
     preview: bool,
     cap: int,
     hidden: frozenset[str],
     cursor: str | None,
 ) -> ToolResult:
     meta = response.meta
-    key = _fingerprint(req, meta.snapshot)
+    key = _fingerprint(req, response)
     if cursor and cursor != f"{req.offset}.{key}":
-        raise ToolError("invalid_cursor: query, filters or index changed. Restart the search.")
+        raise ToolError("invalid_cursor: query, index or ranking changed. Restart the search.")
     params = req.model_dump(exclude={"limit"}, exclude_none=True)
     if req.open_access is not None:
         params["open_access"] = str(req.open_access).lower()
@@ -123,11 +125,10 @@ def _page(
         page.truncated_for_size = True
 
 
-def _words(title: str) -> set[str]:
+def _words(title: str) -> list[str]:
     plain = unicodedata.normalize("NFKD", title)
-    return set(
-        re.findall(r"\w+", "".join(c for c in plain if not unicodedata.combining(c)).casefold())
-    )
+    plain = "".join(c for c in plain if not unicodedata.combining(c)).casefold()
+    return re.findall(r"\w+", plain)
 
 
 def _check(i: int, ref: Reference, answer: Resolution, hidden: frozenset[str]) -> Checked:
@@ -150,9 +151,10 @@ def _check(i: int, ref: Reference, answer: Resolution, hidden: frozenset[str]) -
         item.match_confidence = "high"
         if ref.title:
             given, found = _words(ref.title), _words(papers[0].title or "")
+            left, right = set(given), set(found)
             if not given or not found:
                 notes.append("Could not compare the supplied title with the indexed title.")
-            elif len(given & found) / len(given | found) < _SIMILAR:
+            elif len(left & right) / len(left | right) < _SIMILAR:
                 item.status = "uncertain"
                 item.match_confidence = "low"
                 notes.append("The identifier appears to belong to another paper. Check the title.")
@@ -219,7 +221,7 @@ def register_tools(mcp: FastMCP, config: Settings) -> None:
                 sort=sort,
             )
             with limiter.hold(1 if preview else 2):
-                response = await search(config, "", SearchResponse, req)
+                response = await search(config, "", RankedSearchResponse, req)
             return _page(req, response, preview, cap, hidden, cursor)
 
     @mcp.tool(output_schema=Record.model_json_schema())

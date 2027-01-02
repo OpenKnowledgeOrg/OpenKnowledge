@@ -15,12 +15,12 @@ uv sync --locked
 uv run --locked pytest -q
 ```
 
-Start a local search service with a populated index. Supply its `OK_SEARCH_TOKEN`
+Start [private search](../README.md#private-search) with a populated index. Supply its `OK_SEARCH_TOKEN`
 and a separate `OK_MCP_DEV_TOKEN` through the environment, each at least 32
 printable ASCII characters without spaces. Use numeric loopback without a proxy.
 
 ```sh
-OK_MCP_MODE=dev OK_SEARCH_URL=http://127.0.0.1:8081 \
+OK_MCP_MODE=dev OK_SEARCH_URL=http://127.0.0.1:8101 \
   uv run --locked uvicorn ok_mcp.main:create_app --factory --host 127.0.0.1 \
   --port 8090 --no-proxy-headers --no-access-log
 ```
@@ -57,7 +57,8 @@ the same JSON list as the web app, explicitly `[]` if empty.
   Register `https://mcp.openknowledgehub.app/mcp` as the WorkOS resource indicator.
   Streamable HTTP clients discover sign-in at `/.well-known/oauth-protected-resource/mcp`.
   Use five-minute human access tokens and restrict enrollment in WorkOS.
-- Set `OK_SEARCH_AUTH=cloud_run` and `OK_SEARCH_URL` to the private service's
+- Deploy search first. MCP pagination requires its private `ranking` field.
+  Set `OK_SEARCH_AUTH=cloud_run` and `OK_SEARCH_URL` to the private service's
   HTTPS run.app origin. Grant invocation and allow the caller in search.
 - Start with one worker and instance. Each process allows one search request at
   a time. Each user gets 45 units per minute with a burst of 25. Preview and

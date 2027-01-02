@@ -1,10 +1,12 @@
 """Private, authenticated search over the papers alias."""
 
 import asyncio
+import json
 import re
 import ssl
 from collections.abc import AsyncGenerator, Callable, Coroutine
 from contextlib import asynccontextmanager
+from hashlib import sha256
 from typing import Annotated, Any, Self
 
 import httpx
@@ -27,8 +29,8 @@ from openknowledge_contracts.api import (
     PaperBatchRequest,
     PaperDetail,
     PaperLookup,
+    RankedSearchResponse,
     SearchRequest,
-    SearchResponse,
 )
 from openknowledge_contracts.resolve import (
     MAX_RESOLVE_BODY,
@@ -158,7 +160,7 @@ def routes(config: Settings) -> APIRouter:
         detail: bool = False,
         fixes: dict[str, str] | None = None,
         empty_retry: bool = False,
-    ) -> tuple[Reply, SearchResponse]:
+    ) -> tuple[Reply, RankedSearchResponse]:
         interpretation, body = build_query(
             query,
             detail=detail,
@@ -168,7 +170,13 @@ def routes(config: Settings) -> APIRouter:
         )
         reply = await send(body, auth, deadline)
         try:
-            return reply, reply.page(query, interpretation)
+            page = reply.page(query, interpretation)
+            # Bind to the successful attempt, including spelling fixes, independent of paging.
+            order = [body.get(key) for key in ("query", "sort", "rescore")]
+            ranking = sha256(json.dumps(order, sort_keys=True).encode()).hexdigest()
+            return reply, RankedSearchResponse(
+                data=page.data, meta=page.meta, links=page.links, ranking=ranking
+            )
         except ValidationError:
             raise Problem(503, "upstream_unavailable") from None
 
@@ -185,7 +193,7 @@ def routes(config: Settings) -> APIRouter:
 
     async def read(
         caller: Request, query: SearchRequest, *, detail: bool = False
-    ) -> tuple[Reply, SearchResponse]:
+    ) -> tuple[Reply, RankedSearchResponse]:
         auth = store_auth()
         deadline: float = caller.state.deadline
         async with connected(caller), slot():
@@ -242,7 +250,7 @@ def routes(config: Settings) -> APIRouter:
             return result
 
     @router.post("/papers")
-    async def papers(request: Request) -> SearchResponse:
+    async def papers(request: Request) -> RankedSearchResponse:
         query = await read_json(request, SearchRequest, limit=MAX_SEARCH_BODY)
         _, page = await read(request, query)
         return page

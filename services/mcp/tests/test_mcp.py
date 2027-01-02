@@ -51,6 +51,7 @@ async def serving(app: FastAPI) -> AsyncGenerator[str]:
 
 async def test_research(monkeypatch: pytest.MonkeyPatch) -> None:
     store = FastAPI()
+    retry_times_out = True
     doi = "10.1038/nature14539"
     token = secrets.token_urlsafe()
     monkeypatch.setenv("OK_MCP_MODE", "dev")
@@ -65,7 +66,12 @@ async def test_research(monkeypatch: pytest.MonkeyPatch) -> None:
     async def reply(request: Request) -> dict[str, Any]:
         query = await request.json()
         offset = query.get("from", 0)
-        total = 1 if "corpusid" in json.dumps(query["query"]) else 8
+        terms = json.dumps(query["query"])
+        total = 1 if "corpusid" in terms else 8
+        suggest = None
+        if query.get("suggest", {}).get("spelling", {}).get("text") == "deep & learning":
+            word = {"text": "deep", "options": [{"text": "deeper", "score": 0.9}]}
+            suggest = {"spelling": [word]}
         hits: list[dict[str, Any]] = []
         for i in range(offset, min(offset + query["size"], total)):
             paper = dict(
@@ -85,7 +91,8 @@ async def test_research(monkeypatch: pytest.MonkeyPatch) -> None:
             )
             hits.append({"_index": "papers-1", "fields": {"paper": [paper]}})
         return {
-            "timed_out": False,
+            "timed_out": retry_times_out and "deeper" in terms,
+            "suggest": suggest,
             "_shards": {"total": 1, "successful": 1, "failed": 0},
             "hits": {"total": {"value": total, "relation": "eq"}, "hits": hits},
         }
@@ -122,6 +129,18 @@ async def test_research(monkeypatch: pytest.MonkeyPatch) -> None:
                         "https://app.openknowledgehub.app/#q=deep+%26+learning"
                     )
                     assert "open_access=true" in page["rerun_url"]
+                    # The correction now succeeds on the same index with the same hit count.
+                    retry_times_out = False
+                    with pytest.raises(ToolError, match="invalid_cursor"):
+                        await client.call_tool(
+                            "search_papers",
+                            {
+                                "query": "deep & learning",
+                                "open_access": True,
+                                "cursor": page["next_cursor"],
+                            },
+                        )
+                    retry_times_out = True
                     ids: list[str] = []
                     while True:
                         ids.extend(p["id"] for p in page["papers"])
@@ -146,13 +165,16 @@ async def test_research(monkeypatch: pytest.MonkeyPatch) -> None:
                             {"year": -1},
                             {"doi": doi, "title": "Deep reinforcement learning"},
                             {"doi": doi, "title": "Deep learning"},
+                            {"doi": doi, "title": "Learning deep"},
                         ],
                     )
-                    invalid, wrong, right = refs["results"]
+                    invalid, wrong, right, reordered = refs["results"]
                     assert invalid["status"] == "invalid"
                     assert wrong["status"] == "uncertain" and wrong["match_confidence"] == "low"
                     assert "another paper" in wrong["note"]
                     assert right["status"] == "matched" and right["match_confidence"] == "high"
+                    assert reordered["match_confidence"] == "medium"
+                    assert "wording" in reordered["note"]
                     partial = await call(
                         "resolve_references",
                         references=[
