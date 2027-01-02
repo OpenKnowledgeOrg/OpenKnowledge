@@ -22,6 +22,7 @@ from services.service_auth import CallerSettings, authorization
 WINDOW = 100
 SECONDS = 0.5
 _ORDER_SECONDS = 15 * 60
+_FALLBACK_ORDER_SECONDS = 60
 _RUN = "granite-r2-v1"
 _ROW = struct.Struct("<Qf768s")
 _SQL = (
@@ -40,6 +41,7 @@ class Order(BaseModel):
     snapshot: str | None
     total: Total
     ids: list[str] | None = None
+    fallback: bool = False
     expires: float = Field(default_factory=lambda: monotonic() + _ORDER_SECONDS)
 
 
@@ -167,7 +169,8 @@ class Reranker:
         now = monotonic()
         if entry is None or entry.expires <= now:
             return None
-        entry.expires = now + _ORDER_SECONDS
+        if not entry.fallback:
+            entry.expires = now + _ORDER_SECONDS
         self._orders[key] = entry
         return entry
 
@@ -178,6 +181,8 @@ class Reranker:
             return current
         if len(self._orders) >= 256:
             del self._orders[next(iter(self._orders))]
+        if order.fallback:
+            order.expires = monotonic() + _FALLBACK_ORDER_SECONDS
         self._orders[key] = order
         return order
 
@@ -200,7 +205,11 @@ class Reranker:
         if (cached and cached.ids is None) or (not cached and not ready):
             reply = await send(body)
             snapshot = reply.check_window(query.limit, query.offset)
-            saved = self.remember(key, Order(snapshot=snapshot, total=reply.hits.total))
+            if cached and cached.snapshot == snapshot:
+                return reply, "keyword_cached", False
+            saved = self.remember(
+                key, Order(snapshot=snapshot, total=reply.hits.total, fallback=True)
+            )
             if saved.ids is None:
                 return reply, "keyword_cached" if cached else "keyword_warming", False
             cached = saved
@@ -239,7 +248,7 @@ class Reranker:
             self._orders.pop(key, None)
             reply = await send(body)
             snapshot = reply.check_window(query.limit, query.offset)
-            self.remember(key, Order(snapshot=snapshot, total=reply.hits.total))
+            self.remember(key, Order(snapshot=snapshot, total=reply.hits.total, fallback=True))
             return reply, "keyword_snapshot", False
 
     async def prefix(
@@ -287,6 +296,7 @@ class Reranker:
                 outcome = "keyword_title"
             elif encoding and len(first) >= 2:
                 proposed.ids, outcome = await self.order(first, encoding, deadline)
+                proposed.fallback = proposed.ids is None
             order = self.remember(key, proposed)
             if order is not proposed:
                 outcome = "granite_rrf" if order.ids else "keyword_cached"
