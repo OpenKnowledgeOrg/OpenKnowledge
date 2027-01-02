@@ -1,20 +1,23 @@
 """Same-origin graph exploration proxy.
 
 Enforces browser origin, account/public policy, per-client rate/concurrency limits (held through
-off-loop validation and response delivery), per-visitor LLM naming budgets, and a 12 MiB upstream
-response cap.
+the off-loop check and response delivery), per-visitor LLM naming budgets, and a 12 MiB upstream
+response cap. ``ok-graph`` validates the response, and its bytes reach the browser unchanged.
 """
 
 import asyncio
+import json
 import re
+from codecs import getincrementaldecoder
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
+from math import isfinite
 from typing import Annotated
 
 import httpx
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
-from pydantic import HttpUrl, ValidationError
+from pydantic import HttpUrl
 from starlette.types import Receive, Scope, Send
 
 from openknowledge_contracts.graph import GraphExploreRequest, GraphExploreResponse
@@ -34,7 +37,7 @@ from services.service_auth import TOKEN_SECONDS
 # Maximum-size GraphExploreResponse (4,096 nodes, 20,000 edges, 4 layers) is up to ~10 MiB JSON.
 MAX_GRAPH_RESPONSE = 12 * 1024 * 1024
 MAX_GRAPH_BODY = 16 * 1024
-# Longest time to deliver a validated response body to the browser before freeing the slot.
+# Longest time to deliver a checked response body to the browser before freeing the slot.
 SEND_SECONDS = 30
 SEND_PIECE = 64 * 1024
 GENERATE_LABELS_HEADER = "X-OK-Generate-Labels"
@@ -62,14 +65,96 @@ async def _graph_authorization(config: Settings, origin: HttpUrl) -> str:
     return f"Bearer {config.ok_graph_token.get_secret_value()}"
 
 
-def _validate_and_dump(payload: bytes) -> bytes:
-    """Strictly validate the upstream response and re-serialize verified UTF-8 bytes."""
-    model = GraphExploreResponse.model_validate_json(payload, strict=True)
-    return model.model_dump_json().encode("utf-8")
+_REQUIRED = {
+    name for name, field in GraphExploreResponse.model_fields.items() if field.is_required()
+}
+# The parser keeps the values of an array until it ends, each at many times its size in the body.
+# Bridges, the densest part that can fill a graph, take 17 bytes per value: 725,000 in 12 MiB.
+MAX_VALUES = 1_000_000
+# What the parser leaves of an object, and of the number 1.
+_OBJECT = object()
+_ONE = object()
+
+
+def _number(text: str) -> None:
+    if not isfinite(float(text)):
+        raise ValueError("a browser would read this number as infinite")
+
+
+def _integer(text: str) -> object:
+    _number(text)
+    return _ONE if text == "1" else None
+
+
+def _constant(text: str) -> None:
+    raise ValueError(f"{text} is not JSON")
+
+
+def _too_many_values(payload: bytes) -> bool:
+    """Count what starts a value, outside strings, without an object for each string."""
+    count = in_string = 0
+    rest = b""
+    for at in range(0, len(payload), SEND_PIECE):
+        piece = rest + payload[at : at + SEND_PIECE]
+        # An escape can continue in the next piece.
+        backslashes = len(piece) - len(piece.rstrip(b"\\"))
+        rest = b"\\" * (backslashes % 2)
+        piece = piece[: len(piece) - len(rest)]
+        # Without escaped quotes, every quote starts or ends a string.
+        parts = piece.replace(b"\\\\", b"").replace(b'\\"', b"").split(b'"')
+        outside = b"".join(parts[in_string::2])
+        in_string = (in_string + len(parts) - 1) % 2
+        # Every value follows one of these or a colon. Those after a colon end with their object.
+        count += outside.count(b",") + outside.count(b"[")
+        if count > MAX_VALUES:
+            return True
+    return False
+
+
+def _check(payload: bytes) -> bool:
+    """Whether a browser could read this as version 1.
+
+    ``ok-graph`` has validated the contents as ``GraphExploreResponse``, and building those models
+    again took over 100 MiB for one large graph. So this reads the syntax of the whole body but
+    drops each object as soon as it ends, and looks only at the top-level keys.
+
+    No exception may leave this function for a bad body. Its traceback would keep the parsed keys
+    and the body alive, over 100 MiB, until the garbage collector happens to run.
+    """
+    top: list[tuple[str, object]] = []
+
+    def drop(pairs: list[tuple[str, object]]) -> object:
+        nonlocal top
+        top = pairs  # The top-level object ends last.
+        return _OBJECT
+
+    try:
+        utf8 = getincrementaldecoder("utf-8")()
+        for at in range(0, len(payload), SEND_PIECE):
+            utf8.decode(payload[at : at + SEND_PIECE])
+        utf8.decode(b"", final=True)
+        if _too_many_values(payload):
+            return False
+        # As Latin-1, every character takes one byte. In UTF-8, one emoji in a title would make
+        # that four for the whole text. Nothing here reads the strings that come out garbled.
+        root = json.loads(
+            payload.decode("latin-1"),
+            object_pairs_hook=drop,
+            parse_constant=_constant,
+            parse_float=_number,
+            parse_int=_integer,
+        )
+    except (ValueError, RecursionError):
+        return False
+    return (
+        root is _OBJECT
+        and [value for key, value in top if key == "schema_version"] == [_ONE]
+        and {key for key, _ in top} >= _REQUIRED
+    )
 
 
 class GraphResponse(StreamingResponse):
-    """A validated graph JSON response sent in bounded chunks while holding its GRAPH slot."""
+    """A checked graph JSON response sent in bounded chunks while holding its GRAPH slot."""
 
     def __init__(
         self,
@@ -112,6 +197,8 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
         return client
 
     router = APIRouter(dependencies=[Depends(admitted)])
+    # One check at a time, so that the memory of two never adds up. They would share a CPU anyway.
+    checking = asyncio.Lock()
 
     @router.post("/graph/explore")
     async def explore(
@@ -123,7 +210,7 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
             query = await read_json(request, GraphExploreRequest, limit=MAX_GRAPH_BODY)
         if not config.ok_graph_url:
             raise Problem(503, "upstream_unavailable")
-        # Hold the GRAPH slot until validation finishes and the response body has been delivered,
+        # Hold the GRAPH slot until the check finishes and the response body has been delivered,
         # cancelled, or timed out, bounding memory across slow browsers.
         sending = AsyncExitStack()
         await sending.enter_async_context(limiter.admit(client, GRAPH))
@@ -156,14 +243,15 @@ def routes(config: Settings, sessions: Sessions, limiter: Limiter) -> APIRouter:
                     seconds=GRAPH_UPSTREAM_SECONDS,
                     internal=True,
                     max_bytes=MAX_GRAPH_RESPONSE,
+                    require_json=True,
                 )
-                try:
-                    validated = await run_blocking(_validate_and_dump, payload)
-                except ValidationError:
-                    raise Problem(503, "upstream_unavailable") from None
+                async with checking:
+                    readable = await run_blocking(_check, payload)
+                if not readable:
+                    raise Problem(503, "upstream_unavailable")
         except BaseException:
             await sending.aclose()
             raise
-        return GraphResponse(validated, sending.aclose)
+        return GraphResponse(payload, sending.aclose)
 
     return router

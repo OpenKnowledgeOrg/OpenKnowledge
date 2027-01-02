@@ -410,6 +410,7 @@ def create_app(
                         use_label_cache=needs_naming and use_label_cache,
                         naming_budget=max(0.0, remaining),
                     )
+                # ok-app relays these bytes unchanged, so every response field is public.
                 payload = await run_blocking(result.model_dump_json)
         except TimeoutError:
             raise Problem(504, "upstream_timeout") from None
