@@ -259,8 +259,9 @@ to zero.
 
 Search is `POST /api/v1/papers` with a JSON search request, so the search text never appears in
 a URL. A query string there is refused. Paper pages are `GET /api/v1/papers/{id}` and author pages are
-`GET /api/v1/authors/{id}`. Author pages allow up to 6 seconds for papers, then up to 2.5 seconds
-for statistics on the first page. If the statistics time out, the page still returns the papers.
+`GET /api/v1/authors/{id}`. Author pages allow up to 6 seconds for papers and up to 2.5 seconds
+for first-page statistics. The statistics run alongside the papers if the spare OpenSearch slot is
+free, or after the papers otherwise. If the statistics time out, the page still returns the papers.
 `OK_PUBLIC_SEARCH=true` opens these routes without login, and `public_search` in `GET /api/v1/session`
 tells the web client so. These routes then never read a session or call WorkOS or Postgres,
 and results end at `PUBLIC_WINDOW` in `services/app/papers.py`. The switch is off by default, needs
@@ -363,14 +364,14 @@ the search service and OpenSearch stop in turn. The limits count within one proc
 the single instance and worker described above.
 
 `POST /api/v1/papers/resolve` matches up to 25 references (DOI, arXiv ID, title, first author, year)
-with one small search each, two at a time, each looking at ten hits with no rescoring and stopping
+with up to two small searches at a time. Each looks at ten hits without rescoring and stops
 after 3 seconds. It follows the rules of search: who may call it, which text is shown, its body
 slots and its search places. Only one resolve request of all clients at a time takes or waits for a
 search place. One request of another client may wait up to 15 seconds and goes before the next part
-of the list that held the place; any more get `429` with `Retry-After` at once. So lists leave the
-other places to searches and OpenSearch runs at most one search more than the search service has
-slots. A reference whose search fails or runs out of time is answered as `not_checked`, never as not
-found, and the request fails only if none could be checked. Its own rate, `RESOLVE`, takes a list of
+of the list that held the place; any more get `429` with `Retry-After` at once. A second reference
+search and first-page author statistics share one spare OpenSearch slot. Each admitted request
+keeps its own slot. A failed or timed-out search gives `not_checked` for that reference. The
+request fails only if none could be checked. Its own rate, `RESOLVE`, takes a list of
 300 references, sent as 12 requests one after another, within its burst; a longer list waits for
 `Retry-After`. A title alone never matches: the year and first author must agree, no other paper may
 have that title and year, and no DOI or arXiv ID of the reference may differ from the paper's. The
