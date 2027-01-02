@@ -8,6 +8,7 @@ def test_vector_batch_spec_uses_linux_amd64_pipelines_and_private_vpc() -> None:
     cfg = VectorBatchConfig(
         project="example-project",
         region="europe-west4",
+        zone="europe-west4-a",
         service_account="openknowledge-vector-load@example-project.iam.gserviceaccount.com",
         network="projects/example-project/global/networks/openknowledge",
         subnetwork="projects/example-project/regions/europe-west4/subnetworks/openknowledge-europe-west4",
@@ -43,6 +44,7 @@ def test_vector_batch_spec_uses_linux_amd64_pipelines_and_private_vpc() -> None:
         "QDRANT_API_KEY": cfg.qdrant_api_key_secret,
         "OKP_QDRANT_CA_CERT": cfg.qdrant_ca_cert_secret,
     }
+    assert spec["allocationPolicy"]["location"] == {"allowedLocations": ["zones/europe-west4-a"]}
     nic = spec["allocationPolicy"]["network"]["networkInterfaces"][0]
     assert nic["noExternalIpAddress"] is True
     assert group["taskSpec"]["lifecyclePolicies"][0]["actionCondition"]["exitCodes"] == [50001]

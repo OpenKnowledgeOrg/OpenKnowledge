@@ -90,7 +90,7 @@ Keep paper ingestion paused during a build.
 A changed release or block requires a new generation and fresh metadata exports.
 
 The loader can request the pilot's pinned 1.5-bit storage profile using
-Qdrant memory tiers (1.20+, tested directly on 1.21.0). Set all five values
+Qdrant memory tiers (1.20+, tested directly on 1.21.0). Set all six values
 on control for submit, finalize, inspect and snapshot. Batch workers
 read the pinned contract from `plan.json`. Standalone metadata export only
 needs the source settings.
@@ -101,20 +101,37 @@ OKP_VECTOR_QUANTIZATION_MODE=turbo
 OKP_VECTOR_QUANTIZATION_BITS=1.5bit
 OKP_VECTOR_QUANTIZATION_ALWAYS_RAM=true
 OKP_VECTOR_USE_MEMORY_TIERS=true
+OKP_VECTOR_ID_TRACKER_MEMORY=cached
 ```
 
-These settings select storage only. The loader leaves ID tracker placement
-and segment tuning to Qdrant and indexes `is_open_access` as well. The retriever
+The ID tracker override is optional and changes the generation fingerprint.
+Omitting it leaves placement to Qdrant. The loader uses default segment
+tuning and indexes `is_open_access` as well. The retriever
 defaults to 4× oversampling and does not specify `hnsw_ef`. The pilot used
-the Qdrant API directly with a cached ID tracker, `hnsw_ef=320` and 16× rescoring.
+the Qdrant API directly with a cached ID tracker. To reproduce its search
+settings, set `OKP_QDRANT_HNSW_EF=320` and `OKP_QDRANT_RESCORE_OVERSAMPLING=16`
+in the query process. Open `bootstrap.open_vector_retriever(QdrantVectorSettings(),
+contract=VectorContract.from_dict(plan.contract), target=plan.collection)` as an
+async context with the verified raw generation plan. Reuse it across queries.
+These options affect similarity search and recommendations without rebuilding
+the index. This does not enable semantic search in `ok-search`.
 
 Set `OKP_VECTOR_MIN_EXPECTED_PAPERS` to the minimum acceptable count. Submission checks source
 vectors and publication checks loaded points after skips. Set
 `OKP_VECTOR_VALIDATION_REPORT_KEY` to the passed run report in `OKP_VECTOR_CURATED_BUCKET`.
+For submit and finalize, set `OKP_VECTOR_BATCH_ZONE` to the builder's exact zone
+within `OKP_BATCH_REGION`. All vector tasks, including retries, are restricted to
+that zone. Verify it against the builder before submitting.
 Before each submission, set `OKP_VECTOR_TARGET_FREE_BYTES` from the Qdrant data volume and
 `OKP_VECTOR_REQUIRED_FREE_BYTES` for the remaining build and merges. Allow for any retained
 collection. The control VM cannot measure remote free space.
 
+- Run `okp vector submit --only-shard N` with an input shard ID from the validation report.
+  It pins the full plan, checks all receipts and exports missing metadata only for N.
+  On a fresh build, check the receipt and compare its `upserted` with the exact count
+  from `okp vector inspect --collection <name>`. Repeating the command with a receipt
+  returns `shard_complete` while other shards remain. A missing receipt requeues N.
+  Only an explicit submission without the flag queues the remaining shards.
 - `okp vector submit` exports missing metadata shards, prepares Qdrant and queues fp16 loads
   from GCS. Rerun after interrupted jobs finish. Workers need read access to the plan, metadata, vectors,
   any mean and shard receipts, plus create-only access for new receipts. Verify that a missing
@@ -278,10 +295,8 @@ The 64 GiB profile remains a candidate.
    Batch permissions on one shard, check builder capacity and rehearse restore.
    The disk check compares operator-supplied byte counts. It cannot detect a
    stale measurement or a threshold below the actual build peak.
-3. Measure through the retriever before relying on pilot results. Matching
-   the pilot requires adding support for `hnsw_ef=320` and setting
-   `OKP_QDRANT_RESCORE_OVERSAMPLING=16`. Validate end-to-end latency,
-   filtered recall and relevance at full scale before serving users.
+3. Measure through the retriever with the pilot settings above. Validate end-to-end
+   latency, filtered recall and relevance at full scale before serving users.
 4. Start with year, abstract presence, citation count and open access. Adding
    field and archetype later is acceptable. Plan a single rebuild with their
    payload indexes created before HNSW construction, then verify and publish

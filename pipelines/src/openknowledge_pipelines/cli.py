@@ -1710,12 +1710,17 @@ def vector_load_shard(
 
 
 @vector.command("submit", help="Plan, prepare Qdrant, and submit a Cloud Batch vector load job.")
-def vector_submit() -> None:
+@click.option(
+    "--only-shard",
+    type=click.IntRange(min=0),
+    help="Load just this input shard for a preflight check.",
+)
+def vector_submit(only_shard: int | None) -> None:
     from openknowledge_pipelines import deployments
 
     _require_managed_server((deployments.QDRANT_LIMIT, deployments.LOAD_LIMIT))
     _settings(VectorBatchSettings)
-    _run_managed(deployments.vector_index_submit)
+    _run_managed(lambda: deployments.vector_index_submit(only_shard=only_shard))
 
 
 @vector.command(

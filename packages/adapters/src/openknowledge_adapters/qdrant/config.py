@@ -4,7 +4,15 @@ from __future__ import annotations
 
 import ssl
 
-from pydantic import BaseModel, ConfigDict, HttpUrl, PositiveFloat, SecretStr, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    HttpUrl,
+    PositiveFloat,
+    PositiveInt,
+    SecretStr,
+    field_validator,
+)
 
 from openknowledge_core.vectors.errors import VectorRejected
 
@@ -21,6 +29,8 @@ class QdrantConfig(BaseModel):
     """Write call timeout (collection creation, payload index creation, batch upserts)."""
     snapshot_timeout_seconds: PositiveFloat = 1800.0
     """Dedicated timeout for node-local snapshot creation."""
+    hnsw_ef: PositiveInt | None = None
+    """Query breadth. Omit to use the server default."""
     rescore_oversampling: PositiveFloat = 4.0
     """Quantization oversampling factor on retrieval queries."""
 
