@@ -25,7 +25,7 @@ RUN uv export --locked --only-group app --no-emit-workspace -o app.txt && \
 
 # The public web client at one reviewed commit. BuildKit drops the .git directory.
 FROM node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS web-build
-ADD https://github.com/OpenKnowledgeOrg/OpenKnowledgeWeb.git#4a51630998385cc0b7eff4d1e6a8f64d785be836 /src
+ADD https://github.com/OpenKnowledgeOrg/OpenKnowledgeWeb.git#175b56cd7249b5849e3857b1baff0e502da931a4 /src
 WORKDIR /src
 RUN npm ci --ignore-scripts
 # Shows the graph page. The app still answers it only for signed-in people.
