@@ -111,6 +111,19 @@ async def test_the_lookup_returns_unit_vectors_of_one_run() -> None:
     assert b"\r\n\r\n7\n\r\n" in sent[0].content
 
 
+async def test_a_missing_grant_shows_in_the_log(caplog: pytest.LogCaptureFixture) -> None:
+    def refuse(_: httpx.Request) -> httpx.Response:
+        code = {"X-ClickHouse-Exception-Code": "497"}
+        return httpx.Response(403, headers=code, stream=httpx.ByteStream(b""))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(refuse)) as http:
+        config = ClickHouseConfig("http://clickhouse", "graph", "secret")
+        lookup = PaperVectorLookup(ClickHouseClient(config, http), "granite-r2-v1")
+        with pytest.raises(ClickHouseError):
+            await lookup.get_vectors(["7"])
+    assert "ClickHouse error code 497" in caplog.text
+
+
 @pytest.mark.parametrize("run", ["", "granite-r2-v1"])
 async def test_the_worker_compares_papers_only_with_a_run(
     monkeypatch: pytest.MonkeyPatch, run: str

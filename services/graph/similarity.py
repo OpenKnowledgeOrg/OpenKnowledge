@@ -1,5 +1,6 @@
 """Similarity to the seeds for the OK-Score, from the vectors in ClickHouse ``paper_vectors``."""
 
+import logging
 import math
 from array import array
 from base64 import b64decode
@@ -15,6 +16,8 @@ from services.graph.clickhouse import ClickHouseClient, ClickHouseError
 from services.graph.explore import Archetypes, OKScorerAdapter, Subgraph
 from services.graph.scoring import CosineReference, OKScorer, RelevanceSignalProvider
 from services.http import run_blocking
+
+logger = logging.getLogger("openknowledge.graph")
 
 # By embedding run: the 90th percentile of papers on different topics, and the 95th of useful
 # papers on the same topic. Measured for OK-103 on 861 and 595 pairs from 10 topics.
@@ -40,11 +43,18 @@ class PaperVectorLookup:
     async def get_vectors(
         self, corpusids: Sequence[CorpusId]
     ) -> Mapping[CorpusId, Sequence[float]]:
-        rows = await self._client.query(
-            VECTORS_SQL,
-            {"param_run": self.model_id or ""},
-            {"ids": [int(corpusid) for corpusid in corpusids]},
-        )
+        try:
+            rows = await self._client.query(
+                VECTORS_SQL,
+                {"param_run": self.model_id or ""},
+                {"ids": [int(corpusid) for corpusid in corpusids]},
+            )
+        except ClickHouseError as error:
+            # The pipeline goes on without vectors and does not log the code, such as 497 for a
+            # missing grant.
+            if error.code and error.code.isdecimal():
+                logger.warning("paper vectors: ClickHouse error code %s", error.code)
+            raise
         return await run_blocking(_unit_vectors, rows)
 
 
