@@ -172,6 +172,8 @@ class _Bounded(APIRoute):
 def routes(config: Settings, ranker: rerank.Reranker | None = None) -> APIRouter:
     tls = config.store_tls()
     slots = asyncio.Semaphore(CONCURRENT_READS)
+    # Author summaries and reference resolution share one extra OpenSearch request.
+    store_slots = asyncio.Semaphore(CONCURRENT_READS + 1)
 
     async def authenticate(request: Request) -> None:
         await require_caller(config, request)
@@ -193,7 +195,14 @@ def routes(config: Settings, ranker: rerank.Reranker | None = None) -> APIRouter
             slots.release()
 
     async def send(body: dict[str, JsonValue], auth: httpx.BasicAuth, deadline: float) -> Reply:
-        """Search the store once. Any failure is a Problem."""
+        """Search the store once. Waiting for capacity counts against the same deadline."""
+        try:
+            async with asyncio.timeout_at(deadline), store_slots:
+                return await send_now(body, auth, deadline)
+        except TimeoutError:
+            raise Problem(504, "upstream_timeout") from None
+
+    async def send_now(body: dict[str, JsonValue], auth: httpx.BasicAuth, deadline: float) -> Reply:
         left = deadline - asyncio.get_running_loop().time()
         if left < _SHORTEST_SECONDS:
             raise Problem(504, "upstream_timeout")
@@ -303,28 +312,32 @@ def routes(config: Settings, ranker: rerank.Reranker | None = None) -> APIRouter
         auth = store_auth()
         loop = asyncio.get_running_loop()
         async with connected(request), slot():
-            # Leave room to return papers even if the optional aggregation times out.
-            deadline = min(
-                request.state.deadline - _FALLBACK_SECONDS, loop.time() + _AUTHOR_SECONDS
-            )
-            reply = await send(author_query(author_id, query), auth, deadline)
+            end = request.state.deadline - _FALLBACK_SECONDS
+            now = loop.time()
+
+            async def summarize() -> Reply:
+                return await send(author_summary(author_id), auth, min(end, now + _SUMMARY_SECONDS))
+
+            summary = None if query.offset else asyncio.create_task(summarize())
             try:
+                reply = await send(
+                    author_query(author_id, query), auth, min(end, now + _AUTHOR_SECONDS)
+                )
                 result = reply.author(author_id, query)
+                page = result.data
+                if summary and page and page.meta.snapshot:
+                    try:
+                        (await summary).add_summary(page)
+                    except Problem as error:
+                        request.state.outcome = f"author_summary_{error.code}"
+                        request.state.warning = True
+                return result
             except ValidationError:
                 raise Problem(503, "upstream_unavailable") from None
-            page = result.data
-            if page and not query.offset and page.meta.snapshot:
-                deadline = min(
-                    request.state.deadline - _FALLBACK_SECONDS, loop.time() + _SUMMARY_SECONDS
-                )
-                try:
-                    body = author_summary(author_id)
-                    summary = await send(body, auth, deadline)
-                    summary.add_summary(page)
-                except Problem as error:
-                    request.state.outcome = f"author_summary_{error.code}"
-                    request.state.warning = True
-            return result
+            finally:
+                if summary:
+                    summary.cancel()
+                    await asyncio.gather(summary, return_exceptions=True)
 
     @router.post("/papers")
     async def papers(request: Request, response: Response) -> RankedSearchResponse:
@@ -400,10 +413,11 @@ def routes(config: Settings, ranker: rerank.Reranker | None = None) -> APIRouter
                     json=resolve.search(reference, min(left, _RESOLVE_SECONDS) * _STORE_SHARE),
                 )
                 try:
-                    return await fetch(
-                        upstream, seconds=min(left, _RESOLVE_SECONDS), auth=auth, tls=tls
-                    )
-                except Problem:
+                    async with asyncio.timeout_at(end), store_slots:
+                        return await fetch(
+                            upstream, seconds=min(left, _RESOLVE_SECONDS), auth=auth, tls=tls
+                        )
+                except (Problem, TimeoutError):
                     return None
 
         async with connected(request), slot():

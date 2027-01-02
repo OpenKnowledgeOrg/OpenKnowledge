@@ -220,7 +220,10 @@ async def test_slow_bodies_hold_few_places_and_no_search() -> None:
         assert await find("192.0.2.1") == 503
 
 
-async def test_public_author_page(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("reason", ["timeout", "unavailable"])
+async def test_public_author_page(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, reason: str
+) -> None:
     store = FastAPI()
     monkeypatch.setenv("OK_HIDDEN_AUTHOR_IDS", '["bad"]')
     with pytest.raises(ValidationError):
@@ -228,13 +231,22 @@ async def test_public_author_page(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OK_HIDDEN_AUTHOR_IDS", '["456"]')
     monkeypatch.setattr("services.app.papers.SEARCH", replace(SEARCH, burst=1, per_minute=1))
     summary_requests = 0
+    loop = asyncio.get_running_loop()
+    starts: list[float] = []
+    ends: list[float] = []
 
     @store.post("/papers/_search")
     async def read(request: Request) -> JSONResponse:
         nonlocal summary_requests
         body = await request.json()
+        if not body.get("from"):
+            starts.append(loop.time())
+            await asyncio.sleep(0.1)
+            ends.append(loop.time())
         if "citations" in body["aggs"]:
             summary_requests += 1
+            if reason == "timeout":
+                return JSONResponse({**NOTHING, "timed_out": True})
             return JSONResponse({}, 503)
         source = {
             "corpusid": "42",
@@ -255,11 +267,17 @@ async def test_public_author_page(monkeypatch: pytest.MonkeyPatch) -> None:
         )
 
     async with chain(monkeypatch, store) as c:
+        monkeypatch.setattr(logger, "handlers", [caplog.handler])
         path = "/api/v1/authors/123?limit=1"
         c.headers.update(sender("192.0.2.1"))
         hidden = await c.get("/api/v1/authors/456")
         assert hidden.status_code == 404 and hidden.json()["code"] == "author_not_found"
         page = (await c.get(path)).raise_for_status().json()
+        assert len(ends) == 2 and max(ends) - min(starts) < 0.2
+        assert any(
+            r.levelno == logging.WARNING and f"author_summary_upstream_{reason}" in r.getMessage()
+            for r in caplog.records
+        )
         assert page["citation_count"] is None and page["paper_count"] == 201
         paper = page["papers"][0]
         assert paper["text_hidden"] and paper["abstract"] is paper["tldr"] is None
@@ -269,6 +287,37 @@ async def test_public_author_page(monkeypatch: pytest.MonkeyPatch) -> None:
         assert (await c.get(path + "&offset=200")).status_code == 400
         last = (await c.get(path + "&offset=199")).raise_for_status().json()
         assert last["meta"]["next_offset"] is None and summary_requests == 1
+
+
+@pytest.mark.parametrize(
+    ("reply", "status"),
+    [
+        (JSONResponse({}, 503), 503),
+        (JSONResponse({}), 503),
+        (JSONResponse({**NOTHING, "aggregations": {"names": {"hits": {"hits": []}}}}), 200),
+    ],
+)
+async def test_unusable_author_page_stops_summary(
+    monkeypatch: pytest.MonkeyPatch, reply: JSONResponse, status: int
+) -> None:
+    store = FastAPI()
+    started, disconnected = asyncio.Event(), asyncio.Event()
+
+    @store.post("/papers/_search")
+    async def read(request: Request) -> JSONResponse:
+        if "citations" in (await request.json())["aggs"]:
+            started.set()
+            assert (await request.receive())["type"] == "http.disconnect"
+            disconnected.set()
+            return JSONResponse({})
+        await asyncio.wait_for(started.wait(), 1)
+        return reply
+
+    monkeypatch.setattr("services.search.papers.CONCURRENT_READS", 1)
+    async with private(monkeypatch, store) as c:
+        response = await c.get("/v1/authors/123")
+        assert response.status_code == status
+        await asyncio.wait_for(disconnected.wait(), 1)
 
 
 async def test_one_client_cannot_starve_another(monkeypatch: pytest.MonkeyPatch) -> None:

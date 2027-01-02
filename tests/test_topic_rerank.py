@@ -2,16 +2,20 @@ import asyncio
 import secrets
 import struct
 from typing import Any
+from unittest.mock import Mock
 
 import httpx
 import pytest
 from fastapi import FastAPI, HTTPException, Request, Response
+from pydantic import HttpUrl, SecretStr
 
 from openknowledge_contracts.api import SearchRequest
 from openknowledge_core.embedding_runs.models import GRANITE_R2_V1
+from services.http import Problem
 from services.search import rerank
 from services.search.main import create_app
 from services.search.query import is_topic
+from services.service_auth import CallerSettings
 from tests.test_alpha_search import serving
 
 
@@ -235,6 +239,70 @@ async def test_topic_window_and_fallback(monkeypatch: pytest.MonkeyPatch) -> Non
                     warm.set()
                     _mode = "normal"
                     await until_warm()
+
+
+@pytest.mark.parametrize(
+    ("encoder", "store", "outcome"),
+    [
+        ("ok", "ok", "granite_rrf"),
+        ("fail", "slow", "keyword_encoder_unavailable"),
+        ("fail", "invalid", "keyword_encoder_unavailable"),
+        ("slow", "slow", "keyword_encoder_timeout"),
+        ("ok", "invalid", "keyword_vectors_invalid"),
+        ("ok", "bad_id", "keyword_vectors_invalid"),
+        ("ok", "slow", "keyword_vectors_timeout"),
+        ("ok", "empty", "keyword_vectors_empty"),
+    ],
+)
+async def test_order_overlaps_and_prioritizes_encoding(
+    monkeypatch: pytest.MonkeyPatch, encoder: str, store: str, outcome: str
+) -> None:
+    origin = HttpUrl("https://example.org")
+    ranker = rerank.Reranker(origin, CallerSettings(), origin, "user", SecretStr("test"), None)
+    ready = Mock()
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def encode() -> list[float]:
+        if encoder != "ok":
+            await started.wait()
+            if encoder == "slow":
+                await asyncio.Event().wait()
+            raise Problem(503, "upstream_unavailable")
+        await asyncio.sleep(0.1)
+        return [1.0] + [0.0] * 767
+
+    async def vectors(ids: list[int]) -> bytes:
+        started.set()
+        if store == "slow":
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+        if store == "invalid":
+            raise ValueError
+        if store == "empty":
+            return b""
+        await asyncio.sleep(0.1)
+        return struct.pack("<Qf768s", ids[0], 1, b"\x01")
+
+    monkeypatch.setattr(ranker, "ready", ready)
+    monkeypatch.setattr(ranker, "vectors", vectors)
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    papers = ["1", "bad" if store == "bad_id" else "2"]
+    result, actual = await ranker.order(papers, asyncio.create_task(encode()), start + 0.3)
+    assert actual == outcome
+    assert started.is_set() == (store != "bad_id")
+    if outcome == "granite_rrf":
+        assert loop.time() - start < 0.2 and result == papers
+    else:
+        assert result is None
+    if encoder != "ok":
+        ready.assert_called_once_with(restart=True)
+    else:
+        ready.assert_not_called()
+    assert cancelled.is_set() == (store == "slow")
 
 
 def test_missing_and_zero_vectors_keep_their_rank() -> None:

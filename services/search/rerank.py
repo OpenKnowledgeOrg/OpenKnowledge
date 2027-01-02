@@ -315,12 +315,18 @@ class Reranker:
             return None, "keyword_deadline"
         stage = "encoder"
         reason = "timeout"
+        vectors_task = None
         try:
             async with asyncio.timeout_at(stop):
+                try:
+                    ids = [int(paper) for paper in papers]
+                except ValueError:
+                    await encoding  # Encoder errors still take precedence.
+                    return None, "keyword_vectors_invalid"
+                vectors_task = asyncio.create_task(self.vectors(ids))
                 vector = await encoding
                 stage = "vectors"
-                ids = [int(paper) for paper in papers]
-                rows = await self.vectors(ids)
+                rows = await vectors_task
                 if not rows:
                     return None, "keyword_vectors_empty"
                 order = fuse(ids, rows, vector)
@@ -333,6 +339,10 @@ class Reranker:
                 reason = "unavailable"
         except Exception:
             reason = "invalid"
+        finally:
+            if vectors_task:
+                vectors_task.cancel()
+                await asyncio.gather(vectors_task, return_exceptions=True)
         if stage == "encoder":
             self.ready(restart=True)
         return None, f"keyword_{stage}_{reason}"
