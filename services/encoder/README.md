@@ -19,6 +19,6 @@ keyword order, including warm-up and timeout fallbacks.
 Search starts one background warm-up at startup and after an encoder failure.
 Request-based CPU can pause that work between calls. While warming, searches
 keep keyword order. The next topic retries a failed or stalled warm-up after at
-most 60 seconds. Page order is remembered for three minutes (256 searches)
-within one search process. Restarts, eviction or multiple instances can change
-the order between pages.
+most 60 seconds. One search process remembers up to 256 page orders. Each
+page refreshes the 15-minute timeout. Restarts, eviction or multiple instances
+can change the order between pages.

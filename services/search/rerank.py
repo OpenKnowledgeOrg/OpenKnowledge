@@ -21,6 +21,7 @@ from services.service_auth import CallerSettings, authorization
 
 WINDOW = 100
 SECONDS = 0.5
+_ORDER_SECONDS = 15 * 60
 _RUN = "granite-r2-v1"
 _ROW = struct.Struct("<Qf768s")
 _SQL = (
@@ -31,11 +32,15 @@ _SQL = (
 )
 
 
+class _OrderMismatch(Exception):
+    """The selected IDs and their projection no longer describe the same results."""
+
+
 class Order(BaseModel):
     snapshot: str | None
     total: Total
     ids: list[str] | None = None
-    expires: float = Field(default_factory=lambda: monotonic() + 180)
+    expires: float = Field(default_factory=lambda: monotonic() + _ORDER_SECONDS)
 
 
 type Search = Callable[[dict[str, JsonValue]], Awaitable[Reply]]
@@ -158,10 +163,12 @@ class Reranker:
         )
 
     def cached(self, key: str) -> Order | None:
-        entry = self._orders.get(key)
-        if entry and entry.expires <= monotonic():
-            del self._orders[key]
+        entry = self._orders.pop(key, None)
+        now = monotonic()
+        if entry is None or entry.expires <= now:
             return None
+        entry.expires = now + _ORDER_SECONDS
+        self._orders[key] = entry
         return entry
 
     def remember(self, key: str, order: Order) -> Order:
@@ -183,13 +190,17 @@ class Reranker:
         send: Search,
     ) -> tuple[Reply, str, bool]:
         cached = self.cached(key)
+        if query.offset >= WINDOW:
+            reply = await send(body)
+            snapshot = reply.check_window(query.limit, query.offset)
+            fused = cached is not None and cached.snapshot == snapshot and cached.ids is not None
+            return reply, "keyword_tail", fused
+
         ready = self.ready()
-        if query.offset >= WINDOW or (cached and cached.ids is None) or (not cached and not ready):
+        if (cached and cached.ids is None) or (not cached and not ready):
             reply = await send(body)
             snapshot = reply.check_window(query.limit, query.offset)
             saved = self.remember(key, Order(snapshot=snapshot, total=reply.hits.total))
-            if query.offset >= WINDOW:
-                return reply, "keyword_tail", saved.ids is not None
             if saved.ids is None:
                 return reply, "keyword_cached" if cached else "keyword_warming", False
             cached = saved
@@ -219,11 +230,11 @@ class Reranker:
                 or found.keys() != set(selected)
                 or reply.hits.total != Total(value=len(selected), relation="eq")
             ):
-                raise Problem(503, "upstream_unavailable")
+                raise _OrderMismatch
             reply.hits.hits = [found[i] for i in selected]
             reply.hits.total = order.total
             return reply, outcome, order.ids is not None
-        except Problem:
+        except _OrderMismatch:
             # Alias rollover or a missing projected paper: restart with one normal search.
             self._orders.pop(key, None)
             reply = await send(body)
@@ -256,8 +267,15 @@ class Reranker:
             snapshot = reply.check_window(size)
             ids = [str(hit.source.corpusid) for hit in reply.hits.hits]
             first = ids[:WINDOW]
-            if cached and snapshot != cached.snapshot:
-                raise Problem(503, "upstream_unavailable")
+            if cached is not None:
+                if (
+                    snapshot != cached.snapshot
+                    or reply.hits.total != cached.total
+                    or cached.ids is None
+                    or set(first) != set(cached.ids)
+                ):
+                    raise _OrderMismatch
+                return cached, cached.ids + ids[WINDOW:], "granite_rrf"
             outcome = "keyword_small"
             proposed = Order(snapshot=snapshot, total=reply.hits.total)
             if encoding and len(first) >= 2:

@@ -5,7 +5,7 @@ from typing import Any
 
 import httpx
 import pytest
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 
 from openknowledge_contracts.api import SearchRequest
 from openknowledge_core.embedding_runs.models import GRANITE_R2_V1
@@ -36,6 +36,7 @@ async def test_topic_window_and_fallback(monkeypatch: pytest.MonkeyPatch) -> Non
     upstream = FastAPI()
     token, encoder_token = secrets.token_urlsafe(), secrets.token_urlsafe()
     warm = asyncio.Event()
+    blocked, release = asyncio.Event(), asyncio.Event()
     calls: list[str] = []
     _mode = "normal"
 
@@ -64,6 +65,10 @@ async def test_topic_window_and_fallback(monkeypatch: pytest.MonkeyPatch) -> Non
         assert request.query_params["param_ids"] == "[1, 2, 3]"
         if _mode == "slow":
             await asyncio.sleep(1)
+        if _mode == "parallel" and not blocked.is_set():
+            blocked.set()
+            await release.wait()
+            return Response(b"")
         rows = b"".join(
             struct.pack("<Qf768s", i, 0.1, data)
             for i, data in [(3, b"\x00\x01"), (1, b"\xff"), (2, b"\x01")]
@@ -78,6 +83,8 @@ async def test_topic_window_and_fallback(monkeypatch: pytest.MonkeyPatch) -> Non
         index = "papers"
         if "terms" in filters[0]:
             ids = sorted(filters[0]["terms"]["corpusid"])
+            if _mode == "unavailable":
+                raise HTTPException(503)
             if _mode == "rollover":
                 index = "new-index"
             if _mode == "missing":
@@ -116,7 +123,9 @@ async def test_topic_window_and_fallback(monkeypatch: pytest.MonkeyPatch) -> Non
             ) as client,
         ):
 
-            async def page(q: str, offset: int = 0, expected: str = "") -> dict[str, Any]:
+            async def page(
+                q: str, offset: int = 0, expected: str = "", *, status: int = 200
+            ) -> dict[str, Any]:
                 response = await client.post(
                     "/v1/papers",
                     json={
@@ -127,7 +136,7 @@ async def test_topic_window_and_fallback(monkeypatch: pytest.MonkeyPatch) -> Non
                         "open_access": True,
                     },
                 )
-                assert response.status_code == 200
+                assert response.status_code == status
                 if expected:
                     assert response.headers["X-OK-Search-Order"] == expected
                 return response.json()
@@ -148,13 +157,36 @@ async def test_topic_window_and_fallback(monkeypatch: pytest.MonkeyPatch) -> Non
             assert (await page("cold", 2, "keyword_cached"))["ranking"] == first["ranking"]
             assert (await page("cold", 3))["ranking"] == first["ranking"]
 
+            await page("hot", 3, "keyword_tail")
             a = await page("hot", expected="granite_rrf")
+            _mode = "unavailable"
+            await page("hot", 2, status=503)
             _mode = "slow"
             b = await page("hot", 2, "granite_rrf")
             assert [p["id"] for p in a["data"] + b["data"]] == ["2", "1", "3", "4"]
             assert a["meta"]["total"] == 4 and a["meta"]["next_offset"] == 2
             assert a["ranking"] == b["ranking"] == (await page("hot", 3))["ranking"]
             assert calls.count("hot") == 1
+
+            _mode = "parallel"
+            pending = asyncio.create_task(page("race"))
+            await asyncio.wait_for(blocked.wait(), 2)
+            winner = await page("race", expected="granite_rrf")
+            release.set()
+            assert await pending == winner
+
+            _mode = "normal"
+            now = rerank.monotonic()
+            monkeypatch.setattr(rerank, "monotonic", lambda: now)
+            await page("renew")
+            now += 14 * 60
+            await page("renew", 2)
+            now += 2 * 60
+            await page("renew")
+            assert calls.count("renew") == 1
+            now += 15 * 60
+            await page("renew")
+            assert calls.count("renew") == 2
 
             for _mode, reason in [
                 ("partial", "vectors_invalid"),
